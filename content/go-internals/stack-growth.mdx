@@ -1,0 +1,539 @@
+---
+title: Goroutine stacks that grow
+track: go-internals
+group: Memory
+order: 2
+summary: How a 2 KB stack becomes bigger by copying, and why stack pointers are special.
+intent: Know what deep recursion costs a goroutine, when its stack grows, moves and shrinks, and why that is cheap on average.
+changeRequest: The ticket archive must include threads bridged from email, where every reply nests one level deeper.
+languages: [go, python, typescript, rust]
+glossary: [goroutine, stack-guard, morestack, stack-copying, stack-map, segmented-stack, hot-split, escape-analysis]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: []
+skills: [go-runtime, memory-management]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: stack-growth
+  scenarios:
+    - try: "Make a prediction, then press Reply deeper +1 until the stack is full."
+      notice: "The sixth call does not fit above the guard. The runtime moves everything to a 4 KB stack, and the five pointers to st now hold the new address."
+    - try: "Press +100 a few times, then read Your result."
+      notice: "The stack doubles each time it grows, so the bytes copied over the whole run stay below the size of the final stack."
+    - try: "Return all, then Run GC a few times."
+      notice: "Returning keeps the big stack. Each GC halves it while less than a quarter is in use, and it stops at 4 KB because the nosplit room counts as used."
+    - try: "Switch to segmented, go 5 replies deep, run the hot loop, then do the same with a contiguous stack."
+      notice: "Segments never copy, but every writeLine call crosses the boundary: 1,000 allocations and 1,000 frees. The contiguous stack grows once and is done."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: code
+      kind: client
+      before: { x: 12, y: 30, w: 112, h: 48, title: exporter, sub: { go: exportThread, python: export_thread, typescript: exportThread, rust: export_thread } }
+      after:  { x: 12, y: 30, w: 112, h: 48, title: exporter, sub: "64 deep, then flat" }
+    - id: stack
+      kind: context
+      before: { x: 150, y: 14, w: 270, h: 246, title: goroutine stack, sub: "what you might assume" }
+      after:  { x: 150, y: 30, w: 150, h: 48, title: G stack, sub: "[lo, hi), 2 KB first" }
+    - id: guard
+      kind: strategy
+      appears: after
+      before: { x: 440, y: 110, w: 110, h: 50, title: "" }
+      after:  { x: 330, y: 24, w: 220, h: 60, title: prologue check, sub: "SP below stackguard0?" }
+    - id: morestack
+      kind: concrete
+      before: { x: 170, y: 60, w: 230, h: 32, title: "fixed size, set at start" }
+      after:  { x: 12, y: 190, w: 112, h: 48, title: morestack, sub: "new stack, 2x" }
+    - id: copystack
+      kind: concrete
+      before: { x: 170, y: 102, w: 230, h: 32, title: "frames never move" }
+      after:  { x: 160, y: 190, w: 112, h: 48, title: copystack, sub: "copy used part" }
+    - id: stackmap
+      kind: concrete
+      before: { x: 170, y: 144, w: 230, h: 32, title: "&st never changes" }
+      after:  { x: 300, y: 190, w: 112, h: 48, title: stack maps, sub: "rewrite &st" }
+    - id: deep
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 208, w: 230, h: 32, title: "50,000 nested replies" }
+      after:  { x: 438, y: 190, w: 112, h: 48, title: worklist, sub: on the heap }
+  edges:
+    - { from: code, to: stack, label: pushes frames }
+    - { from: stack, to: guard, label: checked by }
+    - { from: guard, to: morestack, label: below guard }
+    - { from: morestack, to: copystack }
+    - { from: copystack, to: stackmap, label: uses }
+    - { from: deep, to: code }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: export.go · jobs.go
+      source: |
+        // export.go
+        func ExportTicket(w *bufio.Writer, root *Comment) (Stats, error) {
+            var st Stats // lives in this frame; every call below gets &st
+            exportThread(w, root, 0, &st)
+            return st, w.Flush()
+        }
+
+        func exportThread(w *bufio.Writer, c *Comment, depth int, st *Stats) {
+            writeLine(w, c, depth)
+            st.Comments++
+            for _, r := range c.Replies {
+                exportThread(w, r, depth+1, st)
+            }
+        }
+
+        // jobs.go: 64 exports run at once, one goroutine each
+        tickets := store.ListTickets(ctx, store.SourceWeb)
+      roles: { stack: [8, 14], code: [16, 17], stackmap: [3, 4], morestack: [8, 8], copystack: [12, 12], deep: [17, 17] }
+      change:
+        - { line: 17, replace: "tickets := store.ListTickets(ctx, store.SourceWeb, store.SourceEmail) // one level per reply" }
+    after:
+      file: export.go
+      source: |
+        const maxNest = 64 // deeper replies are exported flat, as the web UI shows them
+
+        func exportThread(w *bufio.Writer, c *Comment, depth int, st *Stats) {
+            writeLine(w, c, depth)
+            st.Comments++
+            if depth == maxNest {
+                exportFlat(w, c.Replies, depth+1, st)
+                return
+            }
+            for _, r := range c.Replies {
+                exportThread(w, r, depth+1, st)
+            }
+        }
+
+        // exportFlat keeps its to-do list in a slice on the heap, not on the stack.
+        func exportFlat(w *bufio.Writer, rest []*Comment, depth int, st *Stats) {
+            todo := slices.Clone(rest)
+            slices.Reverse(todo)
+            for len(todo) > 0 {
+                c := todo[len(todo)-1]
+                todo = todo[:len(todo)-1]
+                writeLine(w, c, depth)
+                st.Comments++
+                for i := len(c.Replies) - 1; i >= 0; i-- {
+                    todo = append(todo, c.Replies[i])
+                }
+            }
+        }
+      roles: { code: [3, 13], stack: [3, 3], guard: [3, 3], morestack: [11, 11], copystack: [11, 11], stackmap: [5, 5], deep: [15, 28], prologue: [3, 3], grow: [11, 11], copy: [5, 5], resume: [4, 5], cap: [6, 8] }
+    again:
+      file: jobs.go
+      source: |
+        // jobs.go: the same 64 exports, email threads included
+        tickets := store.ListTickets(ctx, store.SourceWeb, store.SourceEmail)
+        // a 50,000-deep thread: 65 frames, then a slice on the heap
+        // each export's stack peaks around 16 KB instead of 8 MB
+    cost:
+      before: { text: "8 MB stack · 12 copies per export", value: 0.85 }
+      after: { text: "16 KB stack · 3 copies", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Automatic
+      note: 'The runtime grows and shrinks goroutine stacks for you, so deep recursion is a memory question, not a crash, until one goroutine passes 1 GB. Bound recursion on untrusted or user-shaped data anyway: every level is stack that gets copied as it grows, and the heap profile does not show it.'
+      seenIn: '`runtime/debug.SetMaxStack` lowers the 1 GB limit. `runtime/metrics` reports `/memory/classes/heap/stacks:bytes` and `/gc/stack/starting-size:bytes`. `encoding/json` refuses input nested more than 10,000 levels deep for the same reason.'
+
+  python:
+    before:
+      file: export.py · jobs.py
+      source: |
+        # export.py
+        def export_ticket(w: TextIO, root: Comment) -> Stats:
+            st = Stats()  # one object; every call below gets a reference
+            export_thread(w, root, 0, st)
+            return st
+
+        def export_thread(w: TextIO, c: Comment, depth: int, st: Stats) -> None:
+            write_line(w, c, depth)
+            st.comments += 1
+            for r in c.replies:
+                export_thread(w, r, depth + 1, st)
+
+        # jobs.py: 64 exports run at once, in a process pool
+        tickets = store.list_tickets(sources=["web"])
+      roles: { stack: [7, 11], code: [13, 14], stackmap: [3, 4], morestack: [7, 7], copystack: [11, 11], deep: [14, 14] }
+      change:
+        - { line: 14, replace: 'tickets = store.list_tickets(sources=["web", "email"])  # one level per reply' }
+    after:
+      file: export.py
+      source: |
+        MAX_NEST = 64  # deeper replies are exported flat, as the web UI shows them
+
+        def export_thread(w: TextIO, c: Comment, depth: int, st: Stats) -> None:
+            write_line(w, c, depth)
+            st.comments += 1
+            if depth == MAX_NEST:
+                export_flat(w, c.replies, depth + 1, st)
+                return
+            for r in c.replies:
+                export_thread(w, r, depth + 1, st)
+
+        def export_flat(w: TextIO, rest: list[Comment], depth: int, st: Stats) -> None:
+            todo = list(reversed(rest))  # a list on the heap, not Python frames
+            while todo:
+                c = todo.pop()
+                write_line(w, c, depth)
+                st.comments += 1
+                todo.extend(reversed(c.replies))
+      roles: { code: [3, 10], stack: [3, 3], guard: [3, 3], morestack: [10, 10], copystack: [10, 10], stackmap: [5, 5], deep: [12, 18], prologue: [3, 3], grow: [10, 10], copy: [5, 5], resume: [4, 5], cap: [6, 8] }
+    again:
+      file: jobs.py
+      source: |
+        # jobs.py: the same exports, email threads included
+        tickets = store.list_tickets(sources=["web", "email"])
+        # a 50,000-deep thread: 65 Python frames, then a list
+    cost:
+      before: { text: "RecursionError near depth 1,000", value: 0.95 }
+      after: { text: "65 frames · no error", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Watch the limit
+      note: 'CPython raises `RecursionError` once the interpreter stack passes `sys.getrecursionlimit()`, 1000 by default. Raising it with `sys.setrecursionlimit` trades a clean error for the risk of crashing the process. When the data decides the depth, walk it with a list.'
+      seenIn: '`sys.setrecursionlimit` and `RecursionError`. `json.loads` on very deeply nested input raises `RecursionError` too.'
+
+  typescript:
+    before:
+      file: export.ts · jobs.ts
+      source: |
+        // export.ts
+        export function exportTicket(w: Writable, root: Comment): Stats {
+          const st: Stats = { comments: 0 }; // one object; every call below gets a reference
+          exportThread(w, root, 0, st);
+          return st;
+        }
+
+        function exportThread(w: Writable, c: Comment, depth: number, st: Stats): void {
+          writeLine(w, c, depth);
+          st.comments++;
+          for (const r of c.replies) {
+            exportThread(w, r, depth + 1, st);
+          }
+        }
+
+        // jobs.ts: exports run on the same event loop as the API
+        const tickets = await store.listTickets({ sources: ["web"] });
+      roles: { stack: [8, 14], code: [16, 17], stackmap: [3, 4], morestack: [8, 8], copystack: [12, 12], deep: [17, 17] }
+      change:
+        - { line: 17, replace: 'const tickets = await store.listTickets({ sources: ["web", "email"] }); // one level per reply' }
+    after:
+      file: export.ts
+      source: |
+        const MAX_NEST = 64; // deeper replies are exported flat, as the web UI shows them
+
+        function exportThread(w: Writable, c: Comment, depth: number, st: Stats): void {
+          writeLine(w, c, depth);
+          st.comments++;
+          if (depth === MAX_NEST) {
+            exportFlat(w, c.replies, depth + 1, st);
+            return;
+          }
+          for (const r of c.replies) {
+            exportThread(w, r, depth + 1, st);
+          }
+        }
+
+        function exportFlat(w: Writable, rest: Comment[], depth: number, st: Stats): void {
+          const todo = [...rest].reverse(); // an array on the heap, not stack frames
+          while (todo.length > 0) {
+            const c = todo.pop()!;
+            writeLine(w, c, depth);
+            st.comments++;
+            for (let i = c.replies.length - 1; i >= 0; i--) todo.push(c.replies[i]);
+          }
+        }
+      roles: { code: [3, 13], stack: [3, 3], guard: [3, 3], morestack: [11, 11], copystack: [11, 11], stackmap: [5, 5], deep: [15, 23], prologue: [3, 3], grow: [11, 11], copy: [5, 5], resume: [4, 5], cap: [6, 8] }
+    again:
+      file: jobs.ts
+      source: |
+        // jobs.ts: the same exports, email threads included
+        const tickets = await store.listTickets({ sources: ["web", "email"] });
+        // a 50,000-deep thread: 65 frames, then an array
+    cost:
+      before: { text: "RangeError · export fails", value: 0.95 }
+      after: { text: "65 frames · no error", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Fixed stack
+      note: 'V8 gives JavaScript a fixed stack of under 1 MB by default (`node --stack-size`, in KB). Past it, the call throws `RangeError: Maximum call stack size exceeded`. Async code does not help with synchronous recursion: each `await` resumes on a fresh stack, but plain calls still nest.'
+      seenIn: '`node --stack-size=…`. `JSON.stringify` on a very deeply nested object throws the same `RangeError`.'
+
+  rust:
+    before:
+      file: export.rs · jobs.rs
+      source: |
+        // export.rs
+        fn export_ticket(w: &mut impl Write, root: &Comment) -> io::Result<Stats> {
+            let mut st = Stats::default(); // on this frame; every call below borrows it
+            export_thread(w, root, 0, &mut st)?;
+            Ok(st)
+        }
+
+        fn export_thread(w: &mut impl Write, c: &Comment, depth: usize, st: &mut Stats) -> io::Result<()> {
+            write_line(w, c, depth)?;
+            st.comments += 1;
+            for r in &c.replies {
+                export_thread(w, r, depth + 1, st)?;
+            }
+            Ok(())
+        }
+
+        // jobs.rs: each export runs on a std::thread, 2 MiB of stack by default
+        let tickets = store.list_tickets(&[Source::Web])?;
+      roles: { stack: [8, 15], code: [17, 18], stackmap: [3, 4], morestack: [8, 8], copystack: [12, 12], deep: [18, 18] }
+      change:
+        - { line: 18, replace: "let tickets = store.list_tickets(&[Source::Web, Source::Email])?; // one level per reply" }
+    after:
+      file: export.rs
+      source: |
+        const MAX_NEST: usize = 64; // deeper replies are exported flat, as the web UI shows them
+
+        fn export_thread(w: &mut impl Write, c: &Comment, depth: usize, st: &mut Stats) -> io::Result<()> {
+            write_line(w, c, depth)?;
+            st.comments += 1;
+            if depth == MAX_NEST {
+                return export_flat(w, &c.replies, depth + 1, st);
+            }
+            for r in &c.replies {
+                export_thread(w, r, depth + 1, st)?;
+            }
+            Ok(())
+        }
+
+        fn export_flat(w: &mut impl Write, rest: &[Comment], depth: usize, st: &mut Stats) -> io::Result<()> {
+            let mut todo: Vec<&Comment> = rest.iter().rev().collect(); // on the heap
+            while let Some(c) = todo.pop() {
+                write_line(w, c, depth)?;
+                st.comments += 1;
+                todo.extend(c.replies.iter().rev());
+            }
+            Ok(())
+        }
+      roles: { code: [3, 13], stack: [3, 3], guard: [3, 3], morestack: [10, 10], copystack: [10, 10], stackmap: [5, 5], deep: [15, 23], prologue: [3, 3], grow: [10, 10], copy: [5, 5], resume: [4, 5], cap: [6, 8] }
+    again:
+      file: jobs.rs
+      source: |
+        // jobs.rs: the same exports, email threads included
+        let tickets = store.list_tickets(&[Source::Web, Source::Email])?;
+        // a 50,000-deep thread: 65 frames, then a Vec
+    cost:
+      before: { text: "stack overflow · process aborts", value: 0.95 }
+      after: { text: "65 frames · no abort", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Fixed stack
+      note: 'Every thread has a fixed stack: 2 MiB for spawned threads by default, and whatever the OS gives `main`. Overflow hits a guard page and aborts the whole process with "has overflowed its stack"; it is not a panic you can catch. Async tasks are stackless state machines whose size is known at compile time, which is why a recursive `async fn` needs `Box::pin`.'
+      seenIn: '`std::thread::Builder::stack_size` and `RUST_MIN_STACK`. `tokio::runtime::Builder::thread_stack_size`. `serde_json` stops at 128 levels of nesting unless you turn the limit off.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: 'exportThread is called one level deeper. Its first instructions, added by the compiler, compare the stack pointer minus the frame size with `stackguard0`, an address 928 bytes above the bottom of the stack on linux/amd64.', python: 'In Go, every function starts with a compiler-added check of the stack pointer against a guard. CPython has no such check per frame: it counts frames and raises `RecursionError` at the limit, which is why the fix keeps the count at 65.', typescript: 'In Go, every function starts with a compiler-added check of the stack pointer against a guard. V8 also checks its stack on entry, but its stack cannot grow, so the check can only throw `RangeError`.', rust: 'In Go, every function starts with a compiler-added check of the stack pointer against a guard. Rust has no such check: the thread just runs into an unmapped guard page and the process aborts.' }
+    nodes: [code, stack, guard]
+    edges: [code>stack, stack>guard]
+    role: prologue
+  - text: The check fails, so the function calls morestack before doing anything else. The runtime switches to the thread's system stack and allocates a new goroutine stack twice the size, or bigger still if one doubling does not fit the frame.
+    nodes: [guard, morestack]
+    edges: [guard>morestack]
+    role: grow
+  - text: copystack copies the used part of the old stack to the top of the new one. Using the compiler's stack maps, it finds every word that points into the old stack, such as each frame's st, and adds the distance between the two stacks.
+    nodes: [copystack, stackmap]
+    edges: [morestack>copystack, copystack>stackmap]
+    role: copy
+  - text: The old stack is freed, and the function starts again from its first instruction. This time the check passes. Returning later does not shrink the stack; a GC halves it while less than a quarter is in use.
+    nodes: [stack, code]
+    edges: [code>stack]
+    role: resume
+  - text: With the cap, recursion stops at 64 levels. The rest of the thread goes on a slice in the heap, so the stack peaks at about 16 KB whatever the thread depth.
+    nodes: [deep, code]
+    edges: [deep>code]
+    role: cap
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: Why can a Go service run 100,000 goroutines when each one starts with only a few kilobytes of stack?
+    options:
+      - text: Each stack grows when a goroutine needs more, so starting small does not limit how deep it can call.
+        correct: true
+        why: Right. Small stacks keep idle goroutines cheap, and the runtime grows a stack by copying it when a call does not fit.
+      - text: All goroutines share one big stack, and the runtime hands out slices of it.
+        why: No. Each goroutine has its own stack. That is what lets it block and resume independently.
+      - text: Goroutines do not use a stack; their local variables always live on the heap.
+        why: No. Locals live on the goroutine's stack unless escape analysis moves them to the heap.
+  engineer:
+    question: A recursive exporter runs one goroutine per ticket. One ticket's thread is 200,000 replies deep. What happens?
+    options:
+      - text: It finishes, but that goroutine's stack is copied again and again until it is tens of megabytes. Cap the depth or walk with a slice.
+        correct: true
+        why: Right. At about 160 bytes a level, 200,000 levels need 32 MB, reached by repeated doubling. It works, but it is memory the heap profile does not show.
+      - text: It crashes with a stack overflow as soon as the first 2 KB stack is full.
+        why: No. The first full stack is simply copied to a bigger one. Go only gives up when a stack would pass 1 GB.
+      - text: The runtime notices deep recursion and moves the frames to the heap.
+        why: No. Frames stay on the stack. Only values that escape go to the heap, and that is decided at compile time.
+  deep:
+    question: Why can the Go runtime move a goroutine's stack to a new address, when a C program cannot move a thread's stack?
+    options:
+      - text: The compiler records which stack words hold pointers, and Go keeps pointers into a stack in places the runtime can find, so it can rewrite them all.
+        correct: true
+        why: Right. Stack maps describe every frame, and escape analysis moves any value whose address could be stored elsewhere to the heap. C can store a stack address anywhere, as an integer even.
+      - text: Go stack addresses are offsets from the goroutine's start, so they stay valid after a move.
+        why: No. They are ordinary machine addresses. The runtime rewrites each one during the copy.
+      - text: The runtime copies only frames that hold no pointers and leaves the others where they are.
+        why: No. The whole used part is copied to one new contiguous block, and the old block is freed.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Prologue check
+      example: "SP - framesize vs stackguard0"
+      job: Runs at the start of almost every Go function. Calls morestack when the frame would reach the guard.
+    - role: morestack / newstack
+      example: runtime/stack.go
+      job: Switches to the system stack and picks the new size, double the old one or more.
+    - role: copystack
+      example: runtime/stack.go
+      job: Copies the used part, rewrites pointers into the stack, frees the old one.
+    - role: Stack maps
+      example: compiler output
+      job: Say which words of each frame are pointers. The GC reads them too.
+    - role: GC stack scan
+      example: scanstack
+      job: Halves a stack that is less than a quarter used, never below the minimum.
+  useWhen:
+    - Recursion depth comes from data you do not control, such as user documents, threads or trees from another service.
+    - Memory is high but the heap profile is flat. Check stack memory in runtime/metrics.
+    - A CPU profile shows runtime.morestack, newstack or copystack in a hot path.
+  avoidWhen:
+    - The recursion is shallow and bounded, such as a balanced tree or a fixed schema. Recursion is the clearest code there, and the stack cost is a few kilobytes.
+  tradeoffs:
+    - Small stacks make goroutines cheap; growth costs a copy, amortised by doubling.
+    - A grown stack stays big until a GC finds it mostly unused, then halves once per cycle.
+    - Moving stacks forbids pointers to stack memory that the runtime cannot find, which is one reason cgo has strict pointer rules.
+  lookalikes:
+    - name: Segmented stacks
+      how: Go up to 1.2. Link a new chunk instead of copying. No copy cost, but a call in a loop at a chunk boundary allocates and frees a chunk every time.
+    - name: OS thread stacks
+      how: Fixed size, reserved up front (often 8 MB for a Linux main thread, 2 MiB for Rust's spawned threads). Overflow kills the process.
+    - name: Stackless async (Rust futures)
+      how: State lives in a value whose size the compiler computes. Nothing grows at runtime; recursion needs an explicit Box.
+---
+
+## [concept] Goroutine stacks that grow
+
+**Every <Term id="goroutine">goroutine</Term> starts with a small stack, and the runtime makes it bigger when a call does not fit, by <Term id="stack-copying">copying it</Term> to a stack twice the size.**
+
+That is why a goroutine costs a few kilobytes and not megabytes, and why deep recursion in Go does not crash early. It does cost memory and copying, and the runtime has to fix every pointer into the stack when it moves.
+
+<Depth level={2}>
+The pieces: the **stack**, one contiguous block per goroutine, 2 KB to start. The **<Term id="stack-guard">guard</Term>**, an address near the bottom that every function checks on entry. **<Term id="morestack">morestack</Term>**, which the check calls when a frame would cross the guard. **copystack**, which moves the frames. And **<Term id="stack-map">stack maps</Term>**, compiler data that tell the runtime which words in each frame are pointers. Shrinking happens later, during garbage collection.
+</Depth>
+
+<Depth level={3}>
+In `runtime/stack.go` the minimum is `stackMin = 2048`, rounded up to a power of two with room the OS needs, so it is 2 KB on Linux and macOS and 8 KB on Windows. Since Go 1.19 a new goroutine may start larger: after each GC the runtime averages how much stack the goroutines it scanned were using, and starts new goroutines at that average plus the guard, rounded up to a power of two (`GODEBUG=adaptivestackstart=0` turns it off). The current value is in the `/gc/stack/starting-size:bytes` metric.
+</Depth>
+
+## [problem] An exporter that recurses once per reply
+
+A support tool archives tickets. Each ticket is a thread of comments, and replies nest under the comment they answer. `exportThread` writes one comment and calls itself for each reply. A `Stats` value in the first frame counts comments, and every call gets a pointer to it. Sixty-four exports run at once, one goroutine each.
+
+Read it with a common mental model: a goroutine has a small fixed stack, frames stay where they are, and `&st` is the same address for the whole export.
+
+<Depth level={2}>
+Web threads are a few levels deep, so every export fits in a few kilobytes. The code is clear and correct, and its tests pass. Recursion is the natural way to write a tree walk.
+</Depth>
+
+<Depth level={3}>
+`&st` stays on the stack. The compiler's <Term id="escape-analysis">escape analysis</Term> sees that `exportThread` only reads and writes through the pointer and never stores it, so `st` does not move to the heap. That makes it a pointer from one stack frame into another, the kind the runtime must fix when the stack moves.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the archive must include threads bridged from email, where every reply nests one level deeper.
+
+The marked line is the only change. Then a bot on the email bridge answers its own auto-replies, and a few tickets grow threads 50,000 replies deep. Nothing crashes in Go. But during the nightly run the pod's memory jumps by hundreds of megabytes, and the heap profile shows nothing new. The naive model cannot explain it: where does memory go if not to the heap?
+
+<Depth level={2}>
+If each `exportThread` frame is about 160 bytes, a 50,000-deep thread needs 8 MB of stack. The goroutine gets there by doubling from 2 KB, copying its frames 12 times. With 64 exports running, deep tickets can hold half a gigabyte of stack. Goroutine stacks come from the runtime's own stack allocator, not from the allocations a heap profile samples, so the profile stays flat. `runtime/metrics` shows them under `/memory/classes/heap/stacks:bytes`.
+</Depth>
+
+<Depth level={3}>
+The 160 bytes is our estimate; `go build -gcflags=-S` prints each function's real frame size on its `TEXT` line. In Python, TypeScript and Rust the same change fails loudly instead: `RecursionError`, `RangeError`, or a process abort when a fixed 2 MiB thread stack runs out.
+</Depth>
+
+## [morph] From a fixed stack to one that moves
+
+Drag the slider. The fixed stack becomes what the runtime actually does: a prologue check against a guard, morestack, a copy to a stack twice as big, and stack maps that rewrite `&st`.
+
+The code keeps recursion for the first 64 levels and walks the rest with a slice on the heap.
+
+<Depth level={2}>
+The cap does not change the output; deep replies are written flat, as the web UI already shows them. Each export's stack now peaks at about 16 KB. The slice still grows with the thread, but it holds one pointer per pending comment instead of a whole frame, and it is freed like any heap memory.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`slices.Clone` and `slices.Reverse` need Go 1.21. Pushing replies in reverse keeps the output in the same order as the recursive walk.</Lang>
+<Lang only="python">Since 3.11 a call from Python code to Python code no longer uses the C stack, but the recursion limit still counts the frames. A list as the to-do stack sidesteps the limit completely.</Lang>
+<Lang only="typescript">The loop pushes replies one at a time. `todo.push(...replies)` would pass every reply as an argument, which can itself overflow the stack for very large reply lists.</Lang>
+<Lang only="rust">The `Vec<&Comment>` borrows from the tree, so nothing is cloned. Dropping a 50,000-deep tree is recursive too and can overflow on its own; store comments flat, in a `Vec` with parent indexes, if trees this deep are expected.</Lang>
+</Depth>
+
+## [walk] Follow one stack growth
+
+One call that does not fit, traced through the runtime. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">The same guard does a second job. To ask a goroutine to stop for preemption, the runtime sets `stackguard0` to a value that makes the next prologue check fail; `newstack` sees the request and yields instead of growing. During the copy the goroutine's status is `_Gcopystack`, so the GC leaves the stack alone. Channel waiters that point into the stack are adjusted too.</Lang>
+<Lang only="python">A Python call creates a frame object for the interpreter and bumps a depth counter. Nothing is ever copied; the counter hitting the limit is the only signal you get.</Lang>
+<Lang only="typescript">V8 runs JavaScript frames on the thread's native stack, so it cannot move them. Its entry check compares the stack pointer with a limit, much like Go's guard, and throws `RangeError` instead of growing.</Lang>
+<Lang only="rust">A Rust thread's stack is reserved once, with an unmapped guard page below it. On x86, frames larger than a page are probed so they cannot jump over the guard. Touching the guard page raises a fault that the runtime reports as a stack overflow before aborting.</Lang>
+</Depth>
+
+## [again] Email threads, the second time
+
+The same change with the depth cap. The 50,000-deep thread exports in full. Each export's stack grows three times, to 16 KB, and stays there. The rest of the thread sits in a heap slice that is gone when the export returns.
+
+<Depth level={2}>
+Pick the cap from the data, not from the stack. Sixty-four levels is deeper than anyone reads; the point is that the stack no longer grows with input you do not control.
+</Depth>
+
+<Depth level={3}>
+Stack growth is also visible in CPU profiles as `runtime.morestack` calling `runtime.newstack` and `runtime.copystack`. A little is normal for new goroutines. A lot in a hot path means goroutines keep starting small and growing; the adaptive starting size since Go 1.19 exists to cut exactly that.
+</Depth>
+
+## [play] Drive a goroutine's stack
+
+One goroutine runs the recursive exporter. You decide how deep it goes, and watch the stack fill, hit the guard and move. Then switch to the segmented stacks Go used before 1.3 and find the call that makes them slow.
+
+## [lens] How each language meets deep recursion
+
+Go grows the stack under you. Python counts frames and stops at a limit. Node and Rust run on fixed native stacks.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Your language choice is remembered on every lesson.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="stack-growth" />
+
+### Why Go stopped using segmented stacks
+
+Up to Go 1.2, a goroutine stack was a chain of <Term id="segmented-stack">segments</Term>. A call that did not fit got a new segment linked on, and returning freed it. That never copies, but a function called in a loop right at a segment boundary allocates and frees a segment on every call, the <Term id="hot-split">hot split</Term>. Performance depended on where a boundary happened to fall. Go 1.3 switched to contiguous stacks that grow by copying, and Go 1.4 cut the starting size from 8 KB to 2 KB because growing had become cheap.
