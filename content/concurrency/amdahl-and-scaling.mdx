@@ -1,0 +1,507 @@
+---
+title: How much can parallelism help
+track: concurrency
+group: Foundations
+order: 2
+summary: Amdahl's law, serial fractions, the cost of sharing. The part of a job that runs one at a time caps its speed-up, and work under a shared lock is part of it.
+intent: Estimate the most speed-up more cores can give a job, find the parts that run one at a time (including work under shared locks), and shrink them before adding cores.
+changeRequest: The nightly billing report moved from a 4-core box to a 16-core box to finish faster, and it got only a little faster than it was on 4.
+languages: [go, python, typescript, rust]
+glossary: [speedup, serial-fraction, amdahls-law, critical-section, lock-contention, gustafsons-law, universal-scalability-law, cache-line, context-switch, gil]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: []
+skills: [concurrency, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: amdahl-and-scaling
+  scenarios:
+    - try: "Predict, then press + until you reach 16 workers."
+      notice: "The job peaks near 6x at 8 workers, then gets slower. At 16 workers half of all worker time is orange: queueing for the one lock."
+    - try: "Set the handover to free and press Fill this curve."
+      notice: "With an ideal lock the curve goes flat at about 7x instead of falling. The appends still run one at a time, and that alone is the ceiling."
+    - try: "Switch the code to own buffer, merge once, and fill the curve."
+      notice: "No orange left, and the curve keeps climbing: about 13x at 32 workers. The serial part is now only start-up, the merge and the summary."
+    - try: "Switch the job to grows, and compare both kinds of code at 32 workers."
+      notice: "Each worker now brings 16 batches. With own buffers, 32 workers finish a report 32 times bigger in barely more time than one worker needs for its 16 batches. With the lock it takes over ten times longer. More data hides a fixed serial step, not a lock every batch needs."
+
+# ---------------------------------------------------------------- diagram
+# before: what the team pictured (16 independent workers); after: what really runs one at a time.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: job
+      kind: client
+      before: { x: 12, y: 30, w: 116, h: 52, title: report job, sub: "2.2 s on 1 core" }
+      after:  { x: 12, y: 30, w: 116, h: 52, title: report job, sub: "64 batches" }
+    - id: pool
+      kind: context
+      before: { x: 160, y: 14, w: 250, h: 244, title: worker pool, sub: "16 cores · 16x?" }
+      after:  { x: 160, y: 30, w: 190, h: 52, title: worker pool, sub: "one worker per core" }
+    - id: serial
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 100, w: 130, h: 120, title: "" }
+      after:  { x: 410, y: 100, w: 140, h: 120, title: serial part, sub: "start · merge · finish" }
+    - id: w1
+      kind: concrete
+      before: { x: 180, y: 76, w: 210, h: 44, title: worker 1, sub: price + append }
+      after:  { x: 180, y: 104, w: 170, h: 36, title: worker 1, sub: own buffer }
+    - id: w2
+      kind: concrete
+      before: { x: 180, y: 136, w: 210, h: 44, title: worker 2, sub: price + append }
+      after:  { x: 180, y: 148, w: 170, h: 36, title: worker 2, sub: own buffer }
+    - id: w3
+      kind: concrete
+      before: { x: 180, y: 196, w: 210, h: 44, title: worker 16, sub: price + append }
+      after:  { x: 180, y: 192, w: 170, h: 36, title: worker 16, sub: own buffer }
+  edges:
+    - { from: job, to: pool, label: splits }
+    - { from: w1, to: serial }
+    - { from: w2, to: serial, label: one at a time }
+    - { from: w3, to: serial }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: report.go
+      source: |
+        // report.go
+        func BuildReport(batches [][]Usage, prices PriceTable) ([]byte, error) {
+            var (
+                mu  sync.Mutex
+                out bytes.Buffer
+            )
+            var g errgroup.Group
+            g.SetLimit(runtime.GOMAXPROCS(0)) // one goroutine per core
+            for _, batch := range batches {
+                g.Go(func() error {
+                    lines, err := price(batch, prices) // 30 ms of pure CPU
+                    if err != nil {
+                        return err
+                    }
+                    mu.Lock()
+                    for _, l := range lines {
+                        fmt.Fprintf(&out, "%s,%s,%d\n", l.Account, l.SKU, l.Cents)
+                    }
+                    mu.Unlock()
+                    return nil
+                })
+            }
+            if err := g.Wait(); err != nil {
+                return nil, err
+            }
+            return out.Bytes(), nil
+        }
+      roles: { job: [2, 2], pool: [7, 10], w1: [11, 11], w2: [11, 11], w3: [11, 11], serial: [15, 19] }
+      change:
+        - { line: 15, replace: "            mu.Lock() // 15 other goroutines queue here" }
+        - { line: 17, replace: '                fmt.Fprintf(&out, "%s,%s,%d\n", l.Account, l.SKU, l.Cents) // formats while they wait' }
+    after:
+      file: report.go
+      source: |
+        // report.go
+        func BuildReport(batches [][]Usage, prices PriceTable) ([]byte, error) {
+            parts := make([][]byte, len(batches)) // one slot per batch: nothing shared
+            var g errgroup.Group
+            g.SetLimit(runtime.GOMAXPROCS(0))
+            for i, batch := range batches {
+                g.Go(func() error {
+                    lines, err := price(batch, prices)
+                    if err != nil {
+                        return err
+                    }
+                    var buf bytes.Buffer // this goroutine's own buffer
+                    for _, l := range lines {
+                        fmt.Fprintf(&buf, "%s,%s,%d\n", l.Account, l.SKU, l.Cents)
+                    }
+                    parts[i] = buf.Bytes() // only this goroutine writes slot i
+                    return nil
+                })
+            }
+            if err := g.Wait(); err != nil {
+                return nil, err
+            }
+            return bytes.Join(parts, nil), nil // the one serial step left: a copy per batch
+        }
+      roles: { job: [2, 2], pool: [4, 7], split: [4, 7], w1: [8, 15], w2: [8, 15], w3: [8, 15], work: [8, 15], slot: [16, 16], serial: [23, 23], merge: [20, 23] }
+    again:
+      file: the same night, 16 cores
+      source: |
+        // before: 543 ms, 4.0x. Goroutines spent 52% of their time queued on mu.
+        // after:  228 ms, 9.6x. Nothing queues. Serial work: 96 ms of 2.2 s, about 4%.
+        // 32 cores: before 859 ms (slower than 8 cores), after 162 ms.
+    cost:
+      before: { text: "16 cores · 4.0x · half of all goroutine time spent waiting", value: 0.8 }
+      after: { text: "16 cores · 9.6x · no waiting", value: 0.3 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: '`GOMAXPROCS` sets how many threads run Go code at once. It defaults to the number of CPUs, and since Go 1.25 it also follows a container''s CPU limit on Linux. To see where goroutines wait for locks, call `runtime.SetMutexProfileFraction` and read the `mutex` profile from `net/http/pprof`; the `block` profile adds channel waits.'
+      seenIn: 'The runtime gives every P its own run queue and memory cache (`mcache`) so that scheduling and small allocations rarely touch a shared lock. `errgroup.Group.SetLimit` caps a pool at a core count.'
+
+  python:
+    before:
+      file: report.py
+      source: |
+        # report.py
+        def build_report(batches: list[list[Usage]], prices: PriceTable) -> str:
+            out = io.StringIO()
+            lock = threading.Lock()
+
+            def work(batch: list[Usage]) -> None:
+                lines = price(batch, prices)  # 30 ms of pure CPU
+                with lock:
+                    for l in lines:
+                        out.write(f"{l.account},{l.sku},{l.cents}\n")
+
+            with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+                list(pool.map(work, batches))  # list() re-raises worker errors
+            return out.getvalue()
+      roles: { job: [2, 2], pool: [12, 13], w1: [7, 7], w2: [7, 7], w3: [7, 7], serial: [8, 10] }
+      change:
+        - { line: 7, replace: "        lines = price(batch, prices)  # needs the GIL: threads take turns" }
+        - { line: 8, replace: "        with lock:  # and then queue here as well" }
+    after:
+      file: report.py
+      source: |
+        # report.py
+        def render(batch: list[Usage], prices: PriceTable) -> str:
+            lines = price(batch, prices)
+            return "".join(f"{l.account},{l.sku},{l.cents}\n" for l in lines)  # its own string
+
+        def build_report(batches: list[list[Usage]], prices: PriceTable) -> str:
+            with ProcessPoolExecutor() as pool:  # processes: one interpreter and GIL each
+                parts = pool.map(partial(render, prices=prices), batches)
+                return "".join(parts)  # the one serial step left, in batch order
+      roles: { job: [6, 6], pool: [7, 8], split: [7, 8], w1: [2, 4], w2: [2, 4], w3: [2, 4], work: [2, 4], slot: [4, 4], serial: [9, 9], merge: [9, 9] }
+    again:
+      file: the same night, 16 cores
+      source: |
+        # before: about 1x. The GIL lets one thread price at a time; the lock adds a queue on top.
+        # after:  16 processes price in parallel. No lock, no shared GIL.
+        # the new serial cost: pickling each batch to a worker and each string back
+    cost:
+      before: { text: "16 threads · about 1x · the GIL and the lock both serialise", value: 0.95 }
+      after: { text: "16 processes · no lock · pickling is the new serial cost", value: 0.35 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'On the default CPython build, the GIL lets one thread run Python bytecode at a time, so CPU-bound threads are all serial part: about 1x before the lock even matters. Processes each have their own interpreter. The free-threaded build (3.13t and later) runs threads in parallel, and then a shared lock costs what it costs in Go.'
+      seenIn: '`concurrent.futures.ProcessPoolExecutor` and `multiprocessing.Pool.imap` with a `chunksize` to cut pickling per task. NumPy releases the GIL inside many array operations, which is why threads can scale for numeric code.'
+
+  typescript:
+    before:
+      file: report.ts
+      source: |
+        // report.ts
+        import { Piscina } from "piscina";
+
+        const pool = new Piscina({ filename: new URL("./price-worker.js", import.meta.url).href });
+
+        export async function buildReport(batches: Usage[][]): Promise<string> {
+          let out = "";
+          await Promise.all(batches.map(async (batch) => {
+            const lines: Line[] = await pool.run(batch); // 30 ms of CPU on a worker thread
+            for (const l of lines) {
+              out += `${l.account},${l.sku},${l.cents}\n`;
+            }
+          }));
+          return out;
+        }
+      roles: { job: [6, 6], pool: [4, 4], w1: [9, 9], w2: [9, 9], w3: [9, 9], serial: [10, 12] }
+      change:
+        - { line: 9, replace: "    const lines: Line[] = await pool.run(batch); // every result is copied back into the main thread" }
+        - { line: 11, replace: "      out += `${l.account},${l.sku},${l.cents}\\n`; // one thread formats for all 16 workers" }
+    after:
+      file: report.ts
+      source: |
+        // report.ts
+        import { Piscina } from "piscina";
+
+        const pool = new Piscina({ filename: new URL("./render-worker.js", import.meta.url).href });
+
+        export async function buildReport(batches: Usage[][]): Promise<string> {
+          // each worker prices and formats its batch; one string per batch comes back
+          const parts: string[] = await Promise.all(batches.map((batch) => pool.run(batch)));
+          return parts.join(""); // the one serial step left, in batch order
+        }
+      roles: { job: [6, 6], pool: [4, 4], split: [8, 8], w1: [7, 8], w2: [7, 8], w3: [7, 8], work: [7, 8], slot: [8, 8], serial: [9, 9], merge: [9, 9] }
+    again:
+      file: the same night, 16 cores
+      source: |
+        // before: 16 worker threads price, then wait for the main thread to decode and format their lines
+        // after:  the main thread receives 64 strings and joins them once
+        // the serial part shrank from every line of the report to one join
+    cost:
+      before: { text: "16 workers · the main thread decodes and formats every line", value: 0.8 }
+      after: { text: "16 workers · the main thread only joins 64 strings", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Your JavaScript runs on one main thread, so that thread is the serial part. Every message from a worker is copied with the structured clone algorithm and decoded there. Let workers do as much as possible and send back one string, or a transferred `ArrayBuffer`, per batch. Size pools with `os.availableParallelism()`.'
+      seenIn: 'Piscina and `node:worker_threads`. libuv''s thread pool, 4 threads by default (`UV_THREADPOOL_SIZE`), which runs file system, `zlib` and some `crypto` work off the main thread.'
+
+  rust:
+    before:
+      file: report.rs
+      source: |
+        // report.rs
+        use rayon::prelude::*;
+        use std::{fmt::Write, sync::Mutex};
+
+        pub fn build_report(batches: &[Vec<Usage>], prices: &PriceTable) -> String {
+            let out = Mutex::new(String::new());
+            batches.par_iter().for_each(|batch| {
+                let lines = price(batch, prices); // 30 ms of pure CPU
+                let mut out = out.lock().unwrap();
+                for l in &lines {
+                    writeln!(out, "{},{},{}", l.account, l.sku, l.cents).unwrap();
+                }
+            });
+            out.into_inner().unwrap()
+        }
+      roles: { job: [5, 5], pool: [7, 7], w1: [8, 8], w2: [8, 8], w3: [8, 8], serial: [9, 12] }
+      change:
+        - { line: 9, replace: "        let mut out = out.lock().unwrap(); // 15 other threads queue here" }
+        - { line: 11, replace: '            writeln!(out, "{},{},{}", l.account, l.sku, l.cents).unwrap(); // formats while they wait' }
+    after:
+      file: report.rs
+      source: |
+        // report.rs
+        use rayon::prelude::*;
+        use std::fmt::Write;
+
+        pub fn build_report(batches: &[Vec<Usage>], prices: &PriceTable) -> String {
+            let parts: Vec<String> = batches
+                .par_iter()
+                .map(|batch| {
+                    let mut s = String::new(); // this task's own buffer
+                    for l in price(batch, prices) {
+                        writeln!(s, "{},{},{}", l.account, l.sku, l.cents).unwrap();
+                    }
+                    s
+                })
+                .collect(); // rayon keeps batch order
+            parts.concat() // the one serial step left
+        }
+      roles: { job: [5, 5], pool: [6, 8], split: [6, 8], w1: [9, 13], w2: [9, 13], w3: [9, 13], work: [9, 13], slot: [15, 15], serial: [16, 16], merge: [16, 16] }
+    again:
+      file: the same night, 16 cores
+      source: |
+        // before: 543 ms, 4.0x. Threads spent half their time parked on the Mutex.
+        // after:  228 ms, 9.6x. No Mutex at all; collect() gives every task its own slot.
+        // 32 cores: before 859 ms, after 162 ms.
+    cost:
+      before: { text: "16 cores · 4.0x · half of all thread time spent waiting", value: 0.8 }
+      after: { text: "16 cores · 9.6x · no waiting", value: 0.3 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'rayon''s `par_iter().map(…).collect()` gives every task its own output and keeps the order, so there is nothing to lock. For one total, `fold` then `reduce` (or `sum`) combines per-thread results in a tree instead of through a shared `Mutex`. `std::thread::available_parallelism()` reports how many threads can usefully run.'
+      seenIn: 'rayon''s `fold` + `reduce`, built on crossbeam''s work-stealing deques, where each thread pushes and pops its own queue and others steal only when idle.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The job loads the price tables alone, then hands 64 batches to a pool with one worker per core.
+    nodes: [job, pool]
+    edges: [job>pool]
+    role: split
+  - text: Each worker prices a batch and formats its lines into a buffer of its own. Nothing is shared, so no worker ever waits for another, and 16 workers really run 16 at a time.
+    nodes: [pool, w1, w2, w3]
+    edges: []
+    role: work
+  - text: { go: 'It stores the bytes in `parts[i]`, the slot for its batch. Each slot has exactly one writer, so this needs no lock, and the report keeps batch order.', python: '`pool.map` sends each string back to the parent and returns them in batch order. No worker ever touches another''s data.', typescript: '`pool.run` resolves with the string, and `Promise.all` keeps the results in batch order. The main thread does nothing per line any more.', rust: '`collect()` puts each task''s string at its batch''s index. Each slot has exactly one writer, so the compiler needs no `Mutex` to accept it.' }
+    nodes: [w1, w2, w3]
+    edges: []
+    role: slot
+  - text: After the last batch, one merge copies the parts together and the summary page runs. Serial work is now about 4% of the one-core time, so the ceiling is about 23x, and 16 workers give 9.6x.
+    nodes: [serial]
+    edges: [w1>serial, w2>serial, w3>serial]
+    role: merge
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: 5% of a job must run on one core; the rest splits perfectly. With as many cores as you like, what is the best speed-up?
+    options:
+      - text: 20x
+        correct: true
+        why: Right. Even if the parallel part took no time at all, the 5% still runs, and 1 / 0.05 = 20.
+      - text: As many times as there are cores
+        why: Only if nothing is serial. The 5% takes the same time whatever the core count, so it becomes the whole run time as cores grow.
+      - text: About 1.95x, since 95% is parallel
+        why: That would hold with two cores (1 / (0.05 + 0.95/2) = 1.9). With many cores the parallel part shrinks towards zero and the limit is 20x.
+  engineer:
+    question: A pricing job spends 90% of its CPU time in a function that runs in parallel, yet 16 workers make it only 3x faster. What do you look at first?
+    options:
+      - text: How long workers wait on locks, from a mutex or contention profile.
+        correct: true
+        why: Right. Code under a shared lock runs one at a time, so it belongs to the serial part even though it sits inside the parallel loop. The profile shows which lock and how long the queue is.
+      - text: Raise the pool to 32 workers so every core stays busy.
+        why: If a lock is the limit, the extra workers only join its queue, and the job often gets slower.
+      - text: Make the parallel pricing function faster.
+        why: It already spreads across 16 cores. Speeding it up makes workers reach the lock sooner, so the queue grows and the job barely changes.
+  deep:
+    question: On a 32-core machine, going from 8 to 32 workers made a lock-heavy job twice as slow. Which explains a drop, and not only a plateau?
+    options:
+      - text: Each handover of the lock costs more as more cores wait. The lock word and the data it guards move between cores' caches, and sleeping waiters must be woken, so the serial part itself grows with the worker count.
+        correct: true
+        why: Right. Amdahl's formula assumes the serial part has a fixed size, which gives a plateau. Contention and cache coherence make it grow with every extra worker, which bends the curve down. Gunther's Universal Scalability Law models this with its second term.
+      - text: Amdahl's law. More workers make the serial fraction larger.
+        why: In Amdahl's formula speed-up never falls as cores are added; it only flattens towards 1 / s. A drop needs a cost that grows with the number of workers.
+      - text: The parallel part takes longer when it is split more ways.
+        why: Each worker gets fewer batches, so the parallel part keeps shrinking. The extra time is spent waiting and handing over the lock.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Parallel part
+      example: pricing each batch
+      job: Work that splits across workers. Its time divides by the worker count.
+    - role: Serial part
+      example: loading prices, the merge, the summary page
+      job: Work that runs one at a time whatever the worker count. Its share of the one-core time sets the ceiling.
+    - role: Critical section
+      example: { go: "code between mu.Lock() and mu.Unlock()", python: "the body of with lock:", typescript: "everything on the main thread", rust: "while the MutexGuard lives" }
+      job: Code that one worker at a time may run. It counts as serial, even inside the parallel loop.
+    - role: Handover cost
+      example: cache lines moving between cores, waking a sleeping waiter
+      job: Overhead each time a contended lock changes hands. It grows with the queue and makes throughput fall, not just flatten.
+  useWhen:
+    - Before buying cores, estimate the serial share of a job from a one-core profile, and compute 1 / s as its ceiling.
+    - When a parallel job stops scaling, look for waiting first, in mutex, block or contention profiles, before tuning the parallel code.
+    - Give each worker its own output and merge once at the end, so the serial part is one cheap step instead of a lock on every item.
+  avoidWhen:
+    - Do not treat the code outside the parallel loop as the whole serial part. Shared locks, queues, allocators, loggers and the main thread count too.
+    - Do not size a pool by adding workers until it stops improving. Past the peak, extra workers make the job slower.
+  tradeoffs:
+    - Per-worker buffers use more memory and need a merge, which is serial work of its own.
+    - Growing the job with the cores (Gustafson) keeps efficiency high only if the serial part does not grow with the data.
+    - Finer locks shrink each critical section but add locks to order and reason about.
+  lookalikes:
+    - name: Gustafson's law
+      how: Asks how much more work fits in the same time on more cores, instead of how much faster the same work runs. Both are true; they answer different questions.
+    - name: Universal Scalability Law
+      how: Amdahl plus a coherence term that grows with the number of workers, so throughput can peak and then fall.
+    - name: Little's law
+      how: Relates requests in flight, throughput and latency in a queueing system. It describes a running system, not the limit of parallel speed-up.
+---
+
+## [concept] The part that runs one at a time
+
+**The part of a job that runs one at a time limits how much faster more cores can make it.** If 10% of the work is serial, no number of cores makes the job more than 10 times faster.
+
+That serial part is not only the code before and after the parallel loop. Any work that waits its turn behind a shared lock runs one at a time too.
+
+<Depth level={2}>
+<Term id="amdahls-law">Amdahl's law</Term> puts a number on it. If a fraction *s* of the one-core run time is serial, the best <Term id="speedup">speed-up</Term> on *n* cores is 1 / (s + (1 − s) / n). As *n* grows, the second term vanishes and the limit is 1 / s. With 5% serial that is 20x; with 10%, 10x. With 10% serial and 16 cores the best is 6.4x, so 60% of the cores you pay for sit idle or wait.
+
+The hard part is finding *s*. The <Term id="serial-fraction">serial fraction</Term> includes every <Term id="critical-section">critical section</Term>, because only one worker at a time may run one. Measure it with a profile. Do not estimate it from the shape of the code.
+</Depth>
+
+<Depth level={3}>
+Gene Amdahl made the argument in 1967 to question how much large parallel machines could deliver; the formula as we use it was written down later from his reasoning. It assumes the serial part has a fixed cost. Real shared state is worse: a contended lock costs more with every core that waits for it, so throughput can fall as cores are added. Gunther's <Term id="universal-scalability-law">Universal Scalability Law</Term> adds a term for that. In the other direction, <Term id="gustafsons-law">Gustafson's law</Term> (1988) points out that bigger machines usually get bigger jobs, so a fixed serial step shrinks as a share of the run.
+</Depth>
+
+## [problem] A report that should scale
+
+A billing service builds a nightly report. It loads the price tables, prices 64 batches of usage records, and writes a summary page. Pricing is pure CPU work, about 30 ms a batch, so the team runs one worker per core. Each worker prices its batch and appends the formatted lines to the shared report, under a lock so the lines do not interleave.
+
+On one core it takes 2.2 s. Start-up and the summary are only 80 ms of that, under 4%. On a 4-core laptop it is 3.5 times faster. Everything looks parallel.
+
+<Depth level={2}>
+The mental model is that the lock is free because it is short: about 3 ms of formatting and appending per batch, against 30 ms of pricing. With 4 workers, the lock is free almost every time a worker reaches it, so the model holds.
+</Depth>
+
+<Depth level={3}>
+The appends add up to 192 ms that can never overlap each other. That is 9% of the one-core run, more than twice the start-up and summary combined, and it hides inside the loop that everyone thinks of as the parallel part.
+</Depth>
+
+## [pain] Sixteen cores, four times faster
+
+**What happened:** the report moved to a 16-core machine to finish faster. It went from 2.2 s to 0.54 s, about 4x, barely better than the laptop. On a 32-core machine it was slower than on 8.
+
+The marked lines are why. Every worker that finishes pricing must take the one lock to append. With 16 workers, the lock is busy all the time, and half of all worker time is spent in its queue.
+
+<Depth level={2}>
+Counting only start-up and summary as serial, Amdahl promises about 10x on 16 cores. Counting the appends too, the serial share is 12% and the limit is about 8x, whatever the core count. A lock serialises its critical sections with each other, not with the pricing, so in practice this job tops out near 7x even with a perfect lock.
+</Depth>
+
+<Depth level={3}>
+The drop past 8 workers comes from <Term id="lock-contention">lock contention</Term>. Each time the lock changes hands, the next owner's core must pull in the lock word and the buffer's latest <Term id="cache-line">cache lines</Term> from the previous owner's core. Waiters that went to sleep must be woken by the kernel, which costs a <Term id="context-switch">context switch</Term>. The more waiters, the more of this traffic each handover carries, so the serial part grows with the worker count.
+</Depth>
+
+## [morph] From sixteen workers to one queue
+
+Drag the slider. The picture of 16 independent workers becomes what actually runs: 16 workers that each wait their turn for one shared step.
+
+The fix moves the formatting out of the lock entirely. Each worker formats into a buffer of its own, and one merge at the end joins the parts in batch order. The serial part shrinks to start-up, the merge and the summary: about 4% of the one-core time.
+
+<Depth level={2}>
+This is the general move: give each worker its own copy of the output, and combine once. The merge is still serial, but it is one pass of copying instead of a lock taken 64 times with a queue behind it. The same idea works for counters (one per worker, summed at the end), histograms and maps.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Writing to different elements of one slice from different goroutines is not a data race: each `parts[i]` is a separate memory location with one writer, and `g.Wait()` makes all the writes visible to the caller.</Lang>
+<Lang only="python">With processes there is no lock and no shared GIL, but the work and the results cross process boundaries by pickling. Pickling the price table once per task is serial cost in the parent; for large tables, load them once per process with the executor's `initializer`.</Lang>
+<Lang only="typescript">Structured clone of an array of objects is decoded on the receiving thread. A string per batch is far cheaper to receive than thousands of small objects, and an `ArrayBuffer` in the transfer list is moved without a copy.</Lang>
+<Lang only="rust">The before version compiles because `Mutex<String>` is `Sync`. Nothing in the type system warns about contention; the after version simply has no shared state for the borrow checker to see.</Lang>
+</Depth>
+
+## [walk] Follow one night's run
+
+One run of the fixed report, start to finish. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`errgroup.Group.SetLimit` blocks `g.Go` once the limit is reached, so at most `GOMAXPROCS` goroutines price at once. More goroutines than cores would only add scheduling and cache pressure for pure CPU work.</Lang>
+<Lang only="python">`ProcessPoolExecutor.map` submits every task up front and yields results in input order. Joining inside the `with` block consumes them before the pool shuts down.</Lang>
+<Lang only="typescript">Piscina queues tasks while all its worker threads are busy, and `maxThreads` caps the pool. Each task's argument is copied to the worker and its result copied back, so the less that crosses, the less the main thread does.</Lang>
+<Lang only="rust">rayon splits the slice recursively and lets idle threads steal halves from busy ones, so uneven batches still keep every core busy.</Lang>
+</Depth>
+
+## [again] The same night, again
+
+The same 64 batches on the same 16 cores. Nobody waits for anybody during pricing, and the job finishes in 0.23 s, 9.6 times faster than one core. On 32 cores it keeps improving, to about 13x, where the old code had fallen to 2.5x.
+
+<Depth level={2}>
+The ceiling is still there, just higher: 1 / 0.043, about 23x. The remaining serial steps are now the targets. Start-up could load the price tables once per process lifetime instead of per run; the summary could be computed from per-worker totals.
+</Depth>
+
+<Depth level={3}>
+Now let the report grow with the machine, as Gustafson suggests: 16 batches per worker. One worker finishes its 16 batches in 0.61 s. Thirty-two workers finish a report 32 times bigger in 0.74 s with own buffers, a scaled speed-up near 23x. That works because start-up and the summary do not grow with the data. The lock version needs 7.2 s for the same bigger report, because every batch still passes through the lock.
+</Depth>
+
+## [play] Add workers and watch the queue
+
+A model of the report runs on as many workers as you choose. The timeline shows what every worker did, and the chart keeps every run you make.
+
+Predict first. Then add workers until it stops helping, try an ideal lock, move the work out of the lock, and finally let the job grow with the workers.
+
+## [lens] How each language meets it
+
+Amdahl's law is about the work, not the language. What differs is where the hidden serial part lives.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+In Go and Rust it is usually a `Mutex`, or a channel every worker sends on. In Python on the default build it is the GIL, which makes CPU-bound threads serial from the start. In Node it is the main thread, which every result passes through.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="amdahl-and-scaling" />
+
+### Amdahl and Gustafson side by side
+
+Amdahl fixes the job and asks how fast more cores can run it: speed-up = 1 / (s + (1 − s) / n), where *s* is the serial share of the one-core run. Gustafson fixes the time and asks how much more work more cores can do in it: scaled speed-up = n − s′(n − 1), where *s′* is the serial share of the run on *n* cores. With 10% serial and 16 cores, Amdahl gives 6.4x and Gustafson 14.5x. They do not disagree. They measure from different ends, and Gustafson's number holds only when the serial part stays the same size as the data grows.
