@@ -1,0 +1,570 @@
+---
+title: The control plane and the node agents
+track: kubernetes
+group: Control plane
+order: 4
+summary: The API server is the only door to etcd. The scheduler, the controllers, the kubelets and kube-proxy never call each other; each watches the API for the objects it is responsible for and writes back one small change. A control-plane outage freezes change, not traffic.
+intent: Know which component does each step of a rollout, how each one learns of its work through a watch, and what keeps running when part of the control plane is gone.
+changeRequest: Show live rollout progress for every service on the release dashboard, all day.
+languages: [go, python, typescript, rust]
+glossary: [kube-apiserver-role, etcd-backing-store, kube-scheduler-role, controller-manager-role, kubelet-role, kube-proxy-role, watch-stream, pod-binding, control-plane-leader-election, node-heartbeat-lease, k8s-data-plane, informer, resource-version]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [kubernetes/desired-state-and-reconcile]
+skills: [kubernetes]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: control-plane-components
+  scenarios:
+    - try: "Press kubectl apply, then click the component you think acts next until the Service has three backends."
+      notice: "kubectl wrote one object. Seven more writes followed, each by a different component reacting to the one before, and none of them called another."
+    - try: "Stop the scheduler and scale up by two."
+      notice: "The ReplicaSet controller still creates the pods. They wait with no node, and nobody else can help, because binding is the scheduler's job alone."
+    - try: "Kill node-b's kubelet and wait in steps of 60 s."
+      notice: "At 50 s the node turns Unknown and its pod leaves the Service. At 350 s it is evicted and replaced on node-a. Its containers keep running on node-b the whole time."
+    - try: "Lose etcd quorum, then try to scale."
+      notice: "Every write fails, and the Service keeps answering from the same pods. The data plane does not need the control plane to run."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 118, h: 52, title: release dashboard, sub: GET + LIST every 1 s }
+      after:  { x: 12, y: 12, w: 140, h: 46, title: release dashboard, sub: one watch }
+    - id: context
+      kind: context
+      before: { x: 156, y: 18, w: 266, h: 236, title: kube-apiserver, sub: answers every poll }
+      after:  { x: 204, y: 120, w: 156, h: 60, title: kube-apiserver, sub: the only door to etcd }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 440, y: 30, w: 108, h: 52, title: "" }
+      after:  { x: 204, y: 30, w: 156, h: 52, title: watch streams, sub: events, not polls }
+    - id: etcd
+      kind: concrete
+      before: { x: 176, y: 72, w: 226, h: 36, title: every LIST reads all pods }
+      after:  { x: 404, y: 120, w: 144, h: 60, title: etcd, sub: Raft · majority }
+    - id: controllers
+      kind: concrete
+      before: { x: 176, y: 118, w: 226, h: 36, title: controllers share the server }
+      after:  { x: 12, y: 76, w: 140, h: 46, title: controller-manager, sub: deploy · rs · nodes }
+    - id: scheduler
+      kind: concrete
+      before: { x: 176, y: 164, w: 226, h: 36, title: so do the bindings }
+      after:  { x: 12, y: 140, w: 140, h: 46, title: kube-scheduler, sub: binds pods }
+    - id: kubelet
+      kind: concrete
+      before: { x: 440, y: 110, w: 108, h: 52, title: kubelet, sub: status late }
+      after:  { x: 12, y: 204, w: 140, h: 46, title: kubelet ×N, sub: runs · reports }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 176, y: 210, w: 226, h: 36, title: ×400 services all day }
+      after:  { x: 404, y: 204, w: 144, h: 46, title: 400 services, sub: still one watch }
+  edges:
+    - { from: client, to: strategy, label: watch }
+    - { from: controllers, to: context, label: writes }
+    - { from: scheduler, to: context }
+    - { from: kubelet, to: context }
+    - { from: context, to: etcd }
+    - { from: strategy, to: change }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: rollout.go · dashboard.go
+      source: |
+        // rollout.go: the release dashboard asks the API server every second
+        func waitRollout(ctx context.Context, cs kubernetes.Interface, ns, name string) error {
+            for {
+                d, err := cs.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+                if err != nil {
+                    return err // the pipeline marks the deploy failed and rolls back
+                }
+                pods, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: "app=" + name})
+                if err != nil {
+                    return err
+                }
+                if countReady(pods.Items) == int(*d.Spec.Replicas) {
+                    return nil
+                }
+                time.Sleep(time.Second)
+            }
+        }
+
+        // dashboard.go
+        for _, svc := range releasing {
+            go waitRollout(ctx, cs, svc.Namespace, svc.Name)
+        }
+      roles: { client: [19, 22], context: [2, 17], etcd: [8, 8], controllers: [12, 12], kubelet: [12, 12], change: [20, 21] }
+      change:
+        - { line: 13, replace: '            progress.Set(name, "done") // keep polling: the next deploy can start any time' }
+        - { line: 20, replace: 'for _, svc := range catalog.All() { // every service, all day: 400 pollers' }
+    after:
+      file: rollout.go
+      source: |
+        // rollout.go: one informer for every Deployment; events say when to look
+        func watchRollouts(ctx context.Context, cs kubernetes.Interface, report func(Progress)) error {
+            f := informers.NewSharedInformerFactory(cs, 10*time.Minute)
+            deps := f.Apps().V1().Deployments().Informer()
+            _, err := deps.AddEventHandler(cache.ResourceEventHandlerFuncs{
+                AddFunc:    func(obj any) { report(progress(obj.(*appsv1.Deployment))) },
+                UpdateFunc: func(_, obj any) { report(progress(obj.(*appsv1.Deployment))) },
+            })
+            if err != nil {
+                return err
+            }
+            f.Start(ctx.Done()) // list once, then one watch; re-lists by itself after a gap
+            if !cache.WaitForCacheSync(ctx.Done(), deps.HasSynced) {
+                return ctx.Err()
+            }
+            <-ctx.Done()
+            return nil
+        }
+
+        // progress reads what the deployment controller already wrote into status
+        func progress(d *appsv1.Deployment) Progress {
+            want := *d.Spec.Replicas
+            s := d.Status
+            done := s.ObservedGeneration >= d.Generation &&
+                s.UpdatedReplicas == want && s.Replicas == want && s.AvailableReplicas == want
+            return Progress{Name: d.Namespace + "/" + d.Name, Ready: s.AvailableReplicas, Want: want, Done: done}
+        }
+      roles: { client: [2, 2], context: [12, 15], strategy: [4, 8], controllers: [20, 26], change: [3, 4], list: [12, 15], event: [5, 8], chain: [20, 20], status: [21, 27], gap: [12, 12] }
+    again:
+      file: dashboard.go
+      source: |
+        // dashboard.go: every service, all day, still one watch
+        board := newBoard()
+        go func() {
+            if err := watchRollouts(ctx, cs, board.Set); err != nil {
+                log.Printf("rollout watch stopped: %v", err)
+            }
+        }()
+    cost:
+      before: { text: 800 requests/s · deploys failed by 429s, value: 0.9 }
+      after: { text: 1 watch · a few events a second, value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'Every component in the control plane and on the nodes is a Go program built on client-go informers: list once, watch, keep a cache, hand changes to a work queue. A `SharedInformerFactory` shares one watch per kind across every handler in the process, so ten features that care about Deployments still cost one connection.'
+      seenIn: 'kube-scheduler, kube-controller-manager, the kubelet and kube-proxy all use client-go informers. `kubectl rollout status` checks the same status fields as `progress` here. controller-runtime builds its cache on the same informers.'
+
+  python:
+    before:
+      file: rollout.py · dashboard.py
+      source: |
+        # rollout.py: the release dashboard asks the API server every second
+        def wait_rollout(ns: str, name: str) -> None:
+            while True:
+                d = apps.read_namespaced_deployment(name, ns)  # an ApiException fails the deploy
+                pods = core.list_namespaced_pod(ns, label_selector=f"app={name}")
+                if count_ready(pods.items) == d.spec.replicas:
+                    return
+                time.sleep(1)
+
+
+        # dashboard.py
+        for svc in releasing:
+            threading.Thread(target=wait_rollout, args=(svc.namespace, svc.name)).start()
+      roles: { client: [11, 13], context: [2, 8], etcd: [5, 5], controllers: [6, 6], kubelet: [6, 6], change: [12, 13] }
+      change:
+        - { line: 7, replace: '            progress[name] = "done"  # keep polling: the next deploy can start any time' }
+        - { line: 12, replace: 'for svc in catalog.all():  # every service, all day: 400 pollers' }
+    after:
+      file: rollout.py
+      source: |
+        # rollout.py: one watch for every Deployment; events say when to look
+        def watch_rollouts(report) -> None:
+            rv = None
+            while True:
+                try:
+                    if rv is None:  # first run, or the server forgot our place: list once
+                        deps = apps.list_deployment_for_all_namespaces()
+                        for d in deps.items:
+                            report(progress(d))
+                        rv = deps.metadata.resource_version
+                    for ev in watch.Watch().stream(apps.list_deployment_for_all_namespaces,
+                                                   resource_version=rv, timeout_seconds=300):
+                        rv = ev["object"].metadata.resource_version
+                        report(progress(ev["object"]))
+                except ApiException as e:
+                    if e.status == 410:  # too old to resume: list again
+                        rv = None
+                    else:  # the API being away says nothing about the apps
+                        time.sleep(2)
+
+
+        def progress(d) -> Progress:
+            want, s = d.spec.replicas, d.status  # status is written by the deployment controller
+            done = ((s.observed_generation or 0) >= d.metadata.generation
+                    and s.updated_replicas == want and s.replicas == want and s.available_replicas == want)
+            return Progress(f"{d.metadata.namespace}/{d.metadata.name}", s.available_replicas or 0, want, done)
+      roles: { client: [2, 2], context: [11, 12], strategy: [11, 14], controllers: [22, 26], change: [6, 10], list: [6, 10], event: [11, 14], chain: [23, 23], status: [22, 26], gap: [15, 19] }
+    again:
+      file: dashboard.py
+      source: |
+        # dashboard.py: every service, all day, still one watch
+        board = Board()
+        threading.Thread(target=watch_rollouts, args=(board.set,), daemon=True).start()
+    cost:
+      before: { text: 800 requests/s · deploys failed by 429s, value: 0.9 }
+      after: { text: 1 watch · a few events a second, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The official `kubernetes` client gives you `watch.Watch().stream`, a generator over one long HTTP response. It has no shared informer, so you keep the resourceVersion, reconnect when the stream ends, and list again on 410 Gone yourself, as here. kopf does all of that for operators.'
+      seenIn: 'The official `kubernetes` client''s `watch` module. kopf, which runs a watch per resource kind and calls your handlers.'
+
+  typescript:
+    before:
+      file: rollout.ts · dashboard.ts
+      source: |
+        // rollout.ts: the release dashboard asks the API server every second
+        async function waitRollout(ns: string, name: string): Promise<void> {
+          for (;;) {
+            const d = await apps.readNamespacedDeployment({ name, namespace: ns }); // a throw fails the deploy
+            const pods = await core.listNamespacedPod({ namespace: ns, labelSelector: `app=${name}` });
+            if (countReady(pods.items) === d.spec?.replicas) {
+              return;
+            }
+            await setTimeout(1_000); // from node:timers/promises
+          }
+        }
+
+        // dashboard.ts
+        for (const svc of releasing) {
+          void waitRollout(svc.namespace, svc.name);
+        }
+      roles: { client: [13, 16], context: [2, 11], etcd: [5, 5], controllers: [6, 6], kubelet: [6, 6], change: [14, 15] }
+      change:
+        - { line: 7, replace: '      progress.set(name, "done"); // keep polling: the next deploy can start any time' }
+        - { line: 14, replace: 'for (const svc of catalog.all()) { // every service, all day: 400 pollers' }
+    after:
+      file: rollout.ts
+      source: |
+        // rollout.ts: one informer for every Deployment; events say when to look
+        export async function watchRollouts(kc: KubeConfig, report: (p: Progress) => void): Promise<void> {
+          const apps = kc.makeApiClient(AppsV1Api);
+          const informer = makeInformer(kc, "/apis/apps/v1/deployments",
+            () => apps.listDeploymentForAllNamespaces());
+          informer.on(ADD, (d) => report(progress(d)));
+          informer.on(UPDATE, (d) => report(progress(d)));
+          informer.on(ERROR, () => {
+            // the API being away says nothing about the apps: start again, which lists again
+            setTimeout(() => void informer.start(), 2_000);
+          });
+          await informer.start(); // list once, then one watch
+        }
+
+        // progress reads what the deployment controller already wrote into status
+        function progress(d: V1Deployment): Progress {
+          const want = d.spec?.replicas ?? 1;
+          const s: V1DeploymentStatus = d.status ?? {};
+          const done = (s.observedGeneration ?? 0) >= (d.metadata?.generation ?? 0) &&
+            s.updatedReplicas === want && s.replicas === want && s.availableReplicas === want;
+          return { name: `${d.metadata?.namespace}/${d.metadata?.name}`, ready: s.availableReplicas ?? 0, want, done };
+        }
+      roles: { client: [2, 2], context: [4, 5], strategy: [4, 7], controllers: [15, 22], change: [4, 5], list: [12, 12], event: [6, 7], chain: [15, 15], status: [16, 22], gap: [8, 11] }
+    again:
+      file: dashboard.ts
+      source: |
+        // dashboard.ts: every service, all day, still one watch
+        const board = new Board();
+        await watchRollouts(kc, (p) => board.set(p));
+    cost:
+      before: { text: 800 requests/s · deploys failed by 429s, value: 0.9 }
+      after: { text: 1 watch · a few events a second, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`@kubernetes/client-node` has `Watch` for a raw event stream and `makeInformer` for list, watch and cache in one. The informer emits `add`, `update`, `delete` and `error`; on `error` it has stopped, and calling `start()` again lists afresh. Node runs the handlers on its one event loop, so keep them short.'
+      seenIn: '`@kubernetes/client-node` `makeInformer` and `Watch`. Dashboards and deploy tools written in TypeScript that show live cluster state.'
+
+  rust:
+    before:
+      file: rollout.rs · dashboard.rs
+      source: |
+        // rollout.rs: the release dashboard asks the API server every second
+        async fn wait_rollout(client: Client, ns: String, name: String) -> anyhow::Result<()> {
+            let deps: Api<Deployment> = Api::namespaced(client.clone(), &ns);
+            let pods: Api<Pod> = Api::namespaced(client, &ns);
+            loop {
+                let d = deps.get(&name).await?; // an error fails the deploy
+                let lp = ListParams::default().labels(&format!("app={name}"));
+                let ready = count_ready(&pods.list(&lp).await?.items);
+                if Some(ready) == d.spec.and_then(|s| s.replicas) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+
+        // dashboard.rs
+        for svc in &releasing {
+            tokio::spawn(wait_rollout(client.clone(), svc.ns.clone(), svc.name.clone()));
+        }
+      roles: { client: [16, 19], context: [2, 14], etcd: [8, 8], controllers: [9, 9], kubelet: [9, 9], change: [17, 18] }
+      change:
+        - { line: 10, replace: '            progress.set(&name, Done); // keep polling: the next deploy can start any time' }
+        - { line: 17, replace: 'for svc in catalog.all() { // every service, all day: 400 pollers' }
+    after:
+      file: rollout.rs
+      source: |
+        // rollout.rs: one watcher for every Deployment; events say when to look
+        async fn watch_rollouts(client: Client, report: impl Fn(Progress)) -> anyhow::Result<()> {
+            let deps: Api<Deployment> = Api::all(client);
+            let stream = watcher(deps, watcher::Config::default())
+                .default_backoff() // the API being away says nothing about the apps: retry
+                .applied_objects(); // lists first, then watches; re-lists after 410 Gone
+            futures::pin_mut!(stream);
+            while let Some(d) = stream.try_next().await? {
+                report(progress(&d));
+            }
+            Ok(())
+        }
+
+        // progress reads what the deployment controller already wrote into status
+        fn progress(d: &Deployment) -> Progress {
+            let want = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+            let s = d.status.clone().unwrap_or_default();
+            let done = s.observed_generation.unwrap_or(0) >= d.metadata.generation.unwrap_or(0)
+                && s.updated_replicas == Some(want) && s.replicas == Some(want)
+                && s.available_replicas == Some(want);
+            Progress { name: d.name_any(), ready: s.available_replicas.unwrap_or(0), want, done }
+        }
+      roles: { client: [2, 2], context: [3, 3], strategy: [4, 8], controllers: [15, 21], change: [3, 6], list: [4, 6], event: [8, 10], chain: [14, 14], status: [15, 22], gap: [5, 5] }
+    again:
+      file: dashboard.rs
+      source: |
+        // dashboard.rs: every service, all day, still one watch
+        let board = Arc::new(Board::default());
+        let b = board.clone();
+        tokio::spawn(async move { watch_rollouts(client, move |p| b.set(p)).await });
+    cost:
+      before: { text: 800 requests/s · deploys failed by 429s, value: 0.9 }
+      after: { text: 1 watch · a few events a second, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'kube-rs makes a watch a `Stream`. `watcher` lists, watches, and re-lists after 410 Gone; `default_backoff()` keeps it alive while the API server is away; `reflector` adds a cache; `Controller` adds a de-duplicating queue on top. Ownership makes the shared cache a cheap `Arc` clone.'
+      seenIn: '`kube::runtime::watcher`, `reflector` and `Controller` in kube-rs. Operators and dashboards written in Rust.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The dashboard's informer lists every Deployment once and opens one watch from that resourceVersion. From now on the API server pushes changes to it. Nobody polls.
+    nodes: [client, strategy, context]
+    edges: [client>strategy]
+    role: list
+  - text: You apply a new image. kube-apiserver authenticates, authorizes, admits and validates the change, stores it in etcd, and sends a MODIFIED event to every watcher of Deployments. The deployment controller gets it, and so does the dashboard.
+    nodes: [context, etcd, strategy, controllers]
+    edges: [context>etcd, controllers>context]
+    role: event
+  - text: From there each component reacts to the previous write. The deployment controller writes a ReplicaSet, the ReplicaSet controller writes Pods with no node, the scheduler writes a binding for each, and each kubelet starts its pods and writes their status. None of them calls another.
+    nodes: [controllers, scheduler, kubelet, context]
+    edges: [controllers>context, scheduler>context, kubelet>context]
+    role: chain
+  - text: The deployment controller sees the new pods become available and writes the Deployment's status. That write is one more event on the dashboard's watch, and progress reads it.
+    nodes: [controllers, context, strategy, client]
+    edges: [controllers>context, client>strategy]
+    role: status
+  - text: During a control-plane upgrade the API server restarts and the watch drops. The informer backs off, lists again and carries on. The services served traffic the whole time, so the dashboard shows a gap, not a failed deploy.
+    nodes: [client, context]
+    edges: [client>strategy]
+    role: gap
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A pod has just been bound to node-b. Which component starts its containers?
+    options:
+      - text: The kubelet on node-b, through the container runtime.
+        correct: true
+        why: Right. The kubelet watches for pods bound to its node, asks the runtime over CRI to create the sandbox and containers, and reports their status.
+      - text: kube-scheduler, as part of choosing node-b.
+        why: The scheduler only writes the binding, the pod's node name. It never contacts the node.
+      - text: kube-apiserver, when it stores the pod.
+        why: The API server stores objects and sends watch events. It runs nothing on nodes.
+  engineer:
+    question: Your control plane runs kube-scheduler on three machines. How do they avoid placing the same pod twice?
+    options:
+      - text: They compete for a Lease in kube-system. Only the holder schedules; if it stops renewing, a standby takes over within about 15 s.
+        correct: true
+        why: Right. Leader election is on by default for kube-scheduler and kube-controller-manager. The API servers need none, because they hold no state of their own.
+      - text: Each instance takes a share of the pods, split by a hash of the pod name.
+        why: Kubernetes does not shard scheduling this way. Two active schedulers with one view of the cluster would make conflicting decisions about the same free capacity.
+      - text: Only one is configured as active, and an operator switches to another if it fails.
+        why: No manual step is needed. The standbys watch the lease and take it when it expires.
+  deep:
+    question: The kubelet process on node-b crashes and stays down. The machine is otherwise fine. With default settings, what happens to the pod running there?
+    options:
+      - text: After about 50 s the node turns Unknown and the pod leaves the Service. About 300 s later it is evicted and replaced elsewhere, while its containers keep running on node-b until the kubelet returns.
+        correct: true
+        why: Right. The node lifecycle controller waits node-monitor-grace-period, then taints the node and marks its pods not ready; the default 300 s toleration delays the eviction. With no kubelet, nothing stops the old containers or confirms the deletion.
+      - text: Its containers stop at once, because the kubelet is their parent process.
+        why: The containers belong to the container runtime and its shims. A kubelet crash or restart leaves them running.
+      - text: Nothing. The containers are healthy, so the pod stays Ready.
+        why: The control plane cannot see them. Without heartbeats it assumes the node may be gone, and it acts on that after the timeouts.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: kube-apiserver
+      example: 3 replicas behind a load balancer
+      job: Authenticates, authorizes, admits and validates every request, stores objects in etcd and serves watches. The only component that talks to etcd. Stateless.
+    - role: etcd
+      example: 3 or 5 members
+      job: Stores every object. A write commits only on a majority of members.
+    - role: kube-scheduler
+      example: leader-elected
+      job: Picks a node for each pod without one and writes the binding.
+    - role: kube-controller-manager
+      example: leader-elected
+      job: Runs the built-in controllers (deployment, replicaset, endpointslice, node lifecycle, job and more), each watching its own kinds.
+    - role: kubelet
+      example: one per node
+      job: Runs the pods bound to its node through the container runtime (CRI), runs probes, reports pod status and renews the node's lease.
+    - role: kube-proxy
+      example: one per node, optional
+      job: Turns Services and EndpointSlices into the node's packet rules. Reads from the API, writes nothing.
+  useWhen:
+    - Anything that must react to cluster changes (dashboards, deploy gates, autoscalers, operators) should list once and then watch.
+    - Several parts of one process care about the same kind. Share one informer, so they share one watch and one cache.
+  avoidWhen:
+    - A one-off question, such as a script that checks one object once, needs no watch. A single GET is fine.
+    - Never read or write etcd directly. You would skip authentication, authorization, admission, validation and API versioning, and the watch cache would not see your writes.
+  tradeoffs:
+    - A watch holds a connection and the informer holds a copy of every object it watches, in memory.
+    - A watch can only resume from a recent resourceVersion. After a long gap the server answers 410 Gone and the client must list again.
+    - Events can be coalesced or missed, so handlers must treat them as wake-ups and read the current object.
+    - High availability takes several pieces: 3 or 5 etcd members, several API servers behind a load balancer, and leader election for the scheduler and controller-manager.
+  lookalikes:
+    - name: A message bus between services
+      how: Looks like publish and subscribe, but what flows is the state of objects. A subscriber that was away lists and catches up, because the API holds the current state, not a queue of messages.
+    - name: Polling the API
+      how: Gives the same answers, at the cost of a full request per client per interval. Fine for one script; a fleet of pollers is a load test.
+    - name: A central orchestrator
+      how: One process that tells each part what to do next. Kubernetes has none; each component decides from what it sees in the API.
+---
+
+## [concept] The control plane and the node agents
+
+**Every Kubernetes component talks only to the API server, and the API server is the only one that talks to etcd. Each component watches the API for objects in a state it is responsible for, does its one job, and writes the result back. The next component hears about that write through its own watch.**
+
+<Term id="kube-apiserver-role">kube-apiserver</Term> checks and stores requests in <Term id="etcd-backing-store">etcd</Term>. <Term id="kube-scheduler-role">kube-scheduler</Term> picks nodes. <Term id="controller-manager-role">kube-controller-manager</Term> runs the controllers that turn Deployments into ReplicaSets and ReplicaSets into Pods. On every node, the <Term id="kubelet-role">kubelet</Term> runs the pods bound to it, and <Term id="kube-proxy-role">kube-proxy</Term> routes Service traffic to them.
+
+<Depth level={2}>
+The API server's work on a request is fixed: authenticate, authorize, run admission (mutating, then validating), validate, store in etcd, and send the change to watchers. The scheduler does not start anything; it writes a <Term id="pod-binding">binding</Term>, the pod's node name. The kubelet talks to a container runtime such as containerd or CRI-O through CRI, gets pod networking from a CNI plugin and volumes from CSI drivers. kube-proxy is optional: some network plugins do its job themselves.
+</Depth>
+
+<Depth level={3}>
+The API server keeps no state of its own, so several copies run behind a load balancer. The scheduler and controller-manager are different: two active copies would make conflicting decisions. So each runs <Term id="control-plane-leader-election">leader election</Term> by default, competing for a Lease named after itself in kube-system. The holder renews it; the standbys take over if it goes unrenewed for the lease duration, 15 s by default, with a 10 s renew deadline and 2 s between retries.
+</Depth>
+
+## [problem] A release dashboard that polls
+
+The platform team's release dashboard shows each rollout until it finishes. For every service being deployed it runs a small poller: get the Deployment, list its pods, count the ready ones, sleep a second, repeat. With a dozen deploys a day it works well.
+
+<Depth level={2}>
+The poller's model of the cluster is a database you query. It counts pods itself instead of reading the status the deployment controller already maintains, and it treats any API error as a failed deploy.
+</Depth>
+
+<Depth level={3}>
+Each LIST makes the API server gather, filter and serialize every matching pod. A LIST without a resourceVersion is a consistent read, so the server must also confirm with etcd that its data is current. The cost grows with the number of pods in the namespace, every second, whether anything changed or not.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** show live rollout progress for every service on the release dashboard, all day.
+
+The team starts a poller for each of 400 services and keeps them running. That is 800 requests a second, half of them LISTs. The API server's priority and fairness rules keep the system components' requests in their own priority levels, so the cluster survives, but the dashboard's requests queue and start getting 429 Too Many Requests. Each 429 is an error, and each error fails a deploy.
+
+<Depth level={2}>
+Then comes a planned control-plane upgrade. For a minute the API server is unreachable, every poller returns an error, and the pipeline rolls back 40 healthy releases. The services themselves served every request during that minute. The dashboard confused "I cannot ask" with "the app is broken".
+</Depth>
+
+<Depth level={3}>
+The pods were never at risk. Running containers belong to the container runtime on each node, the kubelet keeps restarting them if they crash, and kube-proxy's rules stay in the kernel. A control plane that is down stops changes from happening, and stops you from seeing them. It does not stop the workload.
+</Depth>
+
+## [morph] Watch, like every component does
+
+Drag the slider. 400 pollers become one <Term id="watch-stream">watch</Term> on Deployments, the same mechanism the scheduler, the controllers and the kubelets use to learn of their work. Progress comes from the status the deployment controller writes, so the dashboard never counts pods itself.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+An <Term id="informer">informer</Term> lists once, then watches from that list's <Term id="resource-version">resourceVersion</Term> and keeps a local cache. Events are only a signal to look; the handler reads the whole current object. An API error now means retry later, because the API being away says nothing about the apps.
+</Depth>
+
+<Depth level={3}>
+The API server keeps a watch cache per resource, fed by one etcd watch, and fans each change out to its own watchers. 400 dashboards watching Deployments cost the API server memory for 400 connections and nothing extra in etcd. Watches resume from a resourceVersion; the server keeps a limited history, and asking for one that is too old returns 410 Gone, so the client lists again. Bookmark events move a quiet watch's resourceVersion forward so that resuming stays cheap.
+</Depth>
+
+## [walk] Follow one rollout
+
+One image change, from the dashboard's watch through every component and back. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">client-go's SharedInformerFactory runs one reflector per kind: it lists, watches, writes into a thread-safe store, and calls your handlers from one goroutine per handler. The built-in controllers add a rate-limited work queue between the handler and the reconcile.</Lang>
+<Lang only="python">`watch.Watch().stream` reads the chunked HTTP response line by line and yields one dict per event. When a server error event says 410, it raises an `ApiException` with that status, which is how the loop knows to list again.</Lang>
+<Lang only="typescript">`makeInformer` keeps its cache in a `ListWatch`. A watch that ends cleanly is reopened from the last resourceVersion; an error stops it and fires `error`, and `start()` lists from scratch.</Lang>
+<Lang only="rust">`watcher` is a state machine behind a `Stream`: list pages, then watch, then back to list on 410 Gone. Errors come out of the stream as items, and `default_backoff()` turns them into delays instead of an end.</Lang>
+</Depth>
+
+## [again] Every service, all day
+
+The same dashboard, now showing 400 services all day, holds one watch. The API server sends it an event when a Deployment's spec or status changes, a few a second at most. During the next control-plane upgrade the watch drops, the informer backs off and lists again a minute later, and nothing is rolled back.
+
+<Depth level={2}>
+Reading status rather than counting pods also makes the answer right. The deployment controller knows which ReplicaSet is new, how many of its pods are available, and whether it has seen the latest spec (observedGeneration). A pod count by label cannot tell old pods from new ones.
+</Depth>
+
+<Depth level={3}>
+The informer's cache holds every Deployment in the cluster. For 400 Deployments that is a few megabytes. If memory matters more, watch with a label or field selector, or watch metadata only.
+</Depth>
+
+## [play] Break the chain
+
+A two-node cluster with every component on the map. Apply a Deployment and, before each step, click the component you think acts next. Then break one part at a time and see where the chain stops, and what keeps serving traffic.
+
+<Depth level={2}>
+When a node's heartbeats stop, the node lifecycle controller marks it Unknown after 50 s and evicts its pods 300 s later. Those are the defaults; the playground's clock only moves when you wait.
+</Depth>
+
+## [lens] How each language watches
+
+The protocol is the same for every client: list, remember the resourceVersion, watch from it, and list again when the server says 410 Gone. Go has it built in through client-go informers, which is what every component uses. Rust's kube-rs wraps it in a `Stream`. TypeScript has an informer with a manual restart. Python gives you the raw stream and leaves the loop to you.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Whatever the language, treat an event as a reason to look, read the current object, and keep watching through API errors. The control plane can be away for a while; your app is still running.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="control-plane-components" />
+
+### What keeps running when the control plane is down
+
+| Down | Stops | Keeps working |
+|---|---|---|
+| kube-scheduler | New pods are not bound and stay Pending | Everything already running; scaling creates pods that wait |
+| kube-controller-manager | Scaling, rollouts, replacing lost pods, endpoint updates, node failure handling | Running pods and Service routing as last programmed |
+| A node's kubelet | That node's status; after 50 s it is Unknown and its pods leave Services; after 300 s more they are evicted | Its containers, until the kubelet returns and stops what was evicted |
+| kube-apiserver or etcd quorum | Every write and most reads: no deploys, no scaling, no kubectl | The <Term id="k8s-data-plane">data plane</Term>: containers, kubelet restarts of crashed containers, kube-proxy rules |
+
+The kubelet renews a <Term id="node-heartbeat-lease">node heartbeat lease</Term> every 10 s. Shorter grace periods and tolerations make the cluster react faster to dead nodes, and also evict pods during short network blips.
