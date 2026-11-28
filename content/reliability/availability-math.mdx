@@ -1,0 +1,557 @@
+---
+title: "Availability, nines and the cost of reliability"
+track: reliability
+group: Foundations
+order: 2
+summary: A request that needs several services works only when all of them do, so their availabilities multiply. Fallbacks take parts off the critical path, independent copies add nines, and copies that fail together add almost nothing.
+intent: Know what a request path can promise before you promise it, and spend effort on the part that buys the most nines.
+changeRequest: Product wants checkout at 99.9% this quarter, and risk wants every order scored by the new fraud service first.
+languages: [go, python, typescript, rust]
+glossary: [availability, nines, hard-dependency, soft-dependency, redundancy, correlated-failure, failure-domain, graceful-degradation, error-budget, slo]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: []
+skills: [reliability]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: availability-math
+  scenarios:
+    - try: "Predict the default path's monthly downtime, then read the totals."
+      notice: "About 6 hours 11 minutes. That is worse than the 3.6 hours of the weakest part alone, because every part's failures add up."
+    - try: "Switch recommendations and inventory to Fallback, then give payments and the orders database a second copy."
+      notice: "Checkout reaches 99.94%, about 26 minutes a month, and no service got any better. The biggest share left is checkout's own code."
+    - try: "Now mark the database copies as sharing a failure domain."
+      notice: "The replica's gain mostly vanishes and checkout misses 99.9% again. The parallel formula assumed the copies fail independently."
+    - try: "Switch fallback timeouts off."
+      notice: "Half of each soft dependency's failures are hangs. Without a timeout the fallback never runs, and checkout is back above 2 hours a month."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 110, h: 48, title: Shopper, sub: places an order }
+      after:  { x: 12, y: 30, w: 110, h: 48, title: Shopper, sub: places an order }
+    - id: context
+      kind: context
+      before: { x: 150, y: 14, w: 260, h: 248, title: Checkout, sub: every call required }
+      after:  { x: 150, y: 108, w: 110, h: 56, title: Checkout, sub: 99.95% own code }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 290, y: 24, w: 120, h: 52, title: "" }
+      after:  { x: 290, y: 24, w: 120, h: 52, title: Timeout, sub: + fallback }
+    - id: auth
+      kind: concrete
+      before: { x: 170, y: 48, w: 220, h: 28, title: auth.verify }
+      after:  { x: 440, y: 150, w: 110, h: 32, title: Auth }
+    - id: inventory
+      kind: concrete
+      before: { x: 170, y: 82, w: 220, h: 28, title: inventory.reserve }
+      after:  { x: 440, y: 14, w: 110, h: 32, title: Inventory }
+    - id: recs
+      kind: concrete
+      before: { x: 170, y: 116, w: 220, h: 28, title: recs.for_cart }
+      after:  { x: 440, y: 56, w: 110, h: 32, title: Recs }
+    - id: payments
+      kind: concrete
+      before: { x: 170, y: 150, w: 220, h: 28, title: payments.charge }
+      after:  { x: 440, y: 190, w: 110, h: 32, title: Payments ×2 }
+    - id: db
+      kind: concrete
+      before: { x: 170, y: 184, w: 220, h: 28, title: db.insert_order }
+      after:  { x: 440, y: 230, w: 110, h: 32, title: Orders DB ×2 }
+    - id: fraud
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 218, w: 220, h: 28, title: fraud.check }
+      after:  { x: 440, y: 98, w: 110, h: 32, title: Fraud }
+  edges:
+    - { from: client, to: context, label: checkout }
+    - { from: context, to: strategy, label: optional }
+    - { from: strategy, to: inventory }
+    - { from: strategy, to: recs }
+    - { from: strategy, to: fraud }
+    - { from: context, to: auth, label: required }
+    - { from: context, to: payments }
+    - { from: context, to: db }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: checkout.go
+      source: |
+        // checkout.go: every call must succeed, one after another
+        func (s *Server) Checkout(w http.ResponseWriter, r *http.Request) {
+            ctx := r.Context()
+            cart := cartFrom(r)
+            user, err := s.auth.Verify(ctx, r.Header.Get("Authorization"))
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            if _, err := s.inventory.Reserve(ctx, cart.Items); err != nil {
+                fail(w, err)
+                return
+            }
+            recs, err := s.recs.ForCart(ctx, cart)
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            charge, err := s.payments.Charge(ctx, user, cart.Total)
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            order, err := s.db.InsertOrder(ctx, user, cart, charge)
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            writeJSON(w, Confirmation{Order: order, Recommended: recs})
+        }
+      roles: { client: [3, 4], context: [2, 30], auth: [5, 9], inventory: [10, 13], recs: [14, 18], payments: [19, 23], db: [24, 28] }
+      change:
+        - { after: 18, add: ['    if err := s.fraud.Check(ctx, user, cart); err != nil {', '        fail(w, err) // blocked or unreachable: no order either way', '        return', '    }'] }
+    after:
+      file: checkout.go
+      source: |
+        // soft calls an optional dependency with its own timeout and returns fallback on any error.
+        func soft[T any](ctx context.Context, limit time.Duration, fallback T, call func(context.Context) (T, error)) T {
+            ctx, cancel := context.WithTimeout(ctx, limit)
+            defer cancel()
+            if v, err := call(ctx); err == nil {
+                return v
+            }
+            return fallback
+        }
+
+        func (s *Server) Checkout(w http.ResponseWriter, r *http.Request) {
+            ctx := r.Context()
+            cart := cartFrom(r)
+            user, err := s.auth.Verify(ctx, r.Header.Get("Authorization")) // hard
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            res := soft(ctx, 150*time.Millisecond, (*Reservation)(nil), func(ctx context.Context) (*Reservation, error) {
+                return s.inventory.Reserve(ctx, cart.Items) // nil: reserve stock after the order
+            })
+            recs := soft(ctx, 100*time.Millisecond, []Product(nil), func(ctx context.Context) ([]Product, error) {
+                return s.recs.ForCart(ctx, cart) // nil: no suggestions
+            })
+            charge, err := s.payments.Charge(ctx, user, cart.Total) // hard, two providers behind it
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            order, err := s.db.InsertOrder(ctx, user, cart, charge, res) // hard, replica in another zone
+            if err != nil {
+                fail(w, err)
+                return
+            }
+            writeJSON(w, Confirmation{Order: order, Recommended: recs})
+        }
+      roles: { strategy: [1, 9], context: [11, 36], client: [12, 13], auth: [14, 18], inventory: [19, 21], recs: [22, 24], payments: [25, 29], db: [30, 34], hard: [14, 18], soft: [19, 24], failover: [25, 29], write: [30, 35] }
+    again:
+      file: checkout.go
+      source: |
+        // checkout.go: fraud scoring joins as a soft dependency
+        verdict := soft(ctx, 200*time.Millisecond, fraud.Review, func(ctx context.Context) (fraud.Verdict, error) {
+            return s.fraud.Score(ctx, user, cart) // fallback: charge it, hold it for review
+        })
+        if verdict == fraud.Block {
+            http.Error(w, "order declined", http.StatusForbidden)
+            return
+        }
+    cost:
+      before: { text: "+1 hard call · +43 min down a month · 99.04%", value: 0.9 }
+      after: { text: "+1 soft call · +0 min down · 99.94%", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'Every `if err != nil { return }` makes the call above it a hard dependency, so the shape of the error handling is the shape of your availability. `context.WithTimeout` derived from `r.Context()` bounds each optional call and still ends when the client leaves. Calling the soft dependencies concurrently with `errgroup` cuts latency, but it does not change availability: the hard ones must all still succeed.'
+      seenIn: '`context.WithTimeout`. `golang.org/x/sync/errgroup`. `database/sql` connecting through a proxy that fails over between replicas. gRPC per-call deadlines.'
+
+  python:
+    before:
+      file: checkout.py
+      source: |
+        # checkout.py: every call must succeed, one after another
+        @app.post("/checkout")
+        async def checkout(cart: Cart, authorization: str = Header()) -> Confirmation:
+            user = await auth.verify(authorization)
+            await inventory.reserve(cart.items)
+            recs = await recommendations.for_cart(cart)
+            charge = await payments.charge(user, cart.total)
+            order = await db.insert_order(user, cart, charge)
+            return Confirmation(order=order, recommended=recs)
+      roles: { client: [3, 3], context: [2, 9], auth: [4, 4], inventory: [5, 5], recs: [6, 6], payments: [7, 7], db: [8, 8] }
+      change:
+        - { after: 6, add: ['    await fraud.check(user, cart)  # raises if blocked or unreachable'] }
+    after:
+      file: checkout.py
+      source: |
+        # checkout.py
+        async def soft[T](call: Awaitable[T], timeout: float, fallback: T) -> T:
+            """Await an optional dependency with its own timeout; any failure returns fallback."""
+            try:
+                async with asyncio.timeout(timeout):
+                    return await call
+            except Exception:  # TimeoutError included
+                log.warning("soft dependency failed", exc_info=True)
+                return fallback
+
+        @app.post("/checkout")
+        async def checkout(cart: Cart, authorization: str = Header()) -> Confirmation:
+            user = await auth.verify(authorization)  # hard
+            reservation = await soft(inventory.reserve(cart.items), 0.15, fallback=None)  # None: reserve later
+            recs = await soft(recommendations.for_cart(cart), 0.10, fallback=[])
+            charge = await payments.charge(user, cart.total)  # hard, two providers behind it
+            order = await db.insert_order(user, cart, charge, reservation)  # hard, replica in another zone
+            return Confirmation(order=order, recommended=recs)
+      roles: { strategy: [2, 9], context: [11, 18], client: [12, 12], auth: [13, 13], inventory: [14, 14], recs: [15, 15], payments: [16, 16], db: [17, 17], hard: [13, 13], soft: [14, 15], failover: [16, 16], write: [17, 18] }
+    again:
+      file: checkout.py
+      source: |
+        # checkout.py: fraud scoring joins as a soft dependency
+        verdict = await soft(fraud.score(user, cart), 0.2, fallback=Verdict.REVIEW)  # charge it, hold it for review
+        if verdict is Verdict.BLOCK:
+            raise HTTPException(status_code=403, detail="order declined")
+    cost:
+      before: { text: "+1 hard call · +43 min down a month · 99.04%", value: 0.9 }
+      after: { text: "+1 soft call · +0 min down · 99.94%", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'Exceptions propagate by default, so every `await` in a handler is a hard dependency unless you catch around it. `asyncio.timeout()` (Python 3.11+) cancels the awaited call when time runs out, and the cancellation reaches the HTTP client underneath. Catch narrowly in real code; `except Exception` here keeps the sketch short and still lets `CancelledError` through, because it is a `BaseException`.'
+      seenIn: '`asyncio.timeout` and `asyncio.TaskGroup`. `asyncio.gather(..., return_exceptions=True)` for optional calls in parallel. `httpx.Timeout`. Connection strings with several hosts, such as libpq''s `target_session_attrs`, for database failover.'
+
+  typescript:
+    before:
+      file: checkout.ts
+      source: |
+        // checkout.ts: every call must succeed, one after another
+        app.post("/checkout", async (req, res) => {
+          const cart: Cart = req.body;
+          const user = await auth.verify(req.get("authorization") ?? "");
+          await inventory.reserve(cart.items);
+          const recs = await recommendations.forCart(cart);
+          const charge = await payments.charge(user, cart.total);
+          const order = await db.insertOrder(user, cart, charge);
+          res.json({ order, recommended: recs });
+        });
+      roles: { client: [3, 3], context: [2, 10], auth: [4, 4], inventory: [5, 5], recs: [6, 6], payments: [7, 7], db: [8, 8] }
+      change:
+        - { after: 6, add: ['  await fraud.check(user, cart); // throws if blocked or unreachable'] }
+    after:
+      file: checkout.ts
+      source: |
+        // soft: an optional dependency with its own timeout; any failure returns the fallback
+        async function soft<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, fallback: T): Promise<T> {
+          try {
+            return await call(AbortSignal.timeout(ms));
+          } catch {
+            return fallback;
+          }
+        }
+
+        app.post("/checkout", async (req, res) => {
+          const cart: Cart = req.body;
+          const user = await auth.verify(req.get("authorization") ?? ""); // hard
+          const reservation = await soft<Reservation | null>((signal) => inventory.reserve(cart.items, { signal }), 150, null);
+          const recs = await soft<Product[]>((signal) => recommendations.forCart(cart, { signal }), 100, []);
+          const charge = await payments.charge(user, cart.total); // hard, two providers behind it
+          const order = await db.insertOrder(user, cart, charge, reservation); // hard, replica in another zone
+          res.json({ order, recommended: recs });
+        });
+      roles: { strategy: [1, 8], context: [10, 18], client: [11, 11], auth: [12, 12], inventory: [13, 13], recs: [14, 14], payments: [15, 15], db: [16, 16], hard: [12, 12], soft: [13, 14], failover: [15, 15], write: [16, 17] }
+    again:
+      file: checkout.ts
+      source: |
+        // checkout.ts: fraud scoring joins as a soft dependency
+        const verdict = await soft<Verdict>((signal) => fraud.score(user, cart, { signal }), 200, "review"); // charge it, hold it for review
+        if (verdict === "block") {
+          return res.status(403).send("order declined");
+        }
+    cost:
+      before: { text: "+1 hard call · +43 min down a month · 99.04%", value: 0.9 }
+      after: { text: "+1 soft call · +0 min down · 99.94%", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'A rejected `await` throws, and Express 5 turns an async handler''s rejection into a 500, so every `await` here is hard by default. `AbortSignal.timeout()` only helps if the client library accepts a `signal`; a call that ignores it keeps waiting after the timeout, and the fallback never runs. Run independent soft calls together with `Promise.allSettled` to save latency.'
+      seenIn: '`AbortSignal.timeout` and `AbortSignal.any`. `Promise.allSettled`. `fetch(url, { signal })`. `cockatiel` and `opossum` for timeout, fallback and circuit-breaker policies.'
+
+  rust:
+    before:
+      file: checkout.rs
+      source: |
+        // checkout.rs: every call must succeed, one after another
+        async fn checkout(
+            State(s): State<App>,
+            headers: HeaderMap,
+            Json(cart): Json<Cart>,
+        ) -> Result<Json<Confirmation>, AppError> {
+            let user = s.auth.verify(&headers).await?;
+            s.inventory.reserve(&cart.items).await?;
+            let recs = s.recs.for_cart(&cart).await?;
+            let charge = s.payments.charge(&user, cart.total).await?;
+            let order = s.db.insert_order(&user, &cart, &charge).await?;
+            Ok(Json(Confirmation { order, recommended: recs }))
+        }
+      roles: { client: [3, 5], context: [2, 13], auth: [7, 7], inventory: [8, 8], recs: [9, 9], payments: [10, 10], db: [11, 11] }
+      change:
+        - { after: 9, add: ['    s.fraud.check(&user, &cart).await?; // Err if blocked or unreachable'] }
+    after:
+      file: checkout.rs
+      source: |
+        // soft: an optional dependency with its own timeout; any failure returns the fallback
+        async fn soft<T, E>(limit: Duration, fallback: T, call: impl std::future::Future<Output = Result<T, E>>) -> T {
+            match tokio::time::timeout(limit, call).await {
+                Ok(Ok(v)) => v,
+                _ => fallback, // an error, or a timeout that dropped (and so cancelled) the call
+            }
+        }
+
+        async fn checkout(
+            State(s): State<App>,
+            headers: HeaderMap,
+            Json(cart): Json<Cart>,
+        ) -> Result<Json<Confirmation>, AppError> {
+            let user = s.auth.verify(&headers).await?; // hard
+            let reservation = soft(Duration::from_millis(150), None, async {
+                s.inventory.reserve(&cart.items).await.map(Some) // None: reserve after the order
+            })
+            .await;
+            let recs = soft(Duration::from_millis(100), Vec::new(), s.recs.for_cart(&cart)).await;
+            let charge = s.payments.charge(&user, cart.total).await?; // hard, two providers behind it
+            let order = s.db.insert_order(&user, &cart, &charge, reservation).await?; // hard, replica in another zone
+            Ok(Json(Confirmation { order, recommended: recs }))
+        }
+      roles: { strategy: [1, 7], context: [9, 23], client: [10, 12], auth: [14, 14], inventory: [15, 18], recs: [19, 19], payments: [20, 20], db: [21, 21], hard: [14, 14], soft: [15, 19], failover: [20, 20], write: [21, 22] }
+    again:
+      file: checkout.rs
+      source: |
+        // checkout.rs: fraud scoring joins as a soft dependency
+        let verdict = soft(Duration::from_millis(200), Verdict::Review, s.fraud.score(&user, &cart)).await; // charge it, hold it for review
+        if verdict == Verdict::Block {
+            return Err(AppError::Declined);
+        }
+    cost:
+      before: { text: "+1 hard call · +43 min down a month · 99.04%", value: 0.9 }
+      after: { text: "+1 soft call · +0 min down · 99.94%", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'Each `?` is a hard dependency written in one character, which makes the critical path easy to read and easy to grow by accident. `tokio::time::timeout` drops the inner future when time is up, and dropping a future cancels it, so a soft call cannot keep running behind the fallback. `tokio::join!` runs independent soft calls together.'
+      seenIn: '`tokio::time::timeout`. `tokio::join!` and `futures::future::join_all`. `tower::timeout::TimeoutLayer`. `reqwest::ClientBuilder::timeout`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Auth stays hard. Without a verified customer there is no order, so auth's 99.99% multiplies straight into checkout's.
+    nodes: [client, context, auth]
+    edges: [client>context, context>auth]
+    role: hard
+  - text: Inventory and recommendations each get a short timeout of their own. If either errors or hangs past it, checkout takes the fallback (reserve stock after the order, show no suggestions) and carries on. Their failures become degraded answers instead of errors.
+    nodes: [context, strategy, inventory, recs]
+    edges: [context>strategy, strategy>inventory, strategy>recs]
+    role: soft
+  - text: Payments is still hard, but the client can fail over to a second provider. With two independent providers at 99.9%, both are down together only 0.1% × 0.1% of the time, 99.9999% in all.
+    nodes: [context, payments]
+    edges: [context>payments]
+    role: failover
+  - text: The order write goes to a database with a replica in another zone. The path now multiplies checkout's own 99.95%, auth's 99.99% and two near-perfect parts. That is about 99.94%, or 26 minutes a month.
+    nodes: [context, db]
+    edges: [context>db]
+    role: write
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A service has a 99.9% availability target over 30 days. About how much downtime does that allow?
+    options:
+      - text: About 43 minutes.
+        correct: true
+        why: Right. 0.1% of 43,200 minutes is 43.2 minutes. Each extra nine divides it by ten, so 99.99% allows about 4.3 minutes.
+      - text: About 8.8 hours.
+        why: That is 99.9% of a whole year (525,600 minutes). Over 30 days it is a twelfth of that.
+      - text: About 4 minutes.
+        why: That is 99.99%. Each nine is a tenfold difference.
+  engineer:
+    question: A handler calls three services one after another, and fails if any of them fails. Each is 99.9% available and the handler's own code never fails. What is the best it can do?
+    options:
+      - text: About 99.7%.
+        correct: true
+        why: Right. All three must work, so 0.999 × 0.999 × 0.999 ≈ 0.997. That is about 2 hours 10 minutes a month instead of 43 minutes, assuming the three fail independently.
+      - text: 99.9%, the same as each dependency.
+        why: That would hold only if the three always failed at the same moments. Separate failures add up, so the product is lower than any single part.
+      - text: About 99.97%, because three dependencies share the load.
+        why: They do not share anything. Each one is a separate way for the request to fail.
+  deep:
+    question: Two database copies at 99% each should give 1 − 0.01² = 99.99%. A year of data shows the pair at about 99.5%. What most likely explains it?
+    options:
+      - text: Many failures hit both copies at once (same zone, same config push, same bug), so they are not independent.
+        correct: true
+        why: Right. The parallel formula multiplies the chances that each copy is down, which assumes independence. If half of each copy's downtime has a shared cause, the pair is down about 0.5% of the time, and the second copy bought almost nothing. Failover time adds a little more.
+      - text: The formula should be 0.99 × 0.99, which is about 98%.
+        why: That is the formula for two parts that must both work, in series. Copies where either one can answer go in parallel.
+      - text: Replication slows each copy down, which lowers its availability.
+        why: Replication has costs, but each copy still measured 99% on its own. The pair's number is the surprise, and it comes from the copies failing together.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Hard dependency
+      example: auth, payments, the orders database
+      job: Must answer for the request to succeed. Its availability multiplies into yours.
+    - role: Soft dependency
+      example: recommendations, inventory reservation, fraud scoring
+      job: Called behind a timeout with a fallback. Its failures become degraded answers.
+    - role: Redundant copies
+      example: two payment providers, a database replica
+      job: Any one can answer, so the part is down only when every copy is.
+    - role: Failure domain
+      example: a zone, a region, one software version
+      job: What one fault can take down together. Copies add nines only across domains.
+  useWhen:
+    - Setting an SLO, to check that the dependencies can support it before you promise it.
+    - Adding a dependency to a request path, to see what it costs in minutes a month.
+    - Choosing where to spend reliability work, by ranking parts by the failed minutes they cause.
+  avoidWhen:
+    - Treating vendor SLAs as measurements. They are promises with refunds attached; measure the real numbers where you can.
+    - Trusting the parallel formula for copies that share a zone, a deploy pipeline or a config source.
+    - Chasing a nine that users cannot see. A user on a 99% phone network cannot tell 99.99% from 99.999%.
+  tradeoffs:
+    - Fallbacks are code paths that rarely run, so they rot. Test them, for example by failing the dependency on purpose.
+    - A degraded answer has a cost too (stock oversold, orders held for review). Track degraded minutes alongside failed ones.
+    - Each extra nine costs far more than the last, in copies, regions and engineering time, and it leaves less error budget for change.
+    - Failover between copies takes time and must be safe to retry. A charge retried on a second provider needs an idempotency key.
+  lookalikes:
+    - name: SLO
+      how: The target you promise. Availability math tells you whether your design can meet it; the SLI measures whether it did.
+    - name: Circuit breaker
+      how: Stops calling a dependency that keeps failing. It makes a soft dependency fail fast; it does not by itself provide the fallback.
+    - name: Cascading failures
+      how: About load spreading from a slow part. Availability math assumes failures stay where they start; cascades are how they do not.
+---
+
+## [concept] Availability, nines and the cost of reliability
+
+**A request that needs several services works only when all of them do, so their <Term id="availability">availabilities</Term> multiply. The path is always less available than its worst part.**
+
+Availability is quoted in <Term id="nines">nines</Term>. Over a 30-day month, 99.9% allows about 43 minutes of failure, 99.99% about 4.3 minutes, and 99.999% about 26 seconds. Each extra nine divides the allowance by ten and costs far more than the one before.
+
+<Depth level={2}>
+Two rules cover most of the arithmetic. A <Term id="hard-dependency">hard dependency</Term> in series multiplies: three parts at 99.9% give 0.999³ ≈ 99.7%. <Term id="redundancy">Redundant copies</Term>, where any one can answer, are down only when all are: two at 99% give 1 − (1 − 0.99)² = 99.99%. So you raise a path's availability in three ways: fewer hard dependencies, more independent copies, or making a dependency soft with a fallback.
+</Depth>
+
+<Depth level={3}>
+Measure availability by requests rather than uptime, as good requests divided by valid requests over a window. A distributed service is rarely all up or all down. A zone outage that fails 30% of requests for an hour is 18 minutes of full outage in request terms, and an up/down probe can report it as zero or as sixty. The multiplication rules work the same on request success rates, as long as one part's failures are independent of the others'.
+</Depth>
+
+## [problem] A checkout that needs everything
+
+Checkout verifies the session, reserves stock, fetches recommendations, charges the card and writes the order. Each call is to a service with a good record: 99.9% or better, except recommendations at 99.5%. If any call fails, checkout returns an error, which is the simplest correct thing to do.
+
+<Depth level={2}>
+Every `return` on error puts the call above it on the critical path. Five services and checkout's own code all have to work at once, so checkout's availability is the product of six numbers: 0.9995 × 0.9999 × 0.999 × 0.995 × 0.999 × 0.999 ≈ 99.14%. That is about 6 hours 11 minutes of failed checkouts a month, and recommendations alone is more than half of it.
+</Depth>
+
+<Depth level={3}>
+Calling the services in parallel would make checkout faster and change nothing here. Availability depends only on which calls must succeed. The handler is also only as good as checkout's own deploys, which are a dependency too. A bad build reaches every instance, so more instances do not help with that part.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** product wants checkout at 99.9% this quarter, and risk wants every order scored by the new fraud service first.
+
+The marked lines add the fraud check the same way as every other call. The fraud service is 99.9% available, so it adds another factor of 0.999: about 43 more minutes of failed checkouts a month, taking checkout to 99.04%. The target allows 43 minutes in total. Checkout was already more than five hours over before the change, and now it is further away.
+
+<Depth level={2}>
+Making each service more reliable is the slow route. Recommendations would need to go from 99.5% to 99.99%, and every other service would need a nine more, before the product reached 99.9%. The "Calculus of Service Availability" paper gives the rule of thumb: critical dependencies need roughly one more nine than the service that relies on them.
+</Depth>
+
+<Depth level={3}>
+The independence assumption is doing quiet work in that 99.04%. If inventory and the orders database share a database cluster, their failures overlap and the real number is a little better than the product. If two services share a bad config push, they fail together. The product is the right first estimate; measurements per dependency tell you how far off it is.
+</Depth>
+
+## [morph] Change the shape of the path
+
+Drag the slider. The five required calls split in two. Auth, payments and the database stay required, with payments and the database doubled. Inventory and recommendations move behind a timeout and a fallback.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+A <Term id="soft-dependency">soft dependency</Term> needs both halves. The timeout ends the wait, and the fallback gives checkout something to do instead: reserve stock after the order, show the cart without suggestions. This is <Term id="graceful-degradation">graceful degradation</Term>. The failures do not vanish; they become degraded answers, which you should count separately.
+</Depth>
+
+<Depth level={3}>
+Copies only add nines when they fail independently. Put the replica in another zone, deploy it separately and feed it config separately. If half of each copy's downtime comes from a shared cause (a <Term id="correlated-failure">correlated failure</Term>), two 99.9% copies give about 99.95% instead of 99.9999%. The second copy then buys almost nothing. That shared cause defines the <Term id="failure-domain">failure domain</Term>, and the playground lets you see the difference.
+</Depth>
+
+## [walk] Follow one checkout through the new path
+
+One order through the new handler, from the required calls to the optional ones and back. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`soft` derives its timeout from `r.Context()`, so a client that hangs up still cancels the optional call. The deferred `cancel` releases the timer as soon as the call returns.</Lang>
+<Lang only="python">`asyncio.timeout()` cancels the task's current `await` when it expires and raises `TimeoutError` at the `async with`. The `except` turns that into the fallback.</Lang>
+<Lang only="typescript">`AbortSignal.timeout(ms)` aborts after the delay; the client must pass the signal to `fetch` (or its own transport) for the request to stop. The `catch` covers both the abort and a normal rejection.</Lang>
+<Lang only="rust">`tokio::time::timeout` returns `Err(Elapsed)` when the time is up and drops the inner future, which cancels the call. A soft call cannot linger in the background holding a connection.</Lang>
+</Depth>
+
+## [again] The fraud check, the second time
+
+The same request, in the new design. Fraud scoring joins as a soft call with a 200 ms timeout. When it cannot answer, the order is charged and held for a person to review. Checkout's failed minutes do not change at all; the cost moves to a review queue that grows only while fraud scoring is down.
+
+<Depth level={2}>
+The path now runs at about 99.94%, 26 minutes a month, inside the 99.9% target. The largest share left is checkout's own code and deploys. The next reliability work belongs there, in slower rollouts and faster rollbacks. More replicas cannot help with a bad build.
+</Depth>
+
+<Depth level={3}>
+The new number holds only while the fallbacks work. A fallback that times out after the client has already given up, or that throws on the path nobody tested, turns a soft dependency back into a hard one. Exercise the fallbacks in production by failing the optional dependency for a small share of requests.
+</Depth>
+
+## [play] Build the request path yourself
+
+Here is checkout's request path with five services. Predict its monthly downtime, then change the shape of the path. Switch a dependency to a fallback, add a copy, put the copies in one failure domain, or add a new hard dependency, and watch the failed minutes move.
+
+## [lens] How each language does it
+
+The arithmetic is the same everywhere. What differs is how visible a hard dependency is in the code and how a timeout cancels the call underneath.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+In all four languages, an error that propagates by default makes every call hard. Soft dependencies are the ones you wrote a timeout and a fallback for.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="availability-math" />
+
+### Downtime by nines
+
+| Availability | Per 30 days | Per 365 days |
+|---|---|---|
+| 99% | 7 h 12 min | 3.65 days |
+| 99.5% | 3 h 36 min | 1.83 days |
+| 99.9% | 43.2 min | 8.76 h |
+| 99.95% | 21.6 min | 4.38 h |
+| 99.99% | 4.32 min | 52.6 min |
+| 99.999% | 26 s | 5.26 min |
+
+Series (all must work): A = a₁ × a₂ × … × aₙ. Parallel (any one can answer): A = 1 − (1 − a₁)(1 − a₂)…(1 − aₙ). Both assume the parts fail independently.
