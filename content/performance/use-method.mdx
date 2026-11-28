@@ -1,0 +1,665 @@
+---
+title: The USE method
+track: performance
+group: Methods
+order: 4
+summary: For every resource, check errors, utilisation and saturation. A short fixed checklist finds the saturated resource that the dashboards you happen to have do not show.
+intent: Walk every resource of a host, hardware and software, asking three questions of each, so an investigation has a known cost and no blind spots, and know the Linux tool and runtime metric that answers each question.
+changeRequest: Compliance needs an audit row written in the same transaction as every order.
+languages: [go, python, typescript, rust]
+glossary: [use-method, utilisation, saturation, streetlight-anti-method, pressure-stall-information, iowait, littles-law]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/queues-and-utilisation]
+skills: [performance, debugging]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: use-method
+  scenarios:
+    - try: "On the first incident, predict the culprit, then check only the CPU row and press Fix on CPU."
+      notice: "The CPU is 60% busy with almost nothing waiting. The fix costs 15 minutes and p99 does not move. Busy is not the same as the bottleneck."
+    - try: "Press Show USE order and follow the highlighted cell until a row turns red."
+      notice: "Fifteen checks and 25 minutes reach the DB pool: 312 timeouts, 20 of 20 in use, 140 waiting. The streetlight path never looked there."
+    - try: "Switch to incident 2, Debug logging left on."
+      notice: "The CPU graph says 65%, but 30 points of it are iowait, idle time waiting for the disk. The disk row shows %util 99% and 18 requests queued."
+    - try: "Play the lock incident, then the regex one."
+      notice: "A lock queue shows only in saturation, with no errors and idle hardware. When the CPU really is the problem, both paths find it in under five minutes."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 112, h: 52, title: On call, sub: reads the CPU graph }
+      after:  { x: 12, y: 30, w: 112, h: 52, title: On call, sub: walks the list }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 270, h: 236, title: Orders host, sub: one graph lit }
+      after:  { x: 150, y: 30, w: 140, h: 56, title: Orders host, sub: 5 resources }
+    - id: cpu
+      kind: concrete
+      before: { x: 170, y: 64, w: 230, h: 36, title: "CPU 60%: looks fine" }
+      after:  { x: 12, y: 200, w: 112, h: 44, title: CPU, sub: busy, no queue }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 112, w: 230, h: 36, title: + audit insert }
+      after:  { x: 150, y: 200, w: 140, h: 44, title: audit insert, sub: +30 ms per order }
+    - id: pool
+      kind: concrete
+      before: { x: 170, y: 160, w: 230, h: 36, title: "pool of 20: unwatched" }
+      after:  { x: 320, y: 200, w: 120, h: 44, title: DB pool, sub: 140 waiting }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 320, y: 30, w: 130, h: 56, title: "" }
+      after:  { x: 320, y: 30, w: 130, h: 56, title: USE checklist, sub: E · U · S each }
+    - id: board
+      kind: concrete
+      appears: after
+      before: { x: 460, y: 110, w: 90, h: 56, title: "" }
+      after:  { x: 460, y: 110, w: 90, h: 56, title: pool gauges, sub: in use · waits }
+  edges:
+    - { from: client, to: context, label: pages }
+    - { from: context, to: strategy, label: listed in }
+    - { from: strategy, to: cpu, label: clears }
+    - { from: strategy, to: pool, label: flags }
+    - { from: change, to: pool, label: holds }
+    - { from: pool, to: board }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: orders.go
+      source: |
+        // orders.go
+        func openDB(dsn string) (*sql.DB, error) {
+            db, err := sql.Open("pgx", dsn)
+            if err != nil {
+                return nil, err
+            }
+            db.SetMaxOpenConns(20) // 400 orders/s × 25 ms = 10 busy: room to spare
+            return db, nil
+        }
+
+        func (s *Server) createOrder(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil) // takes a connection, or waits for one
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            if err := insertOrder(ctx, tx, o); err != nil {
+                return err
+            }
+            return tx.Commit()
+        }
+
+        // alerts.yaml: process CPU above 80% for 5 min. CPU is the only resource on the dashboard.
+      roles: { pool: [7, 7], context: [11, 21], change: [17, 19], cpu: [23, 23], client: [23, 23] }
+      change:
+        - { after: 19, add: ["    if err := insertAudit(ctx, tx, o); err != nil { // compliance: about 30 ms", "        return err", "    }"] }
+    after:
+      file: orders.go
+      source: |
+        // orders.go
+        type Check struct{ Resource, Errors, Util, Sat string }
+
+        // The USE checklist for this service: every resource, errors first.
+        var checklist = []Check{
+            {"CPU", "dmesg: machine check", "mpstat -P ALL 1", "vmstat 1: r; /proc/pressure/cpu"},
+            {"Memory", "dmesg: oom-kill", "free -m: available", "vmstat 1: si so; /proc/pressure/memory"},
+            {"Disk", "dmesg: I/O errors", "iostat -xz 1: %util", "iostat -xz 1: aqu-sz; /proc/pressure/io"},
+            {"Network", "ip -s link: errors", "sar -n DEV 1", "nstat: TcpRetransSegs"},
+            {"DB pool", "pool_timeouts_total", "go_sql_in_use_connections", "go_sql_wait_duration_seconds_total"},
+        }
+
+        var poolTimeouts = promauto.NewCounter(prometheus.CounterOpts{Name: "pool_timeouts_total"})
+
+        func openDB(dsn string) (*sql.DB, error) {
+            db, err := sql.Open("pgx", dsn)
+            if err != nil {
+                return nil, err
+            }
+            db.SetMaxOpenConns(32) // Little's law: 400/s × 55 ms = 22 busy; 22 ÷ 0.7 ≈ 32
+            prometheus.MustRegister(collectors.NewDBStatsCollector(db, "orders")) // in use, waits
+            return db, nil
+        }
+
+        func (s *Server) createOrder(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if errors.Is(err, context.DeadlineExceeded) {
+                poolTimeouts.Inc() // E: gave up waiting for a connection
+            }
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            if err := insertOrder(ctx, tx, o); err != nil {
+                return err
+            }
+            if err := insertAudit(ctx, tx, o); err != nil {
+                return err
+            }
+            return tx.Commit()
+        }
+      roles: { strategy: [4, 11], list: [4, 11], client: [4, 5], cpu: [6, 6], pool: [15, 23], errors: [13, 13], board: [21, 21], util: [21, 21], sat: [21, 21], size: [20, 20], context: [25, 41], change: [37, 39] }
+    again:
+      file: checklist.go
+      source: |
+        // 20:41, the audit insert ships again. One pass of the checklist, errors first:
+        // CPU      E 0      U 60%, busiest CPU 71%     S r 3 on 8 CPUs, cpu some 0.4%
+        // Memory   E 0      U 11 GB available          S si 0 so 0, memory some 0%
+        // Disk     E 0      U %util 14%                S aqu-sz 0.2
+        // Network  E 0      U 310 Mb/s of 10 Gb/s      S retrans 0.01%
+        // DB pool  E 0      U 22 of 32 in use          S 0 waits this minute
+        // p99 130 ms. With the old pool of 20 the last row read: E 312, U 20 of 20, S 140 waiting.
+        st := db.Stats()
+        fmt.Println(st.InUse, st.MaxOpenConnections, st.WaitCount, st.WaitDuration) // 22 32 0 0s
+    cost:
+      before: { text: "p99 900 ms · 50 min on the CPU", value: 0.85 }
+      after: { text: "p99 130 ms · one pass, 25 min", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Built in
+      note: 'The runtime reports its own saturation. `runtime/metrics` has `/sched/latencies:seconds`, how long runnable goroutines waited for a thread, and `/sched/goroutines:goroutines`, which climbs when work piles up. `/sync/mutex/wait/total:seconds` is lock saturation. `db.Stats()` gives a pool''s `InUse`, `WaitCount` and `WaitDuration`, which is U and S in one struct.'
+      seenIn: '`runtime/metrics`. `database/sql.DBStats`. `prometheus/client_golang/prometheus/collectors.NewDBStatsCollector`. The `net/http/pprof` mutex and block profiles, after `runtime.SetMutexProfileFraction` and `runtime.SetBlockProfileRate`.'
+
+  python:
+    before:
+      file: orders.py
+      source: |
+        # orders.py
+        engine = create_async_engine(
+            DSN,
+            pool_size=20,  # 400 orders/s × 25 ms = 10 busy: room to spare
+            max_overflow=0,
+            pool_timeout=2,  # seconds to wait for a connection
+        )
+
+
+        async def create_order(o: Order) -> None:
+            async with engine.begin() as conn:  # takes a connection, or waits for one
+                await insert_order(conn, o)
+
+
+        # alerts.yaml: process CPU above 80% for 5 min. CPU is the only resource on the dashboard.
+      roles: { pool: [2, 7], context: [10, 12], change: [12, 12], cpu: [15, 15], client: [15, 15] }
+      change:
+        - { after: 12, add: ["        await insert_audit(conn, o)  # compliance: about 30 ms"] }
+    after:
+      file: orders.py
+      source: |
+        # orders.py
+        # The USE checklist for this service: every resource, errors first.
+        CHECKLIST = [
+            # resource, errors, utilisation, saturation
+            ("CPU", "dmesg: machine check", "mpstat -P ALL 1", "vmstat 1: r; /proc/pressure/cpu"),
+            ("Memory", "dmesg: oom-kill", "free -m: available", "vmstat 1: si so; /proc/pressure/memory"),
+            ("Disk", "dmesg: I/O errors", "iostat -xz 1: %util", "iostat -xz 1: aqu-sz; /proc/pressure/io"),
+            ("Network", "ip -s link: errors", "sar -n DEV 1", "nstat: TcpRetransSegs"),
+            ("DB pool", "pool_timeouts_total", "pool_in_use", "pool_wait_seconds"),
+        ]
+
+        # Little's law: 400/s × 55 ms = 22 busy; 22 ÷ 0.7 ≈ 32
+        engine = create_async_engine(DSN, pool_size=32, max_overflow=0, pool_timeout=2)
+
+        POOL_IN_USE = Gauge("pool_in_use", "Connections checked out")
+        POOL_IN_USE.set_function(lambda: engine.pool.checkedout())
+        POOL_WAIT = Histogram("pool_wait_seconds", "Time to get a connection and begin")
+        POOL_TIMEOUTS = Counter("pool_timeouts_total", "Gave up waiting for a connection")
+
+
+        async def create_order(o: Order) -> None:
+            start = time.perf_counter()
+            try:
+                async with engine.begin() as conn:
+                    POOL_WAIT.observe(time.perf_counter() - start)
+                    await insert_order(conn, o)
+                    await insert_audit(conn, o)
+            except sqlalchemy.exc.TimeoutError:
+                POOL_TIMEOUTS.inc()
+                raise
+      roles: { strategy: [2, 10], list: [2, 10], client: [2, 3], cpu: [5, 5], pool: [12, 13], size: [12, 13], util: [15, 16], board: [15, 18], sat: [17, 17], errors: [18, 18], context: [21, 30], change: [27, 27] }
+    again:
+      file: checklist.py
+      source: |
+        # 20:41, the audit insert ships again. One pass of the checklist, errors first:
+        # CPU      E 0      U 60%, busiest CPU 71%     S r 3 on 8 CPUs, cpu some 0.4%
+        # Memory   E 0      U 11 GB available          S si 0 so 0, memory some 0%
+        # Disk     E 0      U %util 14%                S aqu-sz 0.2
+        # Network  E 0      U 310 Mb/s of 10 Gb/s      S retrans 0.01%
+        # DB pool  E 0      U 22 of 32 in use          S p99 wait 0.4 ms
+        # p99 130 ms. With the old pool of 20 the last row read: E 312, U 20 of 20, S 140 waiting.
+        print(engine.pool.status())
+        # Pool size: 32  Connections in pool: 10 Current Overflow: 0 Current Checked out connections: 22
+    cost:
+      before: { text: "p99 900 ms · 50 min on the CPU", value: 0.85 }
+      after: { text: "p99 130 ms · one pass, 25 min", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Manual
+      note: 'CPython reports little saturation on its own. Threads that want the GIL queue for it with no counter to show it; the process sits near one core while the others idle, and `py-spy dump` marks the thread that holds it and `py-spy record --gil` samples only the holder. `ThreadPoolExecutor` queues without a bound and keeps the depth private. For asyncio, measure loop lag yourself: sleep for a known time and record how late you wake up.'
+      seenIn: '`sqlalchemy` `pool.checkedout()`, `pool.status()` and `exc.TimeoutError`. `prometheus_client` `Gauge.set_function`. `loop.slow_callback_duration` in asyncio debug mode. The optional free-threaded build of Python 3.13 removes the GIL queue.'
+
+  typescript:
+    before:
+      file: orders.ts
+      source: |
+        // orders.ts
+        const pool = new Pool({
+          connectionString: DSN,
+          max: 20, // 400 orders/s × 25 ms = 10 busy: room to spare
+          connectionTimeoutMillis: 2000, // how long to wait for a connection
+        });
+
+        export async function createOrder(o: Order): Promise<void> {
+          const client = await pool.connect(); // takes a connection, or waits for one
+          try {
+            await client.query("BEGIN");
+            await insertOrder(client, o);
+            await client.query("COMMIT");
+          } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+          } finally {
+            client.release();
+          }
+        }
+
+        // alerts.yaml: process CPU above 80% for 5 min. CPU is the only resource on the dashboard.
+      roles: { pool: [2, 6], context: [8, 20], change: [12, 12], cpu: [22, 22], client: [22, 22] }
+      change:
+        - { after: 12, add: ["    await insertAudit(client, o); // compliance: about 30 ms"] }
+    after:
+      file: orders.ts
+      source: |
+        // orders.ts
+        // The USE checklist for this service: every resource, errors first.
+        export const checklist = [
+          { resource: "CPU", errors: "dmesg: machine check", util: "mpstat -P ALL 1", sat: "vmstat 1: r; /proc/pressure/cpu" },
+          { resource: "Memory", errors: "dmesg: oom-kill", util: "free -m: available", sat: "vmstat 1: si so; /proc/pressure/memory" },
+          { resource: "Disk", errors: "dmesg: I/O errors", util: "iostat -xz 1: %util", sat: "iostat -xz 1: aqu-sz; /proc/pressure/io" },
+          { resource: "Network", errors: "ip -s link: errors", util: "sar -n DEV 1", sat: "nstat: TcpRetransSegs" },
+          { resource: "DB pool", errors: "pool_connect_errors_total", util: "pool_in_use", sat: "pool_waiting" },
+        ] as const;
+
+        // Little's law: 400/s × 55 ms = 22 busy; 22 ÷ 0.7 ≈ 32
+        const pool = new Pool({ connectionString: DSN, max: 32, connectionTimeoutMillis: 2000 });
+
+        new Gauge({ name: "pool_in_use", help: "Connections checked out",
+          collect() { this.set(pool.totalCount - pool.idleCount); } });
+        new Gauge({ name: "pool_waiting", help: "Requests waiting for a connection",
+          collect() { this.set(pool.waitingCount); } });
+        const connectErrors = new Counter({ name: "pool_connect_errors_total", help: "Timeouts and failures getting a connection" });
+
+        export async function createOrder(o: Order): Promise<void> {
+          const client = await pool.connect().catch((err) => { connectErrors.inc(); throw err; });
+          try {
+            await client.query("BEGIN");
+            await insertOrder(client, o);
+            await insertAudit(client, o);
+            await client.query("COMMIT");
+          } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+          } finally {
+            client.release();
+          }
+        }
+      roles: { strategy: [2, 9], list: [2, 9], client: [2, 3], cpu: [4, 4], pool: [11, 12], size: [11, 12], util: [14, 15], board: [14, 18], sat: [16, 17], errors: [18, 18], context: [20, 33], change: [25, 25] }
+    again:
+      file: checklist.ts
+      source: |
+        // 20:41, the audit insert ships again. One pass of the checklist, errors first:
+        // CPU      E 0      U 60%, busiest CPU 71%     S r 3 on 8 CPUs, cpu some 0.4%
+        // Memory   E 0      U 11 GB available          S si 0 so 0, memory some 0%
+        // Disk     E 0      U %util 14%                S aqu-sz 0.2
+        // Network  E 0      U 310 Mb/s of 10 Gb/s      S retrans 0.01%
+        // DB pool  E 0      U 22 of 32 in use          S 0 waiting
+        // p99 130 ms. With the old pool of 20 the last row read: E 312, U 20 of 20, S 140 waiting.
+        console.log(pool.totalCount, pool.idleCount, pool.waitingCount); // 32 10 0
+    cost:
+      before: { text: "p99 900 ms · 50 min on the CPU", value: 0.85 }
+      after: { text: "p99 130 ms · one pass, 25 min", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Node has two queues to watch. The event loop: `monitorEventLoopDelay()` from `node:perf_hooks` records how late timers fire, which is its saturation, and `performance.eventLoopUtilization()` is its utilisation. And libuv''s thread pool, 4 threads by default (`UV_THREADPOOL_SIZE`), which runs file I/O, `dns.lookup`, and some crypto and zlib work. It has no queue-depth API, so its saturation shows up as those calls getting slow.'
+      seenIn: '`perf_hooks.monitorEventLoopDelay` and `performance.eventLoopUtilization`. `pg.Pool` `totalCount`, `idleCount` and `waitingCount`. `UV_THREADPOOL_SIZE`. `prom-client` `collectDefaultMetrics()` exports event loop lag.'
+
+  rust:
+    before:
+      file: orders.rs
+      source: |
+        // orders.rs
+        pub async fn open_db(dsn: &str) -> sqlx::Result<PgPool> {
+            PgPoolOptions::new()
+                .max_connections(20) // 400 orders/s × 25 ms = 10 busy: room to spare
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(dsn)
+                .await
+        }
+
+        pub async fn create_order(pool: &PgPool, o: &Order) -> sqlx::Result<()> {
+            let mut tx = pool.begin().await?; // takes a connection, or waits for one
+            insert_order(&mut tx, o).await?;
+            tx.commit().await
+        }
+
+        // alerts.yaml: process CPU above 80% for 5 min. CPU is the only resource on the dashboard.
+      roles: { pool: [4, 5], context: [10, 14], change: [12, 12], cpu: [16, 16], client: [16, 16] }
+      change:
+        - { after: 12, add: ["    insert_audit(&mut tx, o).await?; // compliance: about 30 ms"] }
+    after:
+      file: orders.rs
+      source: |
+        // orders.rs
+        pub struct Check { pub resource: &'static str, pub errors: &'static str, pub util: &'static str, pub sat: &'static str }
+
+        // The USE checklist for this service: every resource, errors first.
+        pub const CHECKLIST: [Check; 5] = [
+            Check { resource: "CPU", errors: "dmesg: machine check", util: "mpstat -P ALL 1", sat: "vmstat 1: r; /proc/pressure/cpu" },
+            Check { resource: "Memory", errors: "dmesg: oom-kill", util: "free -m: available", sat: "vmstat 1: si so; /proc/pressure/memory" },
+            Check { resource: "Disk", errors: "dmesg: I/O errors", util: "iostat -xz 1: %util", sat: "iostat -xz 1: aqu-sz; /proc/pressure/io" },
+            Check { resource: "Network", errors: "ip -s link: errors", util: "sar -n DEV 1", sat: "nstat: TcpRetransSegs" },
+            Check { resource: "DB pool", errors: "pool_timeouts_total", util: "pool_in_use", sat: "pool_wait_seconds" },
+        ];
+
+        pub async fn open_db(dsn: &str) -> sqlx::Result<PgPool> {
+            PgPoolOptions::new()
+                .max_connections(32) // Little's law: 400/s × 55 ms = 22 busy; 22 ÷ 0.7 ≈ 32
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(dsn)
+                .await
+        }
+
+        pub async fn create_order(pool: &PgPool, o: &Order) -> sqlx::Result<()> {
+            gauge!("pool_in_use").set((pool.size() as usize - pool.num_idle()) as f64);
+            let start = Instant::now();
+            let mut tx = pool.begin().await.inspect_err(|e| {
+                if matches!(e, sqlx::Error::PoolTimedOut) {
+                    counter!("pool_timeouts_total").increment(1);
+                }
+            })?;
+            histogram!("pool_wait_seconds").record(start.elapsed().as_secs_f64());
+            insert_order(&mut tx, o).await?;
+            insert_audit(&mut tx, o).await?;
+            tx.commit().await
+        }
+      roles: { strategy: [4, 11], list: [4, 11], client: [4, 5], cpu: [6, 6], pool: [13, 19], size: [15, 15], context: [21, 33], util: [22, 22], board: [22, 29], errors: [24, 28], sat: [29, 29], change: [31, 31] }
+    again:
+      file: checklist.rs
+      source: |
+        // 20:41, the audit insert ships again. One pass of the checklist, errors first:
+        // CPU      E 0      U 60%, busiest CPU 71%     S r 3 on 8 CPUs, cpu some 0.4%
+        // Memory   E 0      U 11 GB available          S si 0 so 0, memory some 0%
+        // Disk     E 0      U %util 14%                S aqu-sz 0.2
+        // Network  E 0      U 310 Mb/s of 10 Gb/s      S retrans 0.01%
+        // DB pool  E 0      U 22 of 32 in use          S p99 wait 0.4 ms
+        // p99 130 ms. With the old pool of 20 the last row read: E 312, U 20 of 20, S 140 waiting.
+        println!("{} open, {} idle", pool.size(), pool.num_idle()); // 32 open, 10 idle
+    cost:
+      before: { text: "p99 900 ms · 50 min on the CPU", value: 0.85 }
+      after: { text: "p99 130 ms · one pass, 25 min", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'tokio exposes runtime metrics through `Handle::current().metrics()`. Stable today: `num_workers()`, `num_alive_tasks()`, `global_queue_depth()` (tasks waiting to be picked up) and `worker_total_busy_duration(i)` (utilisation per worker). Per-worker queue depths and scheduling-latency histograms need the `tokio_unstable` cfg. The `tokio-metrics` crate adds per-task scheduled time, the async version of run-queue latency.'
+      seenIn: '`tokio::runtime::RuntimeMetrics`. `tokio-metrics` `TaskMonitor` and `RuntimeMonitor`. `sqlx::Pool::size` and `num_idle`, and `sqlx::Error::PoolTimedOut`. `spawn_blocking` runs on a separate pool, capped at 512 threads by default.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The checklist lists every resource the request touches. Four are hardware; the connection pool is software, and it counts because requests queue for it. Each resource gets the same three questions.
+    nodes: [client, context, strategy]
+    edges: [client>context, context>strategy]
+    role: list
+  - text: Errors first, because a counter is quick to read and has one meaning. CPU, memory, disk and network show none. The pool shows 312 timeouts in ten minutes.
+    nodes: [strategy, pool]
+    edges: [strategy>pool]
+    role: errors
+  - text: Utilisation. The CPUs are 60% busy, the busiest 71%, with 3 runnable threads on 8 CPUs. Busy, not saturated, so CPU is ruled out. The pool has 20 of 20 connections in use.
+    nodes: [strategy, cpu, pool]
+    edges: [strategy>cpu]
+    role: util
+  - text: Saturation. 140 requests are waiting for a connection, 480 ms each on average. That wait is the p99. Requests blocked on the pool use no CPU, which is why the CPU graph looked calm.
+    nodes: [pool, board]
+    edges: [pool>board]
+    role: sat
+  - text: "The audit insert holds each connection about 30 ms longer. Little's law sizes the fix: 400 orders a second × 55 ms = 22 connections busy. For a 70% target, 22 ÷ 0.7 rounds up to 32."
+    nodes: [change, pool]
+    edges: [change>pool]
+    role: size
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: p99 latency doubled after a deploy. The CPU graph shows 60%, the same as last week. What does the USE method tell you to do next?
+    options:
+      - text: Check errors, utilisation and saturation for every other resource too, including software ones such as connection pools and locks.
+        correct: true
+        why: Right. 60% CPU with nothing queued rules out the CPU and nothing else. The method's value is that it makes you look at the resources no graph is showing yet.
+      - text: The CPU is below 80%, so the host is healthy. Hand it to the database team.
+        why: One healthy resource says nothing about the others. The bottleneck can be a disk queue, a full pool or a lock on this same host.
+      - text: Add CPUs and see whether p99 improves.
+        why: That is a guess with a 20-minute feedback loop. Requests waiting on a pool or a disk do not need more CPU, so p99 would not move.
+  engineer:
+    question: On a Linux host, which reading is memory saturation?
+    options:
+      - text: Swapping (vmstat si and so above 0), page scanning, or a non-zero some line in /proc/pressure/memory.
+        correct: true
+        why: Right. Saturation is work waiting because the resource is full. For memory that means the kernel is reclaiming or swapping and tasks stall on it, which PSI measures directly.
+      - text: The used column in free -m above 95%.
+        why: That is utilisation, and a misleading one. The page cache fills free memory on purpose. Look at available, and then at whether anything is waiting.
+      - text: OOM kills in dmesg.
+        why: Those are errors, the third question. They often come after a long period of saturation that was already visible as swapping or reclaim.
+  deep:
+    question: iostat -xz 1 shows an NVMe drive at %util 100%, with aqu-sz 0.3 and r_await 0.2 ms. Is the drive the bottleneck?
+    options:
+      - text: Probably not. %util only means a request was in flight the whole time. An NVMe drive serves many requests in parallel, and the short queue and fast completions say it is not saturated.
+        correct: true
+        why: Right. The iostat man page warns that %util does not reflect the limits of devices that serve requests in parallel, such as RAID arrays and SSDs. Saturation, the queue and the wait, is the reliable signal there.
+      - text: Yes. 100% utilisation means the device cannot accept more work.
+        why: That holds for a device that serves one request at a time, like a single spinning disk. A drive with deep internal queues can be busy 100% of the time and still have capacity to spare.
+      - text: It cannot be known from iostat; you need a profiler.
+        why: iostat answers the question once you read the right column. A profiler shows which code issues the I/O, the next step after USE points at the disk.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Resource
+      example: CPUs, memory, disk, network, a connection pool, a lock
+      job: Anything with a finite capacity that requests can queue for. List them from the host's diagram, and add software resources and cgroup limits.
+    - role: Errors (E)
+      example: 312 pool timeouts, NIC rx errors, OOM kills
+      job: Count of failed operations. Quick to read and unambiguous, so check it first.
+    - role: Utilisation (U)
+      example: CPUs 60% busy, 20 of 20 connections in use
+      job: How busy the resource was over an interval. High is a clue, not a verdict.
+    - role: Saturation (S)
+      example: 140 requests waiting for a connection, aqu-sz 18
+      job: Work the resource has accepted but cannot serve yet. Any sustained non-zero value deserves a look.
+    - role: Checklist
+      example: { go: "[]Check", python: "CHECKLIST tuples", typescript: "checklist as const", rust: "CHECKLIST: [Check; 5]" }
+      job: The resources and the tool for each question, written down before the incident, so the pass at 3 a.m. is mechanical.
+  useWhen:
+    - Early in an incident, to find or rule out resource bottlenecks quickly. Gregg estimates it solves most server problems for a small part of the effort.
+    - On a new system, to learn what is measurable and find the blind spots: questions you cannot answer show where metrics are missing.
+    - Designing dashboards. One row per resource with three columns beats one graph per metric that someone happened to add.
+  avoidWhen:
+    - As the whole investigation. USE points at a resource; profiling, tracing or workload analysis then explain why the code uses it.
+    - For caches. A cache that is fully used is working as designed; judge it by hit ratio instead.
+  tradeoffs:
+    - Complete but not clever. Walking 18 cells costs more than a lucky guess and far less than an unlucky one.
+    - Utilisation averaged over minutes hides bursts. Saturation at one-second resolution, or PSI's 10-second average, catches them.
+    - Software resources need metrics you add yourself. A pool without an in-use gauge and a wait timer is invisible to the method.
+    - Per-CPU and per-device views matter. A system-wide 55% can hide one CPU pinned at 100% by a single thread.
+  lookalikes:
+    - name: Streetlight anti-method
+      how: Reading whatever dashboards and tools you already have. Finds the problem only when it happens to be under the light.
+    - name: RED method
+      how: Rate, errors and duration per service or endpoint. It looks at requests, from the outside; USE looks at resources, from the inside. They complement each other.
+    - name: Drill-down analysis
+      how: Start at the top metric and descend into the biggest contributor. Often the next step after USE has named the resource.
+---
+
+## [concept] The USE method
+
+**The <Term id="use-method">USE method</Term>: for every resource, check errors, <Term id="utilisation">utilisation</Term> and <Term id="saturation">saturation</Term>. A short list that you walk the same way every time finds the resource that is holding requests up, and rules out the ones that are not.**
+
+It turns "the API is slow, look around" into a finite job: a known number of questions, each with a known tool. Its value is less in the questions than in the word *every*. Most incidents are found late because nobody looked at the resource that was full.
+
+<Depth level={2}>
+Brendan Gregg defines the three words carefully. Utilisation is how busy the resource was over an interval. Saturation is work it has accepted but cannot serve yet, usually a queue or a wait time. Errors are counts of failed operations. Check errors first: a non-zero counter is quick to read and has one meaning. High utilisation alone is a clue; saturation or errors confirm a bottleneck. The resource list includes software: connection pools, thread pools, locks, file descriptor limits and container CPU quotas, which can saturate while the hardware is idle.
+</Depth>
+
+<Depth level={3}>
+Saturation is where latency comes from. A queue in front of a resource adds waiting time that grows steeply as utilisation nears 100%, so a resource can look moderately busy on a one-minute average and still queue requests in bursts. Linux reports saturation directly in a few places: the run queue (`vmstat` column `r`), swap and page scanning, the disk's average queue size (`aqu-sz` in `iostat -x`), TCP retransmits, and <Term id="pressure-stall-information">pressure stall information</Term> in `/proc/pressure/{cpu,memory,io}`, the share of time tasks were stalled on that resource, also per cgroup.
+</Depth>
+
+## [problem] An orders API watched through its CPU graph
+
+An orders service writes each order in one database transaction through a pool of 20 connections. At the evening peak of 400 orders a second, each transaction holds a connection for about 25 ms, so about 10 are busy: half the pool. The team's dashboard shows process CPU and p99 latency, and the only resource alert is CPU above 80%.
+
+Read it with the usual mental model: if the service is slow, the CPU graph will say so.
+
+<Depth level={2}>
+The pool is a resource with a queue in front of it, the same as a CPU or a disk. When all 20 connections are out, `BeginTx` and its equivalents wait. Nothing on the dashboard measures that wait, so the pool can be full without any graph changing except latency.
+</Depth>
+
+<Depth level={3}>
+Threads or tasks waiting for a connection are blocked, not running. They add nothing to CPU time. A saturated pool, disk or lock often lowers CPU utilisation, because less work gets through.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** compliance needs an audit row written in the same transaction as every order.
+
+The marked lines are the whole change. After the 20:40 deploy, p99 of `POST /orders` goes from 120 ms to 900 ms. The CPU graph sits at 60%. The on-call engineer looks at the CPU, finds it busy but under the alert, moves the service to a host with twice the CPUs and waits for traffic. p99 does not move. Fifty minutes in, the cause has not been looked at.
+
+<Depth level={2}>
+The audit insert adds about 30 ms to every transaction. Little's law gives the connections in use: 400 a second × 55 ms = 22, and the pool has 20. Arrivals exceed the pool's capacity at the peak, so requests queue for a connection and some time out after 2 seconds.
+</Depth>
+
+<Depth level={3}>
+This is the <Term id="streetlight-anti-method">streetlight anti-method</Term>: looking where the light is, at the graphs you already have, whether or not the problem could be there. Resizing the machine is the random-change method that usually follows it. The meter shows the latency and the time spent on the wrong resource.
+</Depth>
+
+## [morph] Write the checklist down, and give the pool its numbers
+
+Drag the slider. The single CPU graph becomes a checklist of every resource with three questions each, and the pool, a software resource, gets the metrics that answer them: timeouts, connections in use, and time spent waiting.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The checklist lives with the service, so it is written once, in daylight, and read at 3 a.m. Each row names the tool for each question. Where a question has no tool, you have found a blind spot before the incident instead of during it.
+</Depth>
+
+<Depth level={3}>
+For each hardware row the tool is a standard Linux one: `mpstat -P ALL 1` gives utilisation per CPU, which catches one CPU pinned by a single thread when the average looks fine; `vmstat 1` gives the run queue `r` and swap `si`/`so`; `iostat -xz 1` gives `%util` and `aqu-sz`; `sar -n DEV 1` gives throughput per interface; `nstat` and `ip -s link` give retransmits, drops and errors.
+</Depth>
+
+## [walk] One pass of the checklist
+
+The pass that finds the pool, resource by resource. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`collectors.NewDBStatsCollector` reads `db.Stats()` at scrape time and exports `go_sql_in_use_connections` (U), `go_sql_wait_count_total` and `go_sql_wait_duration_seconds_total` (S). The error counter is the one thing `database/sql` cannot know, because the timeout comes from the caller's context.</Lang>
+<Lang only="python">`engine.begin()` checks a connection out of SQLAlchemy's pool and raises `sqlalchemy.exc.TimeoutError` after `pool_timeout` seconds. The histogram times checkout plus `BEGIN`, close enough to the wait; `checkedout()` is the number in use.</Lang>
+<Lang only="typescript">`pg.Pool` keeps a list of waiting callers, and `waitingCount` is its length: saturation as a number. `connect()` rejects after `connectionTimeoutMillis`; with the default of 0 it waits forever, which hides saturation as latency.</Lang>
+<Lang only="rust">`pool.begin()` waits up to `acquire_timeout` and returns `sqlx::Error::PoolTimedOut` if no connection frees up. sqlx does not count waiters, so the wait is timed around `begin()`.</Lang>
+</Depth>
+
+## [again] The audit insert, the second time
+
+The same deploy with the checklist in place. One pass takes about 25 minutes the first time and a few minutes once it is a dashboard: CPU, memory, disk and network show no errors and nothing waiting. The pool row shows 22 of 32 connections in use and no waits. p99 stays at 130 ms. Had the pool still been 20, the same row would have read 312 timeouts, 20 of 20, and 140 waiting, in the first pass.
+
+<Depth level={2}>
+Alert on saturation and errors, not on utilisation. A pool at 100% use with nobody waiting is working well; a pool at 80% with waiters is already adding latency to the tail.
+</Depth>
+
+<Depth level={3}>
+Resources hide inside resources. In a container, add the CPU quota: `cpu.stat` reports `nr_throttled` and `throttled_usec`, and `cpu.pressure` gives PSI for the cgroup. A quota can saturate at 25% of the machine's CPU.
+</Depth>
+
+## [play] An incident on a simulated host
+
+An API got slow. You predict the culprit, then investigate a simulated host, one check at a time, while a clock runs. When you have fixed it, two scripted investigators replay the same incident: one reads only the CPU dashboards, the other walks the USE checklist.
+
+## [lens] How each runtime shows saturation
+
+Every runtime has queues of its own on top of the host's: goroutines waiting for a thread, Python threads waiting for the GIL, callbacks waiting for Node's event loop, tasks waiting for a tokio worker. They belong on the checklist as software resources.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+The pattern is the same everywhere: utilisation is how much of the pool or loop is busy, saturation is how long work waits for it, and errors are rejections and timeouts. If the runtime does not report the wait, time it yourself around the acquire.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">The scheduler latency histogram `/sched/latencies:seconds` is the Go version of the kernel's run queue latency: time from runnable to running. It rises when `GOMAXPROCS` is lower than the work, for example under a container quota.</Lang>
+<Lang only="python">Only one thread runs Python bytecode at a time, so CPU-bound threads saturate the GIL long before the machine. The sign is one core busy, the others idle, and latency rising with thread count.</Lang>
+<Lang only="typescript">Event-loop delay is saturation of the one thread that runs every callback. A 200 ms synchronous JSON parse adds up to 200 ms to every request queued behind it, whatever the CPU graph says.</Lang>
+<Lang only="rust">A blocking call inside an async task holds a worker thread, and the tasks queued on that worker wait. Rising `global_queue_depth()` with idle-looking CPUs often means exactly that; move the call to `spawn_blocking`.</Lang>
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="use-method" />
+
+### A Linux checklist
+
+| Resource | Errors | Utilisation | Saturation |
+|---|---|---|---|
+| CPU | `dmesg` machine-check events | `mpstat -P ALL 1`: 100 − %idle per CPU | `vmstat 1` `r` above the CPU count; `/proc/pressure/cpu` |
+| Memory | OOM kills in `dmesg`, `oom_kill` in `/proc/vmstat` | `free -m`: available | `vmstat 1` `si`/`so`; `sar -B` page scans; `/proc/pressure/memory` |
+| Disk | I/O errors in `dmesg`; `smartctl` | `iostat -xz 1` `%util` (serial devices only) | `iostat -xz 1` `aqu-sz`, `r_await`, `w_await`; `/proc/pressure/io` |
+| Network | `ip -s link` errors; `sar -n EDEV 1` | `sar -n DEV 1` throughput against link speed | `ip -s link` dropped; `nstat` `TcpRetransSegs`, `TcpExtListenOverflows` |
+| CPU quota (cgroup v2) | none | `cpu.stat` `usage_usec` against the quota | `cpu.stat` `nr_throttled`, `throttled_usec`; `cpu.pressure` |
+| Connection pool | acquire timeouts | in use ÷ max | waiters, wait time |
+
+`%iowait` belongs to the disk row, not the CPU row: it is <Term id="iowait">idle CPU time</Term> while disk I/O was outstanding. In PSI, the `some` line is the share of time at least one task was stalled, and `full` the share when all non-idle tasks were stalled at once.
+
+### Saturation from inside the runtime
+
+```go
+// Go: time runnable goroutines waited to run, and goroutines alive
+s := []metrics.Sample{{Name: "/sched/latencies:seconds"}, {Name: "/sched/goroutines:goroutines"}}
+metrics.Read(s)
+lat := s[0].Value.Float64Histogram() // buckets of scheduling delay
+n := s[1].Value.Uint64()
+```
+
+```python
+# Python asyncio: loop lag is how late a 100 ms sleep wakes up
+async def watch_loop_lag(gauge: Gauge) -> None:
+    while True:
+        start = time.perf_counter()
+        await asyncio.sleep(0.1)
+        gauge.set(time.perf_counter() - start - 0.1)
+```
+
+```ts
+// Node: event-loop delay as a histogram, in nanoseconds
+import { monitorEventLoopDelay } from "node:perf_hooks";
+const h = monitorEventLoopDelay({ resolution: 20 });
+h.enable();
+setInterval(() => { console.log(h.percentile(99) / 1e6, "ms p99 lag"); h.reset(); }, 10_000);
+```
+
+```rust
+// Rust: tokio's stable runtime metrics
+let m = tokio::runtime::Handle::current().metrics();
+let queued = m.global_queue_depth(); // tasks waiting for a worker
+let busy: Duration = (0..m.num_workers()).map(|i| m.worker_total_busy_duration(i)).sum();
+```
