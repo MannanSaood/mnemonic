@@ -1,0 +1,515 @@
+---
+title: Inside select
+track: go-internals
+group: Channels and goroutines
+order: 8
+summary: Random choice, lock ordering, nil channels, default, timeouts. A select shuffles its ready cases every time, waits on all of its channels at once, and has no first case.
+intent: For any select, know which case can run, how often each one wins, and when the loop parks, spins or never wakes.
+changeRequest: After the intake service began closing the jobs channel on deploy, the push batcher pinned a CPU core, and under steady traffic its once-a-second flush stopped happening.
+languages: [go, python, typescript, rust]
+glossary: [select-poll-order, nil-channel-case, select-default-case, lock-ordering, sudog, goroutine-park, done-channel]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/channels-hchan]
+skills: [concurrency, go-runtime]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: select
+  scenarios:
+    - try: "Leave ctx cancelled and jobs ready, predict, then run 1,000×. Then put ctx.Done() last and run again."
+      notice: "ctx.Done() wins about half the selects either way. Each shutdown handles about one more push after cancel, and some handle several."
+    - try: "Set ctx to not cancelled and close jobs, with retries and the flush timer idle. Run 1,000× on the naive loop."
+      notice: "Every select takes the zero Push from the closed channel. The worker never parks: a core spins on nothing."
+    - try: "Switch to the fixed loop and run 1,000× again, then run once until it parks and fire the flush timer."
+      notice: "The first select sees ok == false and sets jobs to nil. The next one parks with a sudog on each remaining channel, and the timer wakes it."
+    - try: "In the flush timer panel, try each push interval."
+      notice: "time.After in the loop never fires while pushes come faster than once a second. The ticker flushes ten times in ten seconds."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: worker
+      kind: client
+      before: { x: 12, y: 108, w: 104, h: 52, title: run loop, sub: { go: Batcher.Run, python: run(), typescript: run(), rust: run() } }
+      after:  { x: 12, y: 108, w: 104, h: 52, title: run loop, sub: { go: Batcher.Run, python: run(), typescript: run(), rust: run() } }
+    - id: select
+      kind: context
+      before: { x: 146, y: 14, w: 240, h: 244, title: { go: select, python: wait_for, typescript: Promise.race, rust: "select!" }, sub: "you think: top case first" }
+      after:  { x: 146, y: 14, w: 240, h: 50, title: { go: selectgo, python: wait_for, typescript: for await, rust: "select!" }, sub: { go: "shuffle · lock · scan · park", python: "one get, one deadline", typescript: "one pending read", rust: "biased; in written order" } }
+    - id: pick
+      kind: strategy
+      appears: after
+      before: { x: 146, y: 84, w: 240, h: 72, title: "" }
+      after:  { x: 146, y: 84, w: 240, h: 72, title: { go: pollorder, python: first to finish, typescript: first to settle, rust: branch order }, sub: { go: "random, every select", python: "get() or the deadline", typescript: "next push or abort", rust: "random unless biased;" } }
+    - id: waiters
+      kind: strategy
+      appears: after
+      before: { x: 146, y: 176, w: 240, h: 72, title: "" }
+      after:  { x: 146, y: 176, w: 240, h: 72, title: { go: lockorder + sudogs, python: one deadline, typescript: losers keep running, rust: losers dropped }, sub: { go: "by address · one per case", python: "made once, outside", typescript: "so keep one read open", rust: "their futures cancelled" } }
+    - id: done
+      kind: concrete
+      before: { x: 420, y: 14, w: 128, h: 50, title: { go: ctx.Done(), python: stop event, typescript: AbortSignal, rust: token }, sub: "first, so it wins" }
+      after:  { x: 420, y: 14, w: 128, h: 50, title: { go: ctx.Done(), python: stop event, typescript: AbortSignal, rust: token }, sub: "checked first" }
+    - id: jobs
+      kind: concrete
+      before: { x: 420, y: 76, w: 128, h: 50, title: { go: jobs, python: jobs queue, typescript: push events, rust: jobs rx }, sub: "closed on deploy" }
+      after:  { x: 420, y: 76, w: 128, h: 50, title: { go: jobs, python: jobs queue, typescript: push events, rust: jobs rx }, sub: { go: "nil once closed", python: "one get at a time", typescript: "one read at a time", rust: "off once closed" } }
+    - id: retries
+      kind: concrete
+      before: { x: 420, y: 138, w: 128, h: 50, title: { go: retries, python: (same queue), typescript: (same events), rust: retries rx }, sub: stays open }
+      after:  { x: 420, y: 138, w: 128, h: 50, title: { go: retries, python: (same queue), typescript: (same events), rust: retries rx }, sub: stays open }
+    - id: tick
+      kind: concrete
+      appears: change
+      before: { x: 420, y: 200, w: 128, h: 50, title: { go: time.After, python: timeout=1.0, typescript: sleep(1000), rust: sleep(1s) }, sub: "new every loop" }
+      after:  { x: 420, y: 200, w: 128, h: 50, title: { go: Ticker, python: next_flush, typescript: setInterval, rust: interval }, sub: "made once" }
+  edges:
+    - { from: worker, to: select, label: each loop }
+    - { from: select, to: pick }
+    - { from: pick, to: jobs, label: polls }
+    - { from: waiters, to: tick, label: parks on }
+    - { from: waiters, to: done }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: batcher.go
+      source: |
+        // batcher.go
+        func (b *Batcher) Run(ctx context.Context, jobs, retries <-chan Push) {
+            for {
+                select {
+                case <-ctx.Done(): // listed first, so shutdown wins
+                    b.flush()
+                    return
+                case p := <-jobs:
+                    b.add(p)
+                case p := <-retries:
+                    b.add(p)
+                case <-time.After(time.Second):
+                    b.flush()
+                }
+            }
+        }
+      roles: { worker: [2, 16], select: [4, 14], done: [5, 7], jobs: [8, 9], retries: [10, 11], tick: [12, 13] }
+      change:
+        - { line: 5, replace: '        case <-ctx.Done(): // listed first, yet loses about half the time' }
+        - { line: 8, replace: '        case p := <-jobs: // closed: ready forever, p is the zero Push' }
+        - { line: 12, replace: '        case <-time.After(time.Second): // a new timer every loop: never fires under load' }
+    after:
+      file: batcher.go
+      source: |
+        // batcher.go
+        func (b *Batcher) Run(ctx context.Context, jobs, retries <-chan Push) {
+            tick := time.NewTicker(time.Second) // one timer for the whole loop
+            defer tick.Stop()
+            defer b.flush()
+            for jobs != nil || retries != nil {
+                if ctx.Err() != nil { // select has no order: check shutdown first
+                    return
+                }
+                select {
+                case <-ctx.Done(): // wakes a parked select; the check above returns
+                case p, ok := <-jobs:
+                    if !ok {
+                        jobs = nil // closed: a nil channel is never ready
+                        continue
+                    }
+                    b.add(p)
+                case p, ok := <-retries:
+                    if !ok {
+                        retries = nil
+                        continue
+                    }
+                    b.add(p)
+                case <-tick.C:
+                    b.flush()
+                }
+            }
+        }
+      roles: { worker: [2, 28], select: [10, 26], pick: [10, 10], waiters: [10, 10], check: [7, 9], done: [11, 11], jobs: [12, 17], retries: [18, 23], tick: [24, 25], shuffle: [10, 10], nilcase: [13, 16], park: [24, 25] }
+    again:
+      file: the same deploy
+      source: |
+        // pushes every 300 ms; intake closes jobs at t = 0; retries stays open
+        // t = 0 s      first select: ok == false, jobs = nil
+        // t = 0-30 s   the worker parks between pushes: CPU near 0%
+        // every 1 s    tick.C fires: 30 flushes, no push waits more than 1 s
+        // SIGTERM      ctx.Err() != nil at the loop top: 0 pushes after cancel
+    cost:
+      before: { text: "1 core at 100% · 0 flushes in 30 s", value: 0.92 }
+      after: { text: "near 0% CPU · a flush every 1 s", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: '`select` is a statement with runtime support: `runtime.selectgo` picks uniformly among ready cases, so order in the source is never a priority. A nil channel switches a case off, `default` makes the whole select non-blocking, and `select {}` blocks forever.'
+      seenIn: '`ctx.Done()` exists to be a select case, and `context.Background().Done()` returns nil, a case that never fires. `time.Ticker.C`, `time.Timer.C` and `time.After` deliver on channels. `reflect.Select` runs a select over cases built at run time.'
+
+  python:
+    before:
+      file: batcher.py
+      source: |
+        # batcher.py
+        async def run(self, stop: asyncio.Event) -> None:
+            while not stop.is_set():  # retries are put back on the same queue
+                try:
+                    push = await asyncio.wait_for(self.jobs.get(), timeout=1.0)
+                except TimeoutError:
+                    await self.flush()
+                    continue
+                self.add(push)
+            await self.flush()
+      roles: { worker: [2, 10], select: [5, 5], done: [3, 3], jobs: [5, 5], retries: [5, 5], tick: [6, 8] }
+      change:
+        - { line: 5, replace: '            push = await asyncio.wait_for(self.jobs.get(), timeout=1.0)  # a new 1 s timeout every loop' }
+    after:
+      file: batcher.py
+      source: |
+        # batcher.py
+        async def run(self, stop: asyncio.Event) -> None:
+            loop = asyncio.get_running_loop()
+            next_flush = loop.time() + 1.0  # one deadline, not one per get()
+            try:
+                while not stop.is_set():
+                    timeout = max(0.0, next_flush - loop.time())
+                    try:
+                        self.add(await asyncio.wait_for(self.jobs.get(), timeout))
+                    except TimeoutError:
+                        pass  # the deadline passed with no push
+                    if loop.time() >= next_flush:
+                        await self.flush()
+                        next_flush = loop.time() + 1.0
+            finally:
+                await self.flush()
+      roles: { worker: [2, 16], select: [9, 9], pick: [9, 9], waiters: [4, 4], check: [6, 6], done: [6, 6], jobs: [9, 9], retries: [9, 9], tick: [12, 14], shuffle: [7, 9], nilcase: [10, 11], park: [9, 9] }
+    again:
+      file: the same deploy
+      source: |
+        # pushes every 300 ms for 30 s
+        # every get() waits only until next_flush, never a fresh second
+        # 30 flushes, no push waits more than about 1 s
+        # stop.set(): the loop ends after the current get() returns or times out
+    cost:
+      before: { text: "0 flushes while pushes arrive every 300 ms", value: 0.8 }
+      after: { text: "a flush every 1 s", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'asyncio has no select statement. `asyncio.wait(tasks, return_when=FIRST_COMPLETED)` is the closest, and it returns every task that finished, in a set, for you to handle. Nothing is chosen at random. A cancelled `Queue.get()` leaves the item in the queue, so a timeout loses no push. Python 3.12 queues cannot be closed; `Queue.shutdown()` arrived in 3.13.'
+      seenIn: '`asyncio.wait` with `FIRST_COMPLETED`, `asyncio.wait_for`, the `asyncio.timeout()` context manager (3.11+), `asyncio.TaskGroup`.'
+
+  typescript:
+    before:
+      file: batcher.ts
+      source: |
+        // batcher.ts
+        async run(signal: AbortSignal): Promise<void> {
+          const pushes = on(this.source, "push", { signal });
+          while (!signal.aborted) { // retries are emitted as "push" too
+            const next = await Promise.race([pushes.next(), sleep(1000)]);
+            if (next === undefined) await this.flush();
+            else this.add(next.value[0] as Push);
+          }
+          await this.flush();
+        }
+      roles: { worker: [2, 10], select: [5, 5], done: [4, 4], jobs: [5, 5], retries: [5, 5], tick: [6, 6] }
+      change:
+        - { line: 5, replace: '    const next = await Promise.race([pushes.next(), sleep(1000)]); // a new timer every loop; the loser keeps running' }
+    after:
+      file: batcher.ts
+      source: |
+        // batcher.ts
+        async run(signal: AbortSignal): Promise<void> {
+          const tick = setInterval(() => void this.flush(), 1000); // one timer for the loop
+          try {
+            for await (const [push] of on(this.source, "push", { signal })) {
+              this.add(push as Push); // one pending read at a time: no push is lost
+            }
+          } catch (err) {
+            if (!signal.aborted) throw err; // abort ends the wait with an AbortError
+          } finally {
+            clearInterval(tick);
+            await this.flush();
+          }
+        }
+      roles: { worker: [2, 14], select: [5, 5], pick: [5, 5], waiters: [5, 6], check: [8, 9], done: [8, 9], jobs: [5, 6], retries: [5, 6], tick: [3, 3], shuffle: [5, 5], nilcase: [6, 6], park: [5, 5] }
+    again:
+      file: the same deploy
+      source: |
+        // pushes every 300 ms for 30 s
+        // setInterval fires every second: 30 flushes
+        // one next() is pending at a time, so every push reaches add()
+        // abort: the iterator throws AbortError, finally flushes once
+    cost:
+      before: { text: "0 flushes under load · a push lost after each quiet second", value: 0.85 }
+      after: { text: "a flush every 1 s · 0 pushes lost", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Node has no select. `Promise.race` settles with the first promise to settle, but the others keep running: a losing `next()` still takes the next event, and nobody reads it. Keep one pending read, and stop work with an `AbortSignal`, not by losing a race.'
+      seenIn: '`Promise.race` and `Promise.any`, `AbortSignal.timeout()` and `AbortSignal.any()`, `events.on(emitter, name, { signal })`, `setInterval`.'
+
+  rust:
+    before:
+      file: batcher.rs
+      source: |
+        // batcher.rs
+        async fn run(mut self, mut jobs: Receiver<Push>, mut retries: Receiver<Push>, token: CancellationToken) {
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break, // listed first, so shutdown wins
+                    Some(p) = jobs.recv() => self.add(p),
+                    Some(p) = retries.recv() => self.add(p),
+                    _ = sleep(Duration::from_secs(1)) => self.flush().await,
+                }
+            }
+            self.flush().await;
+        }
+      roles: { worker: [2, 12], select: [4, 9], done: [5, 5], jobs: [6, 6], retries: [7, 7], tick: [8, 8] }
+      change:
+        - { line: 5, replace: '            _ = token.cancelled() => break, // branches are tried in random order' }
+        - { line: 6, replace: '            Some(p) = jobs.recv() => self.add(p), // closed: None, branch quietly off' }
+        - { line: 8, replace: '            _ = sleep(Duration::from_secs(1)) => self.flush().await, // a new sleep every loop' }
+    after:
+      file: batcher.rs
+      source: |
+        // batcher.rs
+        async fn run(mut self, mut jobs: Receiver<Push>, mut retries: Receiver<Push>, token: CancellationToken) {
+            let mut tick = interval(Duration::from_secs(1)); // one timer for the loop
+            let (mut jobs_open, mut retries_open) = (true, true);
+            while jobs_open || retries_open {
+                tokio::select! {
+                    biased; // poll in written order: shutdown first
+                    _ = token.cancelled() => break,
+                    p = jobs.recv(), if jobs_open => match p {
+                        Some(p) => self.add(p),
+                        None => jobs_open = false, // closed: switch the branch off
+                    },
+                    p = retries.recv(), if retries_open => match p {
+                        Some(p) => self.add(p),
+                        None => retries_open = false,
+                    },
+                    _ = tick.tick() => self.flush().await,
+                }
+            }
+            self.flush().await;
+        }
+      roles: { worker: [2, 21], select: [6, 18], pick: [7, 7], waiters: [6, 6], check: [7, 8], done: [8, 8], jobs: [9, 12], retries: [13, 16], tick: [17, 17], shuffle: [6, 7], nilcase: [11, 11], park: [17, 17] }
+    again:
+      file: the same deploy
+      source: |
+        // pushes every 300 ms; intake drops its jobs sender at t = 0
+        // first recv() after that: None, jobs_open = false
+        // tick fires every second: 30 flushes
+        // token.cancel(): biased; polls it first, so 0 pushes after cancel
+    cost:
+      before: { text: "0 flushes under load · closed jobs unnoticed", value: 0.75 }
+      after: { text: "a flush every 1 s · exits when both inputs close", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: '`tokio::select!` polls its branches in random order by default, like Go; `biased;` makes it poll top to bottom. When a branch''s pattern does not match, such as `Some(p)` getting `None`, that branch is off for the rest of that call. The losing futures are dropped, which cancels them, so use cancel-safe calls like `recv()` and `tick()` in a loop.'
+      seenIn: '`tokio::select!` with `biased;` and `, if` preconditions, `futures::select!` and `select_biased!`, `tokio::time::interval`, `tokio_util::sync::CancellationToken`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: 'Each turn of the loop starts with `ctx.Err()`. A select has no order, so this plain check is the only way to make shutdown win every time.', python: 'Each turn of the loop checks `stop.is_set()` first. Python runs this in order, so shutdown is noticed as soon as the current wait ends.', typescript: 'Abort ends the wait itself: `events.on` with `{ signal }` throws an `AbortError` as soon as the signal fires, and the catch block swallows only that error.', rust: '`biased;` makes `select!` poll the branches top to bottom, so `token.cancelled()` is always looked at first.' }
+    nodes: [worker, done]
+    edges: []
+    role: check
+  - text: { go: 'The select starts. `selectgo` drops nil cases, shuffles the rest into a fresh poll order, sorts them by channel address into a lock order, and locks every channel in that order.', python: '`wait_for` starts one `get()` and arms one timeout, measured to the shared deadline, not a fresh second.', typescript: 'The loop holds exactly one pending read. Nothing is raced, so no read is left behind to eat a push.', rust: 'Each turn, `select!` polls the enabled branches in written order and takes the first that is ready.' }
+    nodes: [select, pick, waiters]
+    edges: [select>pick]
+    role: shuffle
+  - text: { go: 'Pass 1 walks the poll order. A closed channel counts as ready, so `jobs` is taken with `ok == false`. The code sets `jobs = nil`, and every later select leaves that case out.', python: 'When the deadline passes first, `wait_for` cancels the `get()`. A cancelled get leaves the queue untouched, so no push is lost.', typescript: 'Each push goes straight to `add`. The interval timer flushes on its own schedule, untouched by how busy the loop is.', rust: 'When `jobs` is closed, `recv()` returns `None`. The code sets `jobs_open = false`, and the `, if` precondition keeps that branch off from then on.' }
+    nodes: [pick, jobs]
+    edges: [pick>jobs]
+    role: nilcase
+  - text: { go: 'Nothing ready, no default: pass 2 puts one sudog on each channel and parks. The ticker fires, wins the race to wake the worker, and pass 3 removes the other sudogs.', python: 'When `loop.time()` reaches `next_flush`, the batch is flushed and the deadline moves on by one second, however many pushes came in between.', typescript: 'The interval was created once, so it fires every second while pushes keep arriving.', rust: '`tick.tick()` comes from one `interval` made before the loop, so it fires every second while pushes keep arriving.' }
+    nodes: [waiters, tick, done]
+    edges: [waiters>tick, waiters>done]
+    role: park
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A select has two ready cases. `case <-ctx.Done():` is written first and `case p := <-jobs:` second. Which one runs?"
+    options:
+      - text: One of them, chosen at random. Each wins about half the time.
+        correct: true
+        why: Right. The runtime shuffles the cases on every select and takes the first ready one in that order. Where a case is written makes no difference.
+      - text: The ctx.Done() case, because select checks cases from top to bottom.
+        why: That is how switch works, not select. The Go spec says a ready case is chosen by uniform pseudo-random selection.
+      - text: Both, one after the other, in source order.
+        why: A select runs exactly one case. The other stays ready for the next select.
+  engineer:
+    question: "After the producer closes `jobs`, a worker looping over `select { case p := <-jobs: ... case <-tick.C: ... }` pins a CPU core. What is the right fix?"
+    options:
+      - text: Receive with `p, ok := <-jobs`, and when ok is false set `jobs = nil` so that case can never be chosen again.
+        correct: true
+        why: Right. A closed channel is always ready, so the case wins forever. A nil channel is never ready, and the runtime leaves its case out of the select entirely.
+      - text: Add a `default` case, so the select does not block.
+        why: Default runs only when nothing is ready. The closed channel is always ready, so nothing changes; and once the closed case is fixed, default would make the loop spin whenever it is idle.
+      - text: Move the jobs case to the end of the select.
+        why: Source order gives no priority. The closed case is ready on every select, so it still wins whenever nothing else is ready, and about half the time when one other case is.
+  deep:
+    question: Why does `selectgo` lock the select's channels in order of their hchan addresses?
+    options:
+      - text: Two goroutines selecting on the same channels, written in different orders, could otherwise each hold one channel lock and wait for the other's.
+        correct: true
+        why: Right. One global order, by address, means no cycle of goroutines waiting on each other's locks can form. The random choice is made separately, by the poll order.
+      - text: So the cases are checked in the order the channels were created.
+        why: Cases are checked in the poll order, a fresh random shuffle. The lock order only decides which lock is taken first.
+      - text: So the garbage collector can find the parked goroutine's sudogs.
+        why: The garbage collector does not need the order. The fixed order exists so that concurrent selects can never deadlock on each other's channel locks.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: selectgo
+      example: runtime.selectgo
+      job: Runs one select. Shuffles, locks, scans, and parks or picks a case.
+    - role: Poll order
+      example: pollorder
+      job: A fresh random order of the non-nil cases. The first ready case in it wins.
+    - role: Lock order
+      example: lockorder
+      job: The same cases sorted by channel address, so locks are always taken in one global order.
+    - role: sudog per case
+      example: one on each channel's recvq or sendq
+      job: Lets one parked goroutine wait on every channel at once. The first to fire wins; the rest are removed.
+  useWhen:
+    - Waiting on work, a cancel signal and a timer at the same time.
+    - Making one send or receive non-blocking with default.
+    - Switching off an input that is finished, by setting its channel to nil.
+  avoidWhen:
+    - You need one case to win when several are ready. Check it before the select, or nest a second select.
+    - A default case would run in a loop with nothing ready. That is a busy loop; block instead.
+    - A timeout should cover the whole loop. time.After inside the loop restarts every iteration.
+  tradeoffs:
+    - Random choice prevents one busy channel from starving the others, at the cost of any priority.
+    - Each select locks every non-nil channel it names, so a select over many busy channels contends on all of them.
+    - A parked select costs one sudog per case, and waking it means relocking every channel.
+    - A closed channel is always ready. Forgetting ok turns a finished input into a spin.
+  lookalikes:
+    - name: switch
+      how: Checks cases top to bottom and runs the first match. select has no order.
+    - name: tokio::select!
+      how: Random order by default, top to bottom with biased;. Losing futures are dropped.
+    - name: Promise.race
+      how: Settles with the first promise, but the losers keep running and can consume data.
+---
+
+## [concept] Inside select
+
+**A `select` waits on several channel operations at once and runs exactly one that is ready, chosen at random.** If none is ready it parks until one is, unless there is a `default`, which runs instead.
+
+That rule has three consequences worth carrying around. Source order is not a priority. A closed channel is always ready. A nil channel never is.
+
+<Depth level={2}>
+Every time a select runs, the runtime shuffles its cases into a new <Term id="select-poll-order">poll order</Term> and takes the first ready one. Over many runs, each ready case wins equally often. That stops one busy channel from starving the rest, and it means no case is ever "checked first". A <Term id="nil-channel-case">nil channel case</Term> is left out completely, and the <Term id="select-default-case">default case</Term> makes the whole select non-blocking.
+</Depth>
+
+<Depth level={3}>
+The compiler turns a select into an array of cases on the goroutine's stack, each a channel and a pointer to the value, and calls `runtime.selectgo`. It handles small selects itself: `select {}` parks forever, one case with no default is a plain channel operation, and one case plus `default` becomes a non-blocking `selectnbsend` or `selectnbrecv`. Everything else goes through `selectgo` in `runtime/select.go`.
+</Depth>
+
+## [problem] A batcher with a timeout
+
+A push-notification batcher reads pushes from two channels, new jobs and retries, adds them to a batch, and flushes the batch once a second. On shutdown it flushes and returns. `ctx.Done()` is listed first so that shutdown wins.
+
+It works. In testing, both channels stay open, pushes come in bursts with quiet seconds between them, and shutdown is quick.
+
+<Depth level={2}>
+The mental model behind this code is a `switch`: cases are tried top to bottom, the timeout is a timer that runs alongside the loop, and a finished input simply goes quiet. All three are wrong for `select`.
+</Depth>
+
+<Depth level={3}>
+The test hid all of it. With quiet seconds between bursts, `time.After` gets to fire. Nobody closed `jobs` in the test. And `ctx.Done()` really does win when nothing else is ready, which is the usual state at the moment a test cancels.
+</Depth>
+
+## [pain] The intake starts closing jobs
+
+**What happened:** the intake service began closing `jobs` when it shut down for a deploy. Every batcher instance pinned a core and sent a stream of empty notifications. Under the steady daytime load of a push every 300 ms, the once-a-second flush stopped happening at all, and pushes sat in the batch until shutdown.
+
+The three marked lines explain it. A closed channel is ready forever, so `<-jobs` returns the zero `Push` at once, every time it is chosen. `time.After` makes a new one-second timer each time the loop goes round, and a push always arrives before it expires. And `ctx.Done()` being first does nothing.
+
+<Depth level={2}>
+With jobs closed and retries quiet, the jobs case is the only ready case, so it wins every select. The loop never parks, which is why CPU went to 100%. When retries does have work, the closed jobs case still wins about half the selects. And at shutdown, with both ctx.Done() and jobs ready, each select is a coin flip: on average one more push is handled after cancel, and now and then several.
+</Depth>
+
+<Depth level={3}>
+A goroutine profile during the incident shows the batcher running, not parked in `select`, because it never parks. The runtime cannot tell that this is wrong: receiving the zero value from a closed channel is a valid operation. Since Go 1.23 the abandoned `time.After` timers are collected without being stopped, so memory is fine, but each loop still makes a new timer, and the deadline restarts every time.
+</Depth>
+
+## [morph] From switch to selectgo
+
+Drag the slider. The `switch` you imagined becomes what `selectgo` does: a random poll order, a lock order by address, and one waiting sudog per case.
+
+The code changes in three ways. The ticker is made once, outside the loop. A closed input is set to nil, so its case drops out, and the loop ends when both inputs are done. Shutdown is checked with `ctx.Err()` before the select, because the select itself has no order.
+
+<Depth level={2}>
+Two other ways to get priority exist. A nested select tries the urgent channel with `default` first, then falls through to the full select. Or the urgent case's body re-checks: if `ctx.Err() != nil`, drop the push and return. The loop-top check is the simplest, and it covers the case that matters, a cancel that has already happened.
+</Depth>
+
+<Depth level={3}>
+`context.Background().Done()` returns nil, so a worker given a background context has a nil case: it never fires, and nothing breaks. `time.After` is fine for a one-shot wait. In a loop, use a `time.Ticker`, or one `time.Timer` and call `Reset` when the batch starts. Since Go 1.23, timer channels are unbuffered, so `Reset` and `Stop` no longer leave a stale tick behind.
+</Depth>
+
+## [walk] Follow one select
+
+One turn of the fixed loop, through the real mechanism. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">In pass 1, a receive case checks, in this order, for a parked sender, then a buffered value, then the closed flag. A send case checks closed first, which panics, then a parked receiver, then a free slot. If nothing is ready and there is a `default`, `selectgo` unlocks and returns -1. Otherwise pass 2 takes a <Term id="sudog">sudog</Term> for every case, marks it `isSelect`, queues it on that channel's `recvq` or `sendq` in lock order, and <Term id="goroutine-park">parks</Term>. Whoever wakes the goroutine must win a compare-and-swap on `g.selectDone`; a second channel firing at the same moment loses and skips this sudog. On wake, pass 3 relocks every channel and removes the sudogs that lost.</Lang>
+<Lang only="python">`asyncio.wait_for` wraps the `get()` in a timeout. If the timeout fires first, the get task is cancelled. `Queue.get` handles cancellation by removing its waiter, so an item put at the same moment stays in the queue for the next get.</Lang>
+<Lang only="typescript">`events.on` returns an async iterator that queues events and pending `next()` calls separately. Each `next()` takes the next event, whoever is waiting on it. That is why racing a `next()` and dropping it loses a push: the event is delivered to a promise nobody awaits.</Lang>
+<Lang only="rust">`tokio::select!` polls each enabled branch's future. Without `biased;`, it starts at a random branch each call. When one completes and its pattern matches, the others are dropped before the handler runs. `mpsc::Receiver::recv` and `Interval::tick` are cancel safe, so dropping them loses nothing.</Lang>
+</Depth>
+
+## [again] The same deploy, again
+
+The intake closes `jobs` during a deploy, under the same daytime load. The first select after the close sees `ok == false` and sets `jobs` to nil. From then on the worker parks between pushes and uses almost no CPU. The ticker flushes every second regardless of how often pushes arrive. On SIGTERM, the loop-top check returns, and no push is handled after cancel.
+
+<Depth level={2}>
+Export the batch size at each flush and the time since the last flush. If the ticker ever stops firing, the second number tells you at once. And log when an input closes; a quiet nil case is correct, but it should not be a surprise.
+</Depth>
+
+<Depth level={3}>
+A <Term id="lock-ordering">fixed lock order</Term> is what makes this safe at scale. Many batchers can select on the same `retries` channel and on different `jobs` channels at once. Each select locks its channels in address order, so no two of them can each hold a lock the other is waiting for.
+</Depth>
+
+## [play] Run the select yourself
+
+One batcher loop, four channels. You set each channel ready, idle, closed or nil, then run one select to watch `selectgo`'s steps, or a thousand to see the pattern.
+
+Predict first: with shutdown under way and jobs still queued, how often does `ctx.Done()` win? Then close a channel, nil one, add a default, and compare the naive loop with the fixed one.
+
+## [lens] How each language meets it
+
+Go and Rust have a real select, and both choose at random among ready branches. Python and Node have no select; they race awaitables, and the language decides what happens to the losers.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+The question to ask in each language is what happens to the branches that lose. In Go, a losing case did nothing: its channel operation never happened. In Rust, the losing futures are dropped and so cancelled. In Python, `wait_for` cancels what it wraps. With `Promise.race`, the losers keep running, and anything they consume is lost.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="select" />
+
+### Nil, closed and default at a glance
+
+A receive from a nil channel is never ready, so its case is skipped. A receive from a closed channel is always ready and returns the zero value with `ok == false`. A send case on a closed channel panics as soon as the poll order reaches it. `default` runs only when no other case is ready, and `select {}`, with no cases at all, blocks forever. When every case is nil and there is no default, the select blocks forever too.
