@@ -1,0 +1,539 @@
+---
+title: What a goroutine is
+track: go-internals
+group: Channels and goroutines
+order: 1
+summary: A goroutine is a function call with a small growable stack, scheduled by the Go runtime onto a few OS threads. Starting one is cheap; waiting for it and bounding it are your job.
+intent: Know what a goroutine costs next to a thread, what `go f()` does and does not promise, and how to start thousands of them safely.
+changeRequest: Send the month-end invoice email to all 10,000 customers, not only the 300 in the pilot.
+languages: [go, python, typescript, rust]
+glossary: [goroutine, go-statement, os-thread, gomaxprocs, closure, loopvar-per-iteration, sync-waitgroup, errgroup, bounded-concurrency, concurrency-vs-parallelism, event-loop]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: []
+skills: [concurrency, go-runtime]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: goroutine-basics
+  scenarios:
+    - try: "Make a prediction, then send the invoices with one goroutine per email. Then run one thread per email."
+      notice: "Both finish in about 3 s, because the work is waiting on the network. The goroutines reserve about 20 MiB of stack on 5 OS threads. The threads reserve about 78 GiB of address space on 10,001 OS threads."
+    - try: "Keep one goroutine per email and set main to sleep 2 s, then to return right after the loop."
+      notice: "The sleep passes for the fast sends and silently drops the 500 slow ones. Returning right away drops all 10,000. No error is logged either way."
+    - try: "Turn on the 100 requests/s limit. Run one goroutine per email, then errgroup with SetLimit 50, then 20."
+      notice: "Unbounded, 9,900 sends come back 429. A limit of 50 still overruns the API. A limit of 20, which is 100 per second times 0.2 s per call, sends all 10,000 with no rejections."
+    - try: "Set go.mod to go 1.21 and run one goroutine per email."
+      notice: "10,000 emails go out, all to the last customer. Every closure read the one shared loop variable after the loop had finished."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: main
+      kind: client
+      before: { x: 12, y: 30, w: 112, h: 48, title: main, sub: { go: "go send(inv)", python: "Thread(daemon)", typescript: "mailer.send(…)", rust: "tokio::spawn(…)" } }
+      after:  { x: 12, y: 30, w: 112, h: 48, title: main, sub: { go: "g.Wait()", python: "TaskGroup", typescript: "allSettled", rust: ".await" } }
+    - id: rt
+      kind: context
+      before: { x: 150, y: 14, w: 270, h: 246, title: background jobs, sub: "they finish on their own?" }
+      after:  { x: 150, y: 30, w: 150, h: 48, title: { go: Go runtime, python: event loop, typescript: event loop, rust: tokio }, sub: "few OS threads" }
+    - id: lim
+      kind: strategy
+      appears: after
+      before: { x: 440, y: 110, w: 110, h: 50, title: "" }
+      after:  { x: 330, y: 24, w: 220, h: 60, title: "limit 20", sub: { go: "errgroup.SetLimit", python: "Semaphore(20)", typescript: "pLimit(20)", rust: "for_each_concurrent(20)" } }
+    - id: g
+      kind: concrete
+      before: { x: 170, y: 60, w: 230, h: 32, title: "one per email, all at once" }
+      after:  { x: 12, y: 190, w: 112, h: 48, title: { go: goroutine, python: task, typescript: promise, rust: future }, sub: { go: "2 KB stack", python: coroutine, typescript: "one event loop", rust: "state machine" } }
+    - id: api
+      kind: concrete
+      before: { x: 170, y: 102, w: 230, h: 32, title: "email API takes anything" }
+      after:  { x: 160, y: 190, w: 112, h: 48, title: email API, sub: "100 req/s" }
+    - id: exit
+      kind: concrete
+      before: { x: 170, y: 144, w: 230, h: 32, title: "sleep 2 s, then exit" }
+      after:  { x: 300, y: 190, w: 112, h: 48, title: exit, sub: "after all sends" }
+    - id: batch
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 208, w: 230, h: 32, title: "10,000 invoices" }
+      after:  { x: 438, y: 190, w: 112, h: 48, title: "10,000", sub: invoices }
+  edges:
+    - { from: main, to: lim, label: asks }
+    - { from: lim, to: g, label: starts }
+    - { from: g, to: api, label: calls }
+    - { from: rt, to: g, label: schedules }
+    - { from: main, to: exit, label: then }
+    - { from: batch, to: lim }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: notify.go · main.go
+      source: |
+        // notify.go
+        func NotifyInvoicesReady(ctx context.Context, invs []Invoice) {
+            for _, inv := range invs {
+                go func() {
+                    err := mailer.Send(ctx, inv.Email, invoiceReady(inv))
+                    if err != nil {
+                        log.Printf("invoice %s: %v", inv.ID, err)
+                    }
+                }()
+            }
+        }
+
+        // cmd/invoice-mailer/main.go: runs on the 1st of the month
+        func main() {
+            ctx := context.Background()
+            invs := billing.ReadyInvoices(ctx, "pilot") // 300 customers
+            NotifyInvoicesReady(ctx, invs)
+            time.Sleep(2 * time.Second) // let the sends finish
+        }
+      roles: { main: [13, 19], g: [3, 10], api: [5, 8], exit: [18, 18], batch: [16, 16], rt: [4, 4] }
+      change:
+        - { line: 16, replace: 'invs := billing.ReadyInvoices(ctx, "all") // 10,000 customers' }
+    after:
+      file: notify.go · main.go
+      source: |
+        // notify.go
+        // At most 20 sends in flight: 100 requests/s × 0.2 s per call.
+        const maxInFlight = 20
+
+        func NotifyInvoicesReady(ctx context.Context, invs []Invoice) error {
+            var g errgroup.Group // no shared ctx: one bad address does not cancel the rest
+            g.SetLimit(maxInFlight)
+            for _, inv := range invs {
+                g.Go(func() error { // blocks while 20 are in flight
+                    err := mailer.Send(ctx, inv.Email, invoiceReady(inv))
+                    if err != nil {
+                        log.Printf("invoice %s: %v", inv.ID, err)
+                    }
+                    return err
+                })
+            }
+            return g.Wait() // every send has finished; the first error, if any
+        }
+
+        // cmd/invoice-mailer/main.go
+        func main() {
+            ctx := context.Background()
+            invs := billing.ReadyInvoices(ctx, "all")
+            if err := NotifyInvoicesReady(ctx, invs); err != nil {
+                log.Fatal(err) // non-zero exit: the scheduler retries the job
+            }
+        }
+      roles: { main: [20, 27], lim: [2, 7], g: [9, 15], api: [10, 13], exit: [17, 17], batch: [23, 23], rt: [9, 9], spawn: [8, 9], send: [10, 14], limit: [7, 9], wait: [17, 17] }
+    again:
+      file: main.go
+      source: |
+        // cmd/invoice-mailer/main.go: the 1st of the month, 10,000 customers
+        invs := billing.ReadyInvoices(ctx, "all")
+        err := NotifyInvoicesReady(ctx, invs) // 20 in flight, at most 100 requests/s
+        // returns after the last send: 10,000 sent, 0 rejected, never more than 20 in flight
+    cost:
+      before: { text: "9,900 invoices not sent", value: 0.95 }
+      after: { text: "10,000 sent · 0 rejected", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Built in
+      note: 'Goroutines are the language''s unit of concurrency: `go f()` and the runtime does the rest. Starting one per task is normal Go. What the language leaves to you is waiting (`sync.WaitGroup`, `errgroup`) and bounding (`errgroup.SetLimit`, a semaphore channel, or a worker pool) against whatever the goroutines call.'
+      seenIn: '`net/http` serves each connection in its own goroutine. `golang.org/x/sync/errgroup` with `SetLimit`, `sync.WaitGroup` (and `WaitGroup.Go` since Go 1.25), `golang.org/x/time/rate` for a true requests-per-second limiter.'
+
+  python:
+    before:
+      file: notify.py · invoice_mailer.py
+      source: |
+        # notify.py
+        def notify_invoices_ready(invs: list[Invoice]) -> None:
+            for inv in invs:
+                threading.Thread(target=send_one, args=(inv,), daemon=True).start()
+
+        def send_one(inv: Invoice) -> None:
+            try:
+                mailer.send(inv.email, invoice_ready(inv))
+            except mailer.SendError as e:
+                log.error("invoice %s: %s", inv.id, e)
+
+        # invoice_mailer.py: runs on the 1st of the month
+        def main() -> None:
+            invs = billing.ready_invoices("pilot")  # 300 customers
+            notify_invoices_ready(invs)
+            time.sleep(2)  # let the sends finish
+      roles: { main: [12, 16], g: [3, 4], api: [6, 10], exit: [16, 16], batch: [14, 14], rt: [4, 4] }
+      change:
+        - { line: 14, replace: 'invs = billing.ready_invoices("all")  # 10,000 customers' }
+    after:
+      file: notify.py · invoice_mailer.py
+      source: |
+        # notify.py
+        MAX_IN_FLIGHT = 20  # 100 requests/s x 0.2 s per call
+
+        async def notify_invoices_ready(invs: list[Invoice]) -> None:
+            limit = asyncio.Semaphore(MAX_IN_FLIGHT)
+
+            async def send_one(inv: Invoice) -> None:
+                async with limit:  # waits while 20 are in flight
+                    try:
+                        await mailer.send(inv.email, invoice_ready(inv))
+                    except mailer.SendError as e:
+                        log.error("invoice %s: %s", inv.id, e)
+
+            async with asyncio.TaskGroup() as tg:  # waits for every task
+                for inv in invs:
+                    tg.create_task(send_one(inv))
+
+        # invoice_mailer.py
+        async def main() -> None:
+            invs = await billing.ready_invoices("all")
+            await notify_invoices_ready(invs)
+
+        asyncio.run(main())
+      roles: { main: [18, 22], lim: [2, 8], g: [7, 16], api: [9, 12], exit: [14, 14], batch: [20, 20], rt: [22, 22], spawn: [15, 16], send: [9, 12], limit: [8, 8], wait: [14, 14] }
+    again:
+      file: invoice_mailer.py
+      source: |
+        # invoice_mailer.py: the 1st of the month, 10,000 customers
+        invs = await billing.ready_invoices("all")
+        await notify_invoices_ready(invs)  # 10,000 tasks, 20 sending at a time
+        # one thread, one event loop; returns after the last send
+    cost:
+      before: { text: "10,000 OS threads · sends killed at exit", value: 0.95 }
+      after: { text: "1 thread · 10,000 sent", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Pick a model
+      note: 'A `threading.Thread` is an OS thread with an OS-sized stack, and the GIL lets one run Python code at a time. Waiting threads release the GIL, so threads work for I/O, but 10,000 of them is heavy. asyncio tasks are the cheap unit: coroutines on one event loop thread. Python closures also bind late, so `lambda: send(inv)` in a loop has the pre-1.22 Go bug; pass the value as an argument.'
+      seenIn: '`asyncio.TaskGroup` (3.11+), `asyncio.Semaphore`, `concurrent.futures.ThreadPoolExecutor(max_workers=...)` for blocking clients. Daemon threads are stopped abruptly at interpreter exit; non-daemon threads are joined.'
+
+  typescript:
+    before:
+      file: notify.ts · invoice-mailer.ts
+      source: |
+        // notify.ts
+        export function notifyInvoicesReady(invs: Invoice[]): void {
+          for (const inv of invs) {
+            mailer.send(inv.email, invoiceReady(inv)).catch((err) => {
+              console.error(`invoice ${inv.id}:`, err);
+            });
+          }
+        }
+
+        // invoice-mailer.ts: runs on the 1st of the month
+        const invs = await billing.readyInvoices("pilot"); // 300 customers
+        notifyInvoicesReady(invs);
+        setTimeout(() => process.exit(0), 2000); // let the sends finish
+      roles: { main: [10, 13], g: [3, 7], api: [4, 6], exit: [13, 13], batch: [11, 11], rt: [4, 4] }
+      change:
+        - { line: 11, replace: 'const invs = await billing.readyInvoices("all"); // 10,000 customers' }
+    after:
+      file: notify.ts · invoice-mailer.ts
+      source: |
+        // notify.ts
+        import pLimit from "p-limit";
+
+        const limit = pLimit(20); // 100 requests/s × 0.2 s per call
+
+        export async function notifyInvoicesReady(invs: Invoice[]): Promise<void> {
+          const results = await Promise.allSettled(
+            invs.map((inv) => limit(() => mailer.send(inv.email, invoiceReady(inv)))),
+          );
+          results.forEach((r, i) => {
+            if (r.status === "rejected") console.error(`invoice ${invs[i].id}:`, r.reason);
+          });
+        }
+
+        // invoice-mailer.ts
+        const invs = await billing.readyInvoices("all");
+        await notifyInvoicesReady(invs); // the process exits when nothing is left to do
+      roles: { main: [15, 17], lim: [4, 4], g: [8, 8], api: [8, 8], exit: [7, 9], batch: [16, 16], rt: [17, 17], spawn: [8, 8], send: [8, 8], limit: [4, 4], wait: [7, 9] }
+    again:
+      file: invoice-mailer.ts
+      source: |
+        // invoice-mailer.ts: the 1st of the month, 10,000 customers
+        const invs = await billing.readyInvoices("all");
+        await notifyInvoicesReady(invs); // 20 requests in flight at a time
+        // no process.exit: Node exits by itself after the last send
+    cost:
+      before: { text: "9,900 rejected · rest cut off", value: 0.95 }
+      after: { text: "10,000 sent · 0 rejected", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: One event loop
+      note: 'Node has no goroutines and needs none for I/O: a pending request is a promise on the one event loop thread, cheaper still than a goroutine. The same two jobs remain. Something must wait for the promises, and something must bound how many requests are in flight. `for (const x of xs)` gives each iteration its own binding, as Go 1.22 does; `var` shares one.'
+      seenIn: '`Promise.allSettled`, `p-limit`, `AbortSignal.timeout()`. Node keeps running while sockets or timers are pending, so `process.exit()` is what cuts sends off.'
+
+  rust:
+    before:
+      file: notify.rs · main.rs
+      source: |
+        // notify.rs
+        fn notify_invoices_ready(invs: Vec<Invoice>) {
+            for inv in invs {
+                tokio::spawn(async move {
+                    if let Err(e) = mailer::send(&inv.email, invoice_ready(&inv)).await {
+                        eprintln!("invoice {}: {e}", inv.id);
+                    }
+                });
+            }
+        }
+
+        // main.rs: runs on the 1st of the month
+        #[tokio::main]
+        async fn main() {
+            let invs = billing::ready_invoices("pilot").await; // 300 customers
+            notify_invoices_ready(invs);
+            tokio::time::sleep(Duration::from_secs(2)).await; // let the sends finish
+        }
+      roles: { main: [12, 18], g: [3, 9], api: [5, 7], exit: [17, 17], batch: [15, 15], rt: [4, 4] }
+      change:
+        - { line: 15, replace: 'let invs = billing::ready_invoices("all").await; // 10,000 customers' }
+    after:
+      file: notify.rs · main.rs
+      source: |
+        // notify.rs
+        use futures::stream::{self, StreamExt};
+
+        const MAX_IN_FLIGHT: usize = 20; // 100 requests/s × 0.2 s per call
+
+        async fn notify_invoices_ready(invs: Vec<Invoice>) {
+            stream::iter(invs)
+                .for_each_concurrent(MAX_IN_FLIGHT, |inv| async move {
+                    if let Err(e) = mailer::send(&inv.email, invoice_ready(&inv)).await {
+                        eprintln!("invoice {}: {e}", inv.id);
+                    }
+                })
+                .await; // returns when every send has finished
+        }
+
+        // main.rs
+        #[tokio::main]
+        async fn main() {
+            let invs = billing::ready_invoices("all").await;
+            notify_invoices_ready(invs).await;
+        }
+      roles: { main: [16, 21], lim: [4, 8], g: [8, 12], api: [9, 11], exit: [13, 13], batch: [19, 19], rt: [17, 17], spawn: [7, 8], send: [9, 11], limit: [8, 8], wait: [13, 13] }
+    again:
+      file: main.rs
+      source: |
+        // main.rs: the 1st of the month, 10,000 customers
+        let invs = billing::ready_invoices("all").await;
+        notify_invoices_ready(invs).await; // 20 futures in flight
+        // main returns after the last send, so the runtime drops nothing
+    cost:
+      before: { text: "9,900 rejected · rest dropped", value: 0.95 }
+      after: { text: "10,000 sent · 0 rejected", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Pick a runtime
+      note: '`std::thread::spawn` is an OS thread (2 MiB stack by default for spawned threads). The goroutine analogue is an async task on a runtime such as tokio, which needs no stack of its own: a future is a state machine sized at compile time. `move` closures take ownership of each `inv`, so the loop-variable bug cannot compile. When `#[tokio::main]` returns, the runtime shuts down and drops tasks still running.'
+      seenIn: '`tokio::spawn` with `JoinSet`, `tokio::sync::Semaphore`, `futures::StreamExt::for_each_concurrent` and `buffer_unordered`, `std::thread::scope` for borrowing threads that are always joined.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: '`g.Go` starts a goroutine. The runtime takes a G (a small struct) and a stack of about 2 KB, queues the G on the current P and returns. No system call, no new OS thread. When 20 are already in flight, `g.Go` first blocks, so the loop waits for a free slot.', python: '`tg.create_task` wraps the coroutine in a task and schedules it on the event loop. 10,000 tasks are 10,000 small objects on one thread. The semaphore inside `send_one` decides when each may send.', typescript: '`limit(...)` queues the call. p-limit runs it only when fewer than 20 are running. `mailer.send` starts the request and returns a promise at once.', rust: '`for_each_concurrent` pulls the next invoice from the stream only while fewer than 20 futures are running, and polls all of them inside one task.' }
+    nodes: [main, lim, g]
+    edges: [main>lim, lim>g]
+    role: spawn
+  - text: { go: 'The send waits about 200 ms for the email API. While it waits on the socket the runtime parks the goroutine, and its OS thread runs other goroutines. 10,000 waiting goroutines need no extra threads.', python: 'The send waits about 200 ms for the email API. At `await` the task yields, and the loop runs other tasks on the same thread.', typescript: 'The request waits about 200 ms for the email API. The event loop runs other callbacks meanwhile; nothing blocks.', rust: 'The send waits about 200 ms for the email API. At `.await` the future returns Pending, and the runtime polls others until the socket is ready.' }
+    nodes: [g, api, rt]
+    edges: [g>api, rt>g]
+    role: send
+  - text: When a send finishes, its slot frees and the next one starts. 20 in flight at 0.2 s each is at most 100 requests a second, the provider's limit. The cap comes from the API, not from what the runtime can afford.
+    nodes: [lim, g, api, batch]
+    edges: [lim>g, g>api, batch>lim]
+    role: limit
+  - text: { go: '`g.Wait()` blocks main until every goroutine has returned, then gives the first error. Only then does main return. When main returns the process exits, and any goroutine still running stops mid-call.', python: 'Leaving `async with TaskGroup` waits for every task. `asyncio.run` returns only after `main` finishes.', typescript: '`Promise.allSettled` resolves once every send has succeeded or failed. Node exits by itself when nothing is pending; there is no `process.exit` to cut sends off.', rust: 'The `.await` on the stream returns when every future has finished. Only then does `main` return. Returning earlier would shut the runtime down and drop the tasks still running.' }
+    nodes: [main, exit]
+    edges: [main>exit]
+    role: wait
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "main runs `for _, inv := range invs { go send(inv) }` and then returns. What happens to the sends?"
+    options:
+      - text: The program exits. Sends that had not finished stop with it, and nothing reports an error.
+        correct: true
+        why: Right. The Go spec says the program exits when main returns and does not wait for other goroutines.
+      - text: The program waits for every goroutine to finish, then exits.
+        why: No. Go never waits for goroutines on its own. Wait with sync.WaitGroup or errgroup.
+      - text: The runtime finishes the sends in the background after the process exits.
+        why: Nothing survives the process. The goroutines live inside it.
+  engineer:
+    question: "A service's go.mod says `go 1.21`. It runs `for _, inv := range invs { go func() { send(inv) }() }`. You build it with the Go 1.24 toolchain. Does each goroutine get its own inv?"
+    options:
+      - text: No. The per-iteration loop variables apply to modules that declare go 1.22 or later in go.mod. Raise the go line, or pass inv as an argument.
+        correct: true
+        why: Right. The change is tied to the language version the module declares, so old modules keep the old meaning until they opt in.
+      - text: Yes. Any toolchain from 1.22 on gives every iteration its own variable.
+        why: The toolchain is not enough. The go line in go.mod (or a //go:build line in the file) chooses the semantics.
+      - text: "It does not matter: a goroutine copies the variables it uses when it starts."
+        why: A closure refers to the variable itself, not a copy. Only the arguments of the go call are evaluated at the go statement.
+  deep:
+    question: What does `go send(inv)` do before it returns?
+    options:
+      - text: Evaluates send and inv in the current goroutine, takes a G with a small stack (often reused from a free list), and puts it on the current P's run queue. No system call.
+        correct: true
+        why: Right. It is runtime work in user space, a few hundred nanoseconds. The new goroutine runs later on whichever thread holds a P.
+      - text: Calls clone to create a new OS thread with an 8 MB stack for the call.
+        why: That is what starting a thread costs. Goroutines are multiplexed onto a small set of threads the runtime already has.
+      - text: Waits until send has started running, so the caller knows it is underway.
+        why: The go statement does not wait for anything. The goroutine may not run until much later.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: go statement
+      example: "g.Go(func() error { ... })"
+      job: Starts a function in a new goroutine and returns at once. Arguments are evaluated now; the body runs later.
+    - role: Goroutine
+      example: one invoice send
+      job: The work. A G struct plus a stack that starts at about 2 KB and grows by copying.
+    - role: Runtime scheduler
+      example: GOMAXPROCS Ps on a few threads
+      job: Runs goroutines on OS threads, parks the ones waiting on the network, and needs no thread per goroutine.
+    - role: Waiter
+      example: "g.Wait(), wg.Wait()"
+      job: Keeps main from returning until the work is done, and collects errors.
+    - role: Limit
+      example: "g.SetLimit(20)"
+      job: Bounds how many goroutines are in flight, sized by what they call.
+  useWhen:
+    - Many independent I/O calls, such as notifications, webhook deliveries or fetching URLs. One goroutine each is cheap.
+    - Serving requests. net/http already starts a goroutine per connection.
+    - A fan-out you must wait for, with errgroup to collect the first error.
+  avoidWhen:
+    - CPU-bound work. More goroutines than GOMAXPROCS only lengthen run queues; use a few workers.
+    - Work with a scarce downstream (a rate-limited API, a database pool) and no limit set. The goroutines are cheap; the 429s and timeouts are not.
+    - Fire-and-forget work in a process that may exit. Nothing waits for it.
+  tradeoffs:
+    - Goroutines cost kilobytes, so 100,000 waiting ones are fine. Their stacks are still memory, and each one holds whatever it references.
+    - A concurrency limit caps requests in flight, not requests per second. If calls get faster, 20 in flight sends more per second; add a rate limiter when the contract is a rate.
+    - errgroup.WithContext cancels the siblings on the first error. Good for all-or-nothing work, wrong for a batch where one bad address should not stop the rest.
+  lookalikes:
+    - name: OS thread
+      how: Scheduled by the kernel, with a fixed stack reserved up front (8 MB by default with glibc on most Linux systems). Creating one is a system call.
+    - name: asyncio task / JS promise / Rust future
+      how: Cheap units on an event loop or async runtime. They yield only at await points, where goroutines can also be preempted.
+    - name: Worker pool
+      how: A fixed set of long-lived goroutines reading from a channel. Another way to bound concurrency, better when workers hold state such as a connection.
+---
+
+## [concept] What a goroutine is
+
+**A <Term id="goroutine">goroutine</Term> is a function call that runs concurrently, with its own small stack that grows as needed. The Go runtime schedules it onto a few <Term id="os-thread">OS threads</Term>; the kernel never sees it.**
+
+So starting one costs kilobytes and well under a microsecond, and a program can have hundreds of thousands. A <Term id="go-statement">go statement</Term> starts one and returns at once. Nothing waits for it unless you write the wait.
+
+<Depth level={2}>
+Three things follow from that sentence. A goroutine has no handle, no parent and no return value: you cannot join it, so you count it in and out with a <Term id="sync-waitgroup">WaitGroup</Term> or an <Term id="errgroup">errgroup</Term>. When main returns the process exits, and every other goroutine stops wherever it was. And because goroutines are cheap, the limit on how many run at once has to come from you, sized by what they call.
+</Depth>
+
+<Depth level={3}>
+In the runtime a goroutine is a `g` struct of a few hundred bytes: saved registers (stack pointer, program counter), a status, the bounds of its stack, and a link to the thread running it. The stack starts at 2 KB on Linux (since Go 1.19 the runtime may start it larger, at the average stack use it has measured) and grows by copying. An OS thread created by glibc gets a fixed stack of 8 MB on most Linux systems, taken from `ulimit -s`, reserved as address space when the thread is created. Switching goroutines is a runtime function that swaps a few registers in user space; switching threads goes through the kernel.
+</Depth>
+
+## [problem] An invoice mailer that starts a goroutine per customer
+
+On the first of the month a billing job emails every customer whose invoice is ready. The mailer starts one goroutine per invoice, so the slow email API calls overlap, and main sleeps two seconds to let them finish. In the pilot it emails 300 customers, and every one of them gets the email.
+
+Read it with the mental model most people start with: `go` hands the call to a background worker that will finish it, goroutines are free, so start one per customer.
+
+<Depth level={2}>
+Half of that model is right. Goroutines are cheap: 300 of them, each waiting 200 ms on the network, cost under a megabyte and finish together. The other half is wrong. Nothing in the language promises they finish, and the sleep is a guess about how long they take.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">The closure reads `inv` when it runs. Since Go 1.22 each iteration has its own `inv`, so this is correct, but only in a module whose go.mod says `go 1.22` or later. In an older module all the goroutines share one variable.</Lang>
+<Lang only="python">`args=(inv,)` passes the invoice by value, which avoids Python's late-binding closures. Each `threading.Thread` is a real OS thread, and `daemon=True` means the interpreter will not wait for it at exit.</Lang>
+<Lang only="typescript">Each `mailer.send` starts a request on the one event loop. Without `process.exit` Node would wait for the pending sockets; the timeout that calls it is the problem.</Lang>
+<Lang only="rust">`tokio::spawn` returns a `JoinHandle` that is dropped here, which detaches the task. When `main` returns, the runtime shuts down and drops every task still running.</Lang>
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** send the month-end invoice email to all 10,000 customers, not only the 300 in the pilot.
+
+The marked line is the only change. The next morning support hears from thousands of customers with no invoice email. The log is full of `429 Too Many Requests`, and for some customers there is no log line at all. The naive model cannot explain either. If every goroutine is a background job, why did the provider reject them, and where did the silent ones go?
+
+<Depth level={2}>
+The email provider allows 100 requests a second. All 10,000 requests arrived in the same instant, so 100 were accepted and 9,900 came back 429. That is the cost meter. Some calls were slow (the provider's tail is a few seconds), and when the two-second sleep ended, main returned and the process exited with those sends still waiting. They left no error, because the goroutine that would have logged it no longer existed.
+</Depth>
+
+<Depth level={3}>
+Starting the goroutines was never the problem: 10,000 of them reserved about 20 MB of stack. One thread per email would have reserved about 80 GB of address space and asked the kernel for 10,000 threads, and Python's version of this code does exactly that. The bottleneck was the provider, and the bug was the exit.
+</Depth>
+
+## [morph] From background jobs to goroutines you wait for and bound
+
+Drag the slider. The background jobs that finish on their own become what Go actually does: main starts goroutines through a limit of 20, the runtime schedules them on a few threads, and main exits only after the last send.
+
+The code morphs from a bare `go` and a sleep to an errgroup with `SetLimit` and `Wait`.
+
+<Depth level={2}>
+The limit is 20 because 100 requests a second times 0.2 s per call is 20 requests in flight. It caps concurrency, not rate: if the provider answers in 50 ms, 20 in flight is 400 requests a second. When the contract is a rate, add a limiter such as `golang.org/x/time/rate` in front of the call. The plain `errgroup.Group` (no `WithContext`) means one failed send does not cancel the others, and `Wait` still returns the first error so the job fails loudly.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`SetLimit` makes `g.Go` block until a goroutine is free, so the loop itself is throttled and never holds more than 20 goroutines. Before `errgroup`, the same shape was a buffered channel used as a semaphore plus a WaitGroup. On Go 1.25+, `wg.Go(f)` does the `Add` and `Done` for you.</Lang>
+<Lang only="python">`TaskGroup` (Python 3.11+) cancels the remaining tasks if one raises, which is why `send_one` catches the send error itself. The 10,000 tasks exist up front; the semaphore decides which 20 send.</Lang>
+<Lang only="typescript">p-limit keeps a queue of the functions you pass it and runs 20 at a time. `Promise.allSettled` never rejects, so one failed send does not hide the others.</Lang>
+<Lang only="rust">`for_each_concurrent` runs its futures inside the calling task, polling up to 20 at once. To use several worker threads, spawn tasks into a `JoinSet` and hold a `Semaphore` permit in each.</Lang>
+</Depth>
+
+## [walk] Follow one invoice
+
+One invoice from the loop to the email API and back, then main's exit. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`newproc` takes a dead G from the P's free list when it can, so a steady stream of short goroutines reuses the same structs and stacks. A goroutine blocked on a socket is parked by the network poller and holds no thread, which is why 10,000 waiting sends run on about GOMAXPROCS threads. The runtime does cap threads, at 10,000 by default (`debug.SetMaxThreads`), but goroutines waiting on the network never come near it.</Lang>
+<Lang only="python">An asyncio task is a coroutine object plus a little bookkeeping on the heap. The event loop waits on all their sockets with one `select`/`epoll` call.</Lang>
+<Lang only="typescript">libuv watches every socket with the OS's readiness API and queues the callbacks. A pending promise is an ordinary heap object.</Lang>
+<Lang only="rust">An async fn compiles to a state machine whose size is known at compile time, so a future needs no stack of its own. `tokio::spawn` boxes it on the heap as a task.</Lang>
+</Depth>
+
+## [again] 10,000 invoices, the second time
+
+The same request with the errgroup. 20 sends are in flight at any moment, so the provider sees at most 100 requests a second and rejects none. The batch takes at least 100 seconds (10,000 sends at 100 a second) instead of three, and every customer gets the email. Main returns after the last send, and if any send failed, the job exits non-zero and is retried.
+
+<Depth level={2}>
+Those 100 seconds are the provider's limit, not Go's. A faster batch needs a higher limit from the provider, not more goroutines.
+</Depth>
+
+<Depth level={3}>
+At most 21 goroutines are alive (20 sends and main), so the stacks take about 42 KB, against about 20 MB for the unbounded version. Both are small. What the limit protects is the API.
+</Depth>
+
+## [play] Send 10,000 invoices
+
+An email job with a choice: one thread per email, one goroutine per email, or an errgroup with a limit. Predict the memory, run it, then break it three ways: let main return early, use a go.mod from before 1.22, or turn on the provider's limit.
+
+## [lens] How each language starts 10,000 sends
+
+Go makes the cheap unit part of the language. Python, Node and Rust give you OS threads plus an async runtime, and the cheap unit lives in the runtime.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+In every language the two jobs stay yours: wait for the work before the process ends, and bound it by what is downstream.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="goroutine-basics" />
+
+### Concurrency is not parallelism
+
+With GOMAXPROCS set to 1, the 10,000 goroutines in this lesson still overlap their waits, because a waiting goroutine does not need a thread. That is <Term id="concurrency-vs-parallelism">concurrency without parallelism</Term>. Parallelism (several goroutines running code at the same instant) needs several Ps and several cores, and it only matters for CPU work.
