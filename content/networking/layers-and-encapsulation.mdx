@@ -1,0 +1,565 @@
+---
+title: Layers and encapsulation
+track: networking
+group: Foundations
+order: 1
+summary: Each layer wraps the data of the one above in its own header, and the result has to fit the smallest link on the path.
+intent: Count what your request really becomes on the wire, and know why a hop with a smaller MTU makes large requests hang while small ones work.
+changeRequest: The partner moves its webhook endpoint behind a site-to-site IPsec tunnel. The tunnel carries packets of at most 1400 bytes.
+languages: [go, python, typescript, rust]
+glossary: [protocol-layer, network-encapsulation, link-mtu, tcp-mss, ip-fragmentation, dont-fragment-bit, path-mtu-discovery, pmtud-black-hole, mss-clamping]
+
+prerequisites: []
+skills: [networking, debugging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: layers-and-encapsulation
+  scenarios:
+    - try: "Send the 12,000 B webhook as it is, press Wrap next layer four times, then send a 180 B one."
+      notice: "12,000 B of JSON leaves as 9 frames and 92.7% of the frame bytes are JSON. The 180 B event fits in one frame, but only a third of it is JSON; the rest is headers."
+    - try: "Switch to UDP with a 3,000 B body, on IPv4 and then IPv6."
+      notice: "With no TCP to cut it up, IP fragments the datagram into 3 packets. Only the first carries the UDP header, and IPv6 adds an 8-byte Fragment header to each."
+    - try: "Pick the tunnel path. Send 900 B, then 3,000 B."
+      notice: "The 900 B request is one 1,270 B packet and arrives. The 3,000 B one has two 1,500 B packets that the tunnel drops every time; the request hangs for the full 30 s."
+    - try: "Let ICMP in and send again. Then block it, clamp the MSS and send again."
+      notice: "With ICMP the sender learns the 1400 MTU and resends smaller, one round trip late. With the clamp, every packet is 1,400 B or less from the start and ICMP is never needed."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: app
+      kind: client
+      before: { x: 12, y: 106, w: 112, h: 56, title: notifier, sub: POST 3 KB }
+      after:  { x: 12, y: 14, w: 160, h: 50, title: notifier, sub: HTTP head + JSON + TLS }
+    - id: net
+      kind: context
+      before: { x: 150, y: 14, w: 260, h: 246, title: the network, sub: "thought: one 3 KB message" }
+      after:  { x: 12, y: 80, w: 160, h: 50, title: TCP, sub: segments of ≤ MSS }
+    - id: ip
+      kind: strategy
+      appears: after
+      before: { x: 12, y: 146, w: 160, h: 50, title: "" }
+      after:  { x: 12, y: 146, w: 160, h: 50, title: IP + Ethernet, sub: +20 and +18 per packet }
+    - id: tunnel
+      kind: concrete
+      before: { x: 170, y: 90, w: 220, h: 36, title: VPN tunnel, sub: just another link }
+      after:  { x: 212, y: 80, w: 168, h: 56, title: tunnel router, sub: MTU 1400 · drops bigger }
+    - id: icmp
+      kind: concrete
+      before: { x: 170, y: 140, w: 220, h: 36, title: firewall, sub: no ICMP in }
+      after:  { x: 212, y: 180, w: 168, h: 56, title: firewall, sub: ICMP still dropped }
+    - id: partner
+      kind: concrete
+      before: { x: 436, y: 106, w: 112, h: 56, title: partner, sub: webhook API }
+      after:  { x: 408, y: 80, w: 140, h: 56, title: partner, sub: link MTU 1500 }
+    - id: clamp
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 206, w: 220, h: 36, title: retry 3 × 30 s }
+      after:  { x: 12, y: 212, w: 160, h: 50, title: MSS 1360, sub: asked for in the SYN }
+  edges:
+    - { from: app, to: net, label: bytes }
+    - { from: net, to: ip, label: segments }
+    - { from: ip, to: tunnel, label: packets }
+    - { from: tunnel, to: partner, label: ≤ 1400 B }
+    - { from: tunnel, to: icmp, label: too big }
+    - { from: clamp, to: net, label: caps }
+
+code:
+  go:
+    before:
+      file: notifier.go
+      source: |
+        // notifier.go: posts batched payout events to a partner's webhook endpoint
+        var client = &http.Client{Timeout: 30 * time.Second}
+
+        func (n *Notifier) Deliver(ctx context.Context, events []Event) error {
+            body, err := json.Marshal(events)
+            if err != nil {
+                return err
+            }
+            for attempt := 0; attempt < 3; attempt++ {
+                req, _ := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
+                req.Header.Set("Content-Type", "application/json")
+                req.Header.Set("Webhook-Signature", n.sign(body))
+                if resp, err := client.Do(req); err == nil {
+                    resp.Body.Close()
+                    if resp.StatusCode < 300 {
+                        return nil
+                    }
+                }
+            }
+            return fmt.Errorf("deliver %d events: gave up after 3 attempts", len(events))
+        }
+      roles: { app: [4, 21], net: [13, 13], clamp: [9, 9] }
+      change:
+        - { after: 5, add: ['    // above about 1,030 B of JSON, one packet is bigger than the tunnel allows'] }
+        - { after: 9, add: ['        // every attempt sends the same 1,500 B packets into the 1,400 B tunnel'] }
+    after:
+      file: notifier.go
+      source: |
+        // notifier.go: the partner sits behind a 1400-byte IPsec tunnel.
+        // MSS = 1400 - 20 (IPv4) - 20 (TCP). The SYN asks the partner for it too.
+        const partnerMSS = 1360
+
+        var dialer = &net.Dialer{
+            Timeout: 5 * time.Second,
+            Control: func(network, address string, c syscall.RawConn) error {
+                var serr error
+                if err := c.Control(func(fd uintptr) {
+                    serr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, partnerMSS)
+                }); err != nil {
+                    return err
+                }
+                return serr
+            },
+        }
+
+        var client = &http.Client{
+            Timeout:   30 * time.Second,
+            Transport: &http.Transport{DialContext: dialer.DialContext, ForceAttemptHTTP2: true},
+        }
+
+        func (n *Notifier) Deliver(ctx context.Context, events []Event) error {
+            body, err := json.Marshal(events)
+            if err != nil {
+                return err
+            }
+            req, _ := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
+            req.Header.Set("Content-Type", "application/json")
+            req.Header.Set("Webhook-Signature", n.sign(body))
+            resp, err := client.Do(req) // the outbox retries failed batches later
+            if err != nil {
+                return fmt.Errorf("deliver %d events (%d B): %w", len(events), len(body), err)
+            }
+            defer resp.Body.Close()
+            return checkStatus(resp)
+        }
+      roles: { app: [23, 37], net: [31, 31], ip: [1, 2], tunnel: [1, 1], icmp: [2, 2], clamp: [3, 16], wrap: [24, 30], cut: [7, 15], frame: [2, 3], cross: [31, 34] }
+    again:
+      file: notifier.go
+      source: |
+        // The 3 KB settlement batch crosses the tunnel again: 3 packets of at most 1,400 B,
+        // nothing dropped, no ICMP needed. On the host, check the connection:
+        //   ss -ti dst 10.40.2.15    → mss:1348 (1360 minus 12 B of timestamps)
+    cost:
+      before: { text: "3 KB batch → hangs 30 s × 3, then fails", value: 0.95 }
+      after: { text: 3 KB batch → 3 packets ≤ 1400 B · arrives, value: 0.15 }
+    lens:
+      need: 2
+      needLabel: One socket option
+      note: '`net.Dialer.Control` runs after the socket is created and before it connects, so `unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_MAXSEG, n)` from `golang.org/x/sys/unix` is in place when the SYN goes out. A custom `DialContext` turns off automatic HTTP/2, hence `ForceAttemptHTTP2`.'
+      seenIn: '`crypto/tls` keeps its first records small enough for one segment until a connection has sent 128 KB; `tls.Config.DynamicRecordSizingDisabled` turns that off. `gopacket` decodes a captured frame layer by layer (`layers.Ethernet`, `layers.IPv4`, `layers.TCP`).'
+
+  python:
+    before:
+      file: notifier.py
+      source: |
+        # notifier.py: posts batched payout events to a partner's webhook endpoint
+        session = requests.Session()
+
+        def deliver(url: str, events: list[dict], secret: bytes) -> None:
+            body = json.dumps(events).encode()
+            headers = {"Content-Type": "application/json", "Webhook-Signature": sign(body, secret)}
+            for attempt in range(3):
+                try:
+                    r = session.post(url, data=body, headers=headers, timeout=30)
+                    r.raise_for_status()
+                    return
+                except requests.RequestException:
+                    continue
+            raise DeliveryFailed(f"{len(events)} events: gave up after 3 attempts")
+      roles: { app: [4, 14], net: [9, 9], clamp: [7, 7] }
+      change:
+        - { after: 5, add: ['    # above about 1,030 B of JSON, one packet is bigger than the tunnel allows'] }
+        - { after: 9, add: ['            # every attempt sends the same 1,500 B packets into the 1,400 B tunnel'] }
+    after:
+      file: notifier.py
+      source: |
+        # notifier.py: the partner sits behind a 1400-byte IPsec tunnel.
+        # MSS = 1400 - 20 (IPv4) - 20 (TCP). The SYN asks the partner for it too.
+        PARTNER_MSS = 1360
+
+        class TunnelAdapter(HTTPAdapter):
+            def init_poolmanager(self, *args, **kwargs):
+                kwargs["socket_options"] = HTTPConnection.default_socket_options + [
+                    (socket.IPPROTO_TCP, socket.TCP_MAXSEG, PARTNER_MSS),
+                ]
+                super().init_poolmanager(*args, **kwargs)
+
+        session = requests.Session()
+        session.mount("https://hooks.partner.example/", TunnelAdapter())
+
+        def deliver(url: str, events: list[dict], secret: bytes) -> None:
+            body = json.dumps(events).encode()
+            headers = {"Content-Type": "application/json", "Webhook-Signature": sign(body, secret)}
+            try:
+                r = session.post(url, data=body, headers=headers, timeout=(5, 30))
+                r.raise_for_status()
+            except requests.RequestException as e:  # the outbox retries failed batches later
+                raise DeliveryFailed(f"{len(events)} events, {len(body)} B") from e
+      roles: { app: [15, 22], net: [19, 19], ip: [1, 2], tunnel: [1, 1], icmp: [2, 2], clamp: [3, 13], wrap: [16, 17], cut: [5, 10], frame: [2, 3], cross: [18, 22] }
+    again:
+      file: notifier.py
+      source: |
+        # The 3 KB settlement batch crosses the tunnel again: 3 packets of at most 1,400 B,
+        # nothing dropped, no ICMP needed. Check the option on a socket:
+        #   sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)  → 1348 once connected
+    cost:
+      before: { text: "3 KB batch → hangs 30 s × 3, then fails", value: 0.95 }
+      after: { text: 3 KB batch → 3 packets ≤ 1400 B · arrives, value: 0.15 }
+    lens:
+      need: 2
+      needLabel: One socket option
+      note: 'urllib3 applies `socket_options` to the socket before `connect()`, so `TCP_MAXSEG` (Linux) lands in the SYN. Keep `HTTPConnection.default_socket_options` in the list, or you lose `TCP_NODELAY`. Mount the adapter on the partner''s prefix only.'
+      seenIn: 'scapy stacks layers with `/`, as in `Ether()/IP(dst=host)/TCP(dport=443)/payload`, and `len()` of each layer is its header size. `urllib3.connection.HTTPConnection.default_socket_options` sets `TCP_NODELAY`.'
+
+  typescript:
+    before:
+      file: notifier.ts
+      source: |
+        // notifier.ts: posts batched payout events to a partner's webhook endpoint
+        export async function deliver(url: string, events: PayoutEvent[], secret: string): Promise<void> {
+          const body = JSON.stringify(events);
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const res = await fetch(url, {
+                method: "POST",
+                body,
+                headers: { "content-type": "application/json", "webhook-signature": sign(body, secret) },
+                signal: AbortSignal.timeout(30_000),
+              });
+              if (res.ok) return;
+            } catch {
+              // timed out: try again
+            }
+          }
+          throw new Error(`deliver ${events.length} events: gave up after 3 attempts`);
+        }
+      roles: { app: [2, 18], net: [6, 11], clamp: [4, 4] }
+      change:
+        - { after: 3, add: ['  // above about 1,030 B of JSON, one packet is bigger than the tunnel allows'] }
+        - { after: 10, add: ['      // every attempt sends the same 1,500 B packets into the 1,400 B tunnel'] }
+    after:
+      file: notifier.ts
+      source: |
+        // notifier.ts: the partner sits behind a 1400-byte IPsec tunnel.
+        // Node's net module cannot set TCP_MAXSEG, so the host route carries the limit:
+        //   ip route replace 10.40.0.0/16 via 10.0.0.1 mtu 1400   → SYNs ask for MSS 1360
+        // Readiness proves the path with a body bigger than one packet.
+        export async function pathReady(url: string): Promise<boolean> {
+          const probe = JSON.stringify({ type: "path.probe", pad: "x".repeat(4000) });
+          const res = await fetch(url, { method: "POST", body: probe, signal: AbortSignal.timeout(5_000) }).catch(() => null);
+          return res !== null && res.status < 500; // small bodies pass, this one hangs: an MTU black hole
+        }
+
+        export async function deliver(url: string, events: PayoutEvent[], secret: string): Promise<void> {
+          const body = JSON.stringify(events);
+          const res = await fetch(url, {
+            method: "POST",
+            body,
+            headers: { "content-type": "application/json", "webhook-signature": sign(body, secret) },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!res.ok) throw new Error(`deliver ${events.length} events (${Buffer.byteLength(body)} B): ${res.status}`);
+        }
+      roles: { app: [11, 20], net: [13, 18], ip: [1, 3], tunnel: [1, 1], icmp: [8, 8], clamp: [2, 3], wrap: [12, 16], cut: [3, 3], frame: [5, 9], cross: [13, 19] }
+    again:
+      file: notifier.ts
+      source: |
+        // The 3 KB settlement batch crosses the tunnel again: 3 packets of at most 1,400 B,
+        // nothing dropped, no ICMP needed, and readiness fails loudly if the route loses its mtu.
+        //   ip route get 10.40.2.15   → ... mtu 1400
+    cost:
+      before: { text: "3 KB batch → hangs 30 s × 3, then fails", value: 0.95 }
+      after: { text: 3 KB batch → 3 packets ≤ 1400 B · arrives, value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Fix it below Node
+      note: '`net.Socket` exposes `setNoDelay` and `setKeepAlive` but no MSS option, so a Node service cannot shrink its segments itself. A route with `mtu 1400` makes the kernel use and advertise MSS 1360 for every process; MSS clamping on the tunnel router does it for every host.'
+      seenIn: '`dgram` sockets refuse a datagram larger than 65,507 B (IPv4) with `EMSGSIZE`; below that, the kernel fragments anything bigger than the MTU. undici, behind `fetch`, writes the request head and body to one TCP stream and leaves segmenting to the kernel.'
+
+  rust:
+    before:
+      file: notifier.rs
+      source: |
+        // notifier.rs: posts batched payout events to a partner's webhook endpoint
+        async fn deliver(client: &reqwest::Client, url: &str, events: &[PayoutEvent]) -> Result<(), DeliveryError> {
+            let body = serde_json::to_vec(events)?;
+            for _attempt in 0..3 {
+                let sent = client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .body(body.clone())
+                    .send()
+                    .await;
+                if let Ok(res) = sent {
+                    if res.status().is_success() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(DeliveryError::GaveUp(events.len()))
+        }
+      roles: { app: [2, 19], net: [5, 11], clamp: [4, 4] }
+      change:
+        - { after: 3, add: ['    // above about 1,030 B of JSON, one packet is bigger than the tunnel allows'] }
+        - { after: 8, add: ['            // every attempt sends the same 1,500 B packets into the 1,400 B tunnel'] }
+    after:
+      file: notifier.rs
+      source: |
+        // notifier.rs: the partner sits behind a 1400-byte IPsec tunnel.
+        // MSS = 1400 - 20 (IPv4) - 20 (TCP). The SYN asks the partner for it too.
+        const PARTNER_MSS: u32 = 1360;
+
+        // reqwest has no TCP_MAXSEG setting, so open the socket with socket2 and speak HTTP with hyper.
+        async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+            let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+            sock.set_mss(PARTNER_MSS)?; // before connect, so it is in the SYN
+            sock.set_nonblocking(true)?;
+            TcpSocket::from_std_stream(sock.into()).connect(addr).await
+        }
+
+        async fn deliver(addr: SocketAddr, tls: &TlsConnector, events: &[PayoutEvent]) -> Result<(), DeliveryError> {
+            let body = serde_json::to_vec(events)?;
+            let bytes = body.len();
+            let tcp = connect(addr).await?;
+            let stream = tls.connect(ServerName::try_from("hooks.partner.example")?, tcp).await?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(conn);
+            let req = Request::post("/v1/webhooks")
+                .header(HOST, "hooks.partner.example")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))?;
+            let res = timeout(Duration::from_secs(30), sender.send_request(req))
+                .await
+                .map_err(|_| DeliveryError::Timeout { events: events.len(), bytes })??;
+            if res.status().is_success() { Ok(()) } else { Err(DeliveryError::Status(res.status())) }
+        }
+      roles: { app: [13, 28], net: [24, 26], ip: [1, 2], tunnel: [1, 1], icmp: [2, 2], clamp: [3, 11], wrap: [14, 23], cut: [6, 10], frame: [2, 3], cross: [24, 27] }
+    again:
+      file: notifier.rs
+      source: |
+        // The 3 KB settlement batch crosses the tunnel again: 3 packets of at most 1,400 B,
+        // nothing dropped, no ICMP needed. On the host:
+        //   ss -ti dst 10.40.2.15    → mss:1348 (1360 minus 12 B of timestamps)
+    cost:
+      before: { text: "3 KB batch → hangs 30 s × 3, then fails", value: 0.95 }
+      after: { text: 3 KB batch → 3 packets ≤ 1400 B · arrives, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Drop a level
+      note: 'reqwest does not expose `TCP_MAXSEG`. `socket2::Socket::set_mss` (feature `all`, Unix) sets it before connect, `tokio::net::TcpSocket::from_std_stream` takes the socket over, and hyper''s `client::conn::http1` speaks HTTP on the TLS stream. Most teams fix the route or the tunnel instead.'
+      seenIn: 'quinn runs its own path MTU discovery for QUIC (`TransportConfig::mtu_discovery_config`), because QUIC packets must not be fragmented. etherparse slices a captured frame into its link, IP and transport headers.'
+
+walk:
+  - text: The notifier writes the request. The HTTP head is 298 bytes and the JSON body 3,000. TLS seals both into one record and adds 22 bytes, 5 in front and 17 behind.
+    nodes: [app]
+    edges: []
+    role: wrap
+  - text: TCP cuts the 3,319-byte stream into segments. The socket asked for an MSS of 1360 in its SYN, and with 12 bytes of timestamps on every segment, each carries at most 1,348.
+    nodes: [clamp, net]
+    edges: [clamp>net, app>net]
+    role: cut
+  - text: Each segment gets a 20-byte IPv4 header with Don't Fragment set, then 14 bytes of Ethernet header and a 4-byte checksum. Three frames leave, the largest holding a 1,400-byte packet.
+    nodes: [net, ip]
+    edges: [net>ip]
+    role: frame
+  - text: The tunnel router wraps each packet in its own outer headers and sends it on. Nothing is too big, so no ICMP is needed and the firewall that drops it no longer matters.
+    nodes: [ip, tunnel, partner, icmp]
+    edges: [ip>tunnel, tunnel>partner]
+    role: cross
+
+checks:
+  overview:
+    question: Your service POSTs 12,000 bytes of JSON over HTTPS. Which layer cuts it into pieces small enough for the network?
+    options:
+      - text: The transport layer. TCP cuts the byte stream into segments no bigger than the MSS agreed at connect time.
+        correct: true
+        why: Right. HTTP and TLS hand TCP one stream of bytes. TCP sizes segments so each IP packet fits the MTU, and IP and Ethernet add one header per segment.
+      - text: The application layer. The HTTP client splits the body into 1,500-byte chunks.
+        why: HTTP writes the whole request to the socket as one stream. Chunked transfer encoding exists, but it is about unknown lengths, not packet sizes.
+      - text: The link layer. Ethernet splits anything over 1,500 bytes into several frames.
+        why: Ethernet never splits anything. A packet too big for the link is dropped or, for IPv4 without DF, fragmented by IP.
+  engineer:
+    question: After traffic to a partner moves into a VPN tunnel, TCP connects, health checks and small webhooks succeed, and large webhooks time out every time. What is the most likely cause?
+    options:
+      - text: A path MTU black hole. Full-size packets are too big for the tunnel and dropped, and the ICMP reply that would tell the sender never reaches it.
+        correct: true
+        why: Right. Handshakes and small requests fit in packets below the tunnel MTU. Clamp the MSS at the tunnel, set the route MTU, or let ICMP type 3 code 4 (ICMPv6 Packet Too Big) through.
+      - text: The partner rate-limits by request size.
+        why: A rate limit answers with an error such as 413 or 429. Here nothing comes back at all, and retries never change that.
+      - text: The TLS handshake fails for large requests.
+        why: The handshake happens before the request and is the same for every request size. It succeeds here, as the small webhooks show.
+  deep:
+    question: The tunnel router sees a 1,500-byte IPv4 packet from the notifier and its tunnel MTU is 1,400. Why does it not just fragment the packet?
+    options:
+      - text: The packet has the Don't Fragment bit set, because Linux runs path MTU discovery for TCP, so the router must drop it and reply with ICMP Fragmentation Needed.
+        correct: true
+        why: Right. That ICMP message carries the next-hop MTU so the sender can shrink its segments. IPv6 has no DF bit because routers never fragment there at all; they always send Packet Too Big.
+      - text: Routers cannot fragment encrypted TLS traffic.
+        why: Fragmentation works on the IP payload as opaque bytes; it does not matter what is inside.
+      - text: IPv4 has no fragmentation; only IPv6 does.
+        why: It is the other way round for routers. IPv4 routers may fragment when DF is clear; in IPv6 only the sender can fragment, with a Fragment header.
+
+reference:
+  roles:
+    - role: Application
+      example: HTTP head + JSON body
+      job: The message your code writes, as one stream of bytes.
+    - role: TLS
+      example: 5-byte header + 17-byte trailer per record
+      job: Encrypts and authenticates the stream in records of up to 16 KiB.
+    - role: Transport
+      example: TCP 20 B (+12 timestamps), UDP 8 B
+      job: Ports, and for TCP, cutting the stream into segments of at most the MSS, ordering and resending them.
+    - role: Network
+      example: IPv4 20 B, IPv6 40 B
+      job: Addresses and TTL, end to end. Each packet must fit the MTU of every link it crosses.
+    - role: Link
+      example: Ethernet 14 B header + 4 B FCS
+      job: Gets a frame to the next hop. Routers strip and rewrite it at every hop.
+  useWhen:
+    - Size headers into capacity estimates. A small message can be mostly headers; a 180-byte event is a third of its frame.
+    - When large requests hang and small ones work, suspect the path MTU before the application.
+    - Clamp the MSS on any tunnel or overlay you operate, and keep ICMP Fragmentation Needed and Packet Too Big allowed.
+  avoidWhen:
+    - Do not count on IP fragmentation for UDP payloads. Losing one fragment loses the whole datagram, and many firewalls drop fragments.
+    - Do not raise timeouts or add retries for an MTU black hole; every attempt sends the same packets.
+  tradeoffs:
+    - Bigger frames (jumbo 9000) cut per-packet overhead and CPU, and only work if every hop on the path supports them.
+    - MSS clamping fixes TCP without ICMP, but only for TCP, and only through the box that clamps.
+    - Layers let each part change on its own, at the cost of headers on every packet and failures that hide one layer down.
+  lookalikes:
+    - name: OSI seven-layer model
+      how: A reference model with session and presentation layers that real stacks fold into the application. The working model is four layers, with TLS between application and transport.
+    - name: QUIC
+      how: Puts transport features (streams, loss recovery, encryption) in user space over UDP, so the kernel sees only UDP datagrams. It sizes its own packets and never fragments them.
+    - name: Tunnels and overlays
+      how: Encapsulation applied twice. A whole IP packet becomes the payload of another one (IPsec, WireGuard, VXLAN), so the inner MTU shrinks by the outer headers.
+---
+
+## [concept] Layers and encapsulation
+
+**A message sent over a network is wrapped several times. Each <Term id="protocol-layer">layer</Term> takes what the layer above hands it as opaque payload, puts its own header in front, and passes it down. That is <Term id="network-encapsulation">encapsulation</Term>. The receiver unwraps in reverse.**
+
+The working model has four layers. The application writes an HTTP request. TLS, sitting between application and transport, seals it into records. The transport layer (TCP or UDP) adds ports, and TCP cuts the byte stream into segments. The network layer (IP) adds the addresses and the hop limit. The link layer (Ethernet) adds the addresses of the next hop and a checksum, and puts a frame on the wire.
+
+Each layer talks to its peer on the other machine and never looks inside the payload it carries. That is why you can swap Wi-Fi for Ethernet or IPv4 for IPv6 without touching your HTTP client. It is also why a problem one layer down can look, from your code, like a server that never answers.
+
+<Depth level={2}>
+The headers have fixed costs you can count. Ethernet adds 14 bytes in front and a 4-byte frame check sequence behind. IPv4 adds 20 bytes without options, IPv6 a fixed 40. TCP adds 20, plus 12 for the timestamps option that Linux puts on every segment. UDP adds 8. A TLS 1.3 record with AES-GCM adds 22 bytes: a 5-byte header, a 1-byte inner content type and a 16-byte authentication tag.
+
+The size limit comes from the link. The <Term id="link-mtu">MTU</Term> is the largest IP packet a link carries, 1500 bytes on ordinary Ethernet. TCP turns that into the <Term id="tcp-mss">MSS</Term>, the most payload one segment may carry: 1500 − 20 − 20 = 1460 for IPv4, 1440 for IPv6. Each side announces its MSS in its SYN, and with timestamps a full segment carries 1448 bytes.
+</Depth>
+
+<Depth level={3}>
+Layering is a convention, and real stacks bend it. Routers work at the network layer: at every hop they strip the Ethernet header and write a new one for the next link, but leave the IP addresses alone (NAT is the exception). The end-to-end principle keeps the middle of the network simple and puts reliability, ordering and encryption in the two hosts.
+
+TLS is a layer of its own between TCP and HTTP. QUIC moves transport into user space on top of UDP. A tunnel puts a whole IP packet inside another one, so encapsulation repeats and the inner MTU shrinks by the outer headers.
+</Depth>
+
+## [problem] A webhook sender that trusts the network
+
+A payouts service batches events and POSTs them to a partner's webhook endpoint over HTTPS. On a quiet minute a batch is a few hundred bytes. At the end-of-day settlement it is a few kilobytes. Each delivery gets 30 seconds and three attempts.
+
+The service has run for a year. Every batch, small or large, arrives.
+
+<Depth level={2}>
+The mental model behind the code is one message in, one message out. The client writes the request, the network carries it, the partner reads it. How many packets it becomes is the kernel's business.
+</Depth>
+
+<Depth level={3}>
+The model is right while every link on the path has the same 1500-byte MTU as both ends. The MSS each end announces at connect time then matches the real path, and every packet fits every hop.
+</Depth>
+
+## [pain] Big batches hang, small ones arrive
+
+**Change request:** the partner moves its webhook endpoint behind a site-to-site IPsec tunnel. The tunnel carries packets of at most 1400 bytes.
+
+Nothing in the handshake notices. The SYN and SYN-ACK are tiny, and both ends still announce an MSS of 1460, because each only knows its own 1500-byte link. Small batches fit in one packet and arrive. A 3 KB settlement batch leaves as two 1500-byte packets and a short one. The tunnel router drops the two big ones and sends back an ICMP message saying the MTU is 1400. The firewall in front of the notifier drops all inbound ICMP. The notifier's TCP resends the same 1500-byte packets, doubling its timer each time, until the 30 s timeout. Then the code retries and the same thing happens twice more.
+
+<Depth level={2}>
+This is a <Term id="pmtud-black-hole">path MTU black hole</Term>. The signature is precise: connects succeed, health checks pass, requests below a size threshold work, and above it they hang with no error. `ss -ti` on the sender shows `retrans` climbing on connections whose `mss` is 1448. A packet capture on the sender shows the same full-size segment again and again, and no ICMP.
+</Depth>
+
+<Depth level={3}>
+On IPv4, Linux sets the <Term id="dont-fragment-bit">Don't Fragment bit</Term> on TCP packets because it runs <Term id="path-mtu-discovery">path MTU discovery</Term> (RFC 1191). The router may not fragment, so it drops the packet and sends ICMP type 3 code 4, Fragmentation Needed, with the next-hop MTU in it. IPv6 routers never fragment at all and send ICMPv6 Packet Too Big (RFC 8201). Either way, discovery depends on that ICMP message reaching the sender. RFC 2923 describes this failure in detail. Linux can fall back to probing with smaller segments when it suspects a black hole if `net.ipv4.tcp_mtu_probing` is set to 1.
+</Depth>
+
+## [morph] From one message to frames that must fit
+
+Drag the slider. The network box opens into the layers that wrap the request, the tunnel with its smaller MTU and the firewall that eats the ICMP. The retry loop becomes an MSS the socket asks for in its SYN.
+
+Hover a box to see its code.
+
+<Depth level={2}>
+Three fixes, from best to most local. <Term id="mss-clamping">MSS clamping</Term> on the tunnel router rewrites the MSS in every SYN that crosses it, for every host and both directions, with no ICMP needed. Setting `mtu 1400` on the host's route to the partner network makes the kernel use and announce MSS 1360 for every process on that host. Setting `TCP_MAXSEG` on the socket, as the code here does, fixes one client. Letting ICMP Fragmentation Needed and Packet Too Big through the firewall restores discovery, at the cost of one wasted round trip per new path.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`net.Dialer.Control` runs between `socket()` and `connect()`, which is the only moment `TCP_MAXSEG` also changes the MSS the SYN announces. Set it after connecting and Linux keeps using the MSS it already agreed.</Lang>
+<Lang only="python">urllib3 creates the socket, applies `socket_options`, then connects. Clients that apply options after connecting (some set them on an already connected socket) do not change the SYN.</Lang>
+<Lang only="typescript">Node has no binding for `TCP_MAXSEG`. The route is the lowest layer a Node service can rely on, and readiness checks are how it notices the route was lost.</Lang>
+<Lang only="rust">The socket2 `Socket` is configured before `connect`, then handed to tokio. Everything above it, TLS and HTTP, is unchanged; only the bytes per segment shrink.</Lang>
+</Depth>
+
+## [walk] Follow one batch down the stack
+
+One 3 KB batch, from the HTTP request to the frames that cross the tunnel. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Some TLS stacks shape their records to the network. Go's `crypto/tls` keeps records small enough for one segment on a minimum-MTU IPv6 path until a connection has sent 128 KB, so the receiver can decrypt each record as soon as its one segment arrives.
+</Depth>
+
+## [again] The same tunnel, with segments that fit
+
+The partner's tunnel and the notifier's firewall are unchanged. The 3 KB batch now leaves as three packets of at most 1,400 bytes. The tunnel forwards all three, no ICMP is needed, and the batch arrives on the first attempt.
+
+<Depth level={2}>
+Count the cost honestly. Each packet now carries 100 fewer payload bytes, so a large transfer needs about 7% more packets and headers. That is the price of fitting the smallest link, and much cheaper than fragments or retries.
+</Depth>
+
+<Depth level={3}>
+The ICMP path matters for more than this tunnel. Any hop can have a smaller MTU: a PPPoE link at 1492, a cloud overlay, a container network with VXLAN. Allow ICMP Fragmentation Needed and Packet Too Big, and treat MSS clamping as part of building any tunnel.
+</Depth>
+
+## [play] Wrap a webhook, then break the path
+
+Send a payout webhook and watch it wrap layer by layer, with the bytes each header adds. Change the body, the transport, the IP version and the path, and predict how many frames come out before you send.
+
+Then route it through the 1400-byte tunnel, with the firewall dropping ICMP, and find the size where webhooks start to hang.
+
+## [lens] How each language meets the MTU
+
+None of the four languages sees packets. Each writes bytes to a TCP socket and the kernel cuts them up. What differs is whether you can reach the one socket option that changes the cut.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Go and Python reach `TCP_MAXSEG` with one hook in the standard client. Rust needs a lower-level client. Node cannot set it at all. In every case the better fix is below the process: the route, or the tunnel.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="layers-and-encapsulation" />
+
+### Which layer is failing?
+
+| Symptom | Layer | First thing to check |
+|---|---|---|
+| `Name or service not known`, `NXDOMAIN` | Application (DNS) | The name and the resolver |
+| Certificate or handshake error | TLS | Chain, dates, name; `openssl s_client` |
+| `connection refused` at once | Transport | Nothing listening on that port: the host answered with RST |
+| Connect hangs, then times out | Network or a firewall | Routes and security rules; SYNs that get no answer |
+| Small requests work, large ones hang | Network (path MTU) | `tracepath`, `ss -ti`, MSS clamping, ICMP rules |
+| `No route to host`, ARP failures, link down | Link | Cable, VLAN, `ip neigh`, interface errors |
