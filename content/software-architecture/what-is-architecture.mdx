@@ -1,0 +1,554 @@
+---
+title: "What architecture is: costly decisions and quality attributes"
+track: software-architecture
+group: Foundations
+order: 1
+summary: Architecture is the set of decisions that are expensive to change later. Make them against measurable quality attributes such as latency, availability, modifiability, cost and team autonomy, accept that every option gives something up, and write down why.
+intent: Choose the structure for the numbers the system must meet, say what each choice costs, and record it, so nobody has to reverse it blindly a year later.
+changeRequest: From January every invoice must be registered with the tax authority's e-invoicing portal, which answers in 900 ms at p99 and goes down for maintenance.
+languages: [go, python, typescript, rust]
+glossary: [software-architecture-decision, quality-attribute, quality-attribute-scenario, architecturally-significant-requirement, architecture-decision-record, reversal-cost, modular-monolith, transactional-outbox, tail-latency]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [design-patterns/coupling-and-cohesion]
+skills: [architecture, design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: what-is-architecture
+  scenarios:
+    - try: "Take every first option (monolith, synchronous call, one database, managed), predicting before each decision. Then jump a year later."
+      notice: "At launch the defaults look free: nothing got worse except latency and outages from the synchronous call. A year later they pass 1 of 5 scenarios, and getting all five back costs 50 engineer-weeks."
+    - try: "Reset and choose a modular monolith, async via outbox, a database per service and managed. Jump a year later and switch only the deployment unit to services."
+      notice: "All five pass at launch, and one 8-week reversal gets all five back a year later. The modular monolith cost half a day per change at launch and bought a cheap way out."
+    - try: "Reset and build for a year later from day one: services, async, database per service."
+      notice: "It passes everything a year later and fails modifiability and cost at launch. No design passes all ten cells: the right answer depends on which attributes matter, and when."
+    - try: "A year later, compare managed and self-run in the cost row."
+      notice: "Managed is cheaper for six engineers, self-run is cheaper at scale. The same option wins or loses depending on the context, and the context changes."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 112, h: 52, title: Checkout API, sub: POST /orders }
+      after:  { x: 12, y: 30, w: 112, h: 52, title: Checkout API, sub: answers in 120 ms }
+    - id: context
+      kind: context
+      before: { x: 150, y: 14, w: 200, h: 130, title: Checkout, sub: waits for the invoice }
+      after:  { x: 160, y: 30, w: 130, h: 60, title: Checkout, sub: order + outbox row }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 12, y: 190, w: 128, h: 60, title: "" }
+      after:  { x: 12, y: 170, w: 128, h: 70, title: ADR-0007, sub: p99 · outage · lag }
+    - id: invoicing
+      kind: concrete
+      before: { x: 380, y: 30, w: 168, h: 52, title: Invoicing, sub: create · email }
+      after:  { x: 320, y: 110, w: 110, h: 52, title: Invoicing, sub: worker · retries }
+    - id: portal
+      kind: concrete
+      appears: change
+      before: { x: 380, y: 150, w: 168, h: 52, title: Tax portal, sub: p99 900 ms · outages }
+      after:  { x: 440, y: 190, w: 108, h: 52, title: Tax portal, sub: register }
+  edges:
+    - { from: client, to: context, label: POST }
+    - { from: context, to: invoicing, label: outbox }
+    - { from: invoicing, to: portal, label: register }
+    - { from: strategy, to: context, label: decides }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: checkout/place_order.go · invoicing/create.go
+      source: |
+        // checkout/place_order.go: checkout waits for the invoice
+        func (s *Checkout) PlaceOrder(ctx context.Context, o Order) error {
+            if err := s.orders.Insert(ctx, o); err != nil {
+                return err
+            }
+            // synchronous, so the invoice exists before we answer
+            _, err := s.invoicing.CreateInvoice(ctx, o.ID, o.Lines) // HTTP to invoicing
+            return err
+        }
+
+        // invoicing/create.go
+        func (s *Invoicing) CreateInvoice(ctx context.Context, orderID string, lines []Line) (*Invoice, error) {
+            inv := NewInvoice(orderID, lines)
+            if err := s.store.Save(ctx, inv); err != nil {
+                return nil, err
+            }
+            return inv, s.mailer.Send(ctx, inv.PDF())
+        }
+      roles: { client: [2, 2], context: [1, 9], invoicing: [11, 18] }
+      change:
+        - { after: 16, add: ['    if err := s.portal.Register(ctx, inv); err != nil { // new: the tax portal, p99 900 ms', '        return nil, err', '    }'] }
+    after:
+      file: checkout/place_order.go · invoicing/worker.go
+      source: |
+        // checkout/place_order.go
+        // ADR-0007: create invoices asynchronously, through an outbox.
+        // Drivers: checkout p99 under 300 ms at peak; no lost orders while the tax portal is down.
+        // Consequences: an invoice can arrive minutes late; we alert on outbox lag.
+        func (s *Checkout) PlaceOrder(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            if err := insertOrder(ctx, tx, o); err != nil {
+                return err
+            }
+            if err := insertOutbox(ctx, tx, "invoice.requested", o.ID); err != nil {
+                return err
+            }
+            return tx.Commit() // the answer no longer waits for invoicing or the portal
+        }
+
+        // invoicing/worker.go: a relay delivers each outbox row, again until it succeeds
+        func (w *Worker) Handle(ctx context.Context, msg InvoiceRequested) error {
+            inv, err := w.invoices.CreateOnce(ctx, msg.OrderID) // idempotent by order id
+            if err != nil {
+                return err
+            }
+            if err := w.portal.Register(ctx, inv); err != nil { // keyed by invoice number
+                return err // redelivered with backoff; the order is already safe
+            }
+            return w.invoices.MarkRegisteredAndMail(ctx, inv)
+        }
+      roles: { client: [5, 5], context: [5, 18], strategy: [2, 4], invoicing: [20, 30], portal: [26, 28], driver: [2, 3], commit: [6, 16], respond: [17, 17], relay: [21, 28], cost: [4, 4] }
+    again:
+      file: checkout/adr0007_test.go
+      source: |
+        // checkout/adr0007_test.go: the ADR's scenarios, run on every commit
+        func TestCheckoutSurvivesPortalOutage(t *testing.T) {
+            env := newTestEnv(t) // real Postgres in a container, fake portal
+            env.Portal.Down()
+            for i := range 100 {
+                start := time.Now()
+                if err := env.Checkout.PlaceOrder(t.Context(), sampleOrder(i)); err != nil {
+                    t.Fatalf("order %d lost during the outage: %v", i, err)
+                }
+                if d := time.Since(start); d > 300*time.Millisecond {
+                    t.Errorf("order %d took %v; the budget is 300 ms", i, d)
+                }
+            }
+            env.Portal.Up()
+            env.Relay.DrainAll(t)
+            if got := env.Invoices.RegisteredCount(); got != 100 {
+                t.Fatalf("registered %d invoices, want 100", got)
+            }
+        }
+    cost:
+      before: { text: p99 over 1 s · a portal outage fails every checkout, value: 0.85 }
+      after: { text: p99 120 ms · 0 lost orders · invoices minutes late, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Every language
+      note: 'The decisions are the same in every language; what changes is how cheaply each option is built and enforced. A modular monolith comes naturally in Go: an `internal/` directory stops code outside its parent tree from importing a module''s insides, and one static binary keeps a monolith cheap to deploy. Teams usually keep ADRs as Markdown in `docs/adr/` beside the code they explain.'
+      seenIn: '`internal/` package visibility. `go-arch-lint` and `depguard` to fail CI on forbidden imports. `testcontainers-go` for scenario tests against real Postgres. `T.Context` (Go 1.24) in the test above.'
+
+  python:
+    before:
+      file: checkout/place_order.py · invoicing/create.py
+      source: |
+        # checkout/place_order.py: checkout waits for the invoice
+        def place_order(order: Order) -> None:
+            orders.insert(order)
+            # synchronous, so the invoice exists before we answer
+            invoicing.create_invoice(order.id, order.lines)  # HTTP to invoicing
+
+
+        # invoicing/create.py
+        def create_invoice(order_id: str, lines: list[Line]) -> Invoice:
+            inv = Invoice.new(order_id, lines)
+            store.save(inv)
+            mailer.send(inv.pdf())
+            return inv
+      roles: { client: [2, 2], context: [1, 5], invoicing: [8, 13] }
+      change:
+        - { after: 11, add: ['    portal.register(inv)  # new: the tax portal, p99 900 ms'] }
+    after:
+      file: checkout/place_order.py · invoicing/worker.py
+      source: |
+        # checkout/place_order.py
+        # ADR-0007: create invoices asynchronously, through an outbox.
+        # Drivers: checkout p99 under 300 ms at peak; no lost orders while the tax portal is down.
+        # Consequences: an invoice can arrive minutes late; we alert on outbox lag.
+        def place_order(conn: psycopg.Connection, order: Order) -> None:
+            with conn.transaction():  # both rows commit, or neither does
+                insert_order(conn, order)
+                insert_outbox(conn, "invoice.requested", order.id)
+            # the answer no longer waits for invoicing or the portal
+
+
+        # invoicing/worker.py: a relay delivers each outbox row, again until it succeeds
+        def handle(msg: InvoiceRequested) -> None:
+            inv = invoices.create_once(msg.order_id)  # idempotent by order id
+            portal.register(inv)  # keyed by invoice number; raises on outage, redelivered with backoff
+            invoices.mark_registered_and_mail(inv)
+      roles: { client: [5, 5], context: [5, 9], strategy: [2, 4], invoicing: [12, 16], portal: [15, 15], driver: [2, 3], commit: [6, 8], respond: [9, 9], relay: [13, 16], cost: [4, 4] }
+    again:
+      file: tests/test_adr0007.py
+      source: |
+        # tests/test_adr0007.py: the ADR's scenarios, run on every commit
+        def test_checkout_survives_portal_outage(env: TestEnv) -> None:
+            env.portal.down()
+            for i in range(100):
+                start = time.perf_counter()
+                place_order(env.conn, sample_order(i))  # raises if the order is lost
+                assert time.perf_counter() - start < 0.300, f"order {i} over the 300 ms budget"
+            env.portal.up()
+            env.relay.drain_all()
+            assert env.invoices.registered_count() == 100
+    cost:
+      before: { text: p99 over 1 s · a portal outage fails every checkout, value: 0.85 }
+      after: { text: p99 120 ms · 0 lost orders · invoices minutes late, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Every language
+      note: 'CPython runs Python code on one core per process at a time because of the GIL (free-threaded builds aside), so the deployment-unit decision also decides how many worker processes you run and pay for. A modular monolith needs its boundaries checked by a tool, because any module can import any other: import-linter contracts (layers, forbidden imports, independence) fail CI when one does.'
+      seenIn: 'import-linter contracts. Gunicorn and Uvicorn worker counts. psycopg 3 `Connection.transaction()` as above. Testcontainers for Python for scenario tests.'
+
+  typescript:
+    before:
+      file: checkout/placeOrder.ts · invoicing/createInvoice.ts
+      source: |
+        // checkout/placeOrder.ts: checkout waits for the invoice
+        export async function placeOrder(order: Order): Promise<void> {
+          await orders.insert(order);
+          // synchronous, so the invoice exists before we answer
+          await invoicing.createInvoice(order.id, order.lines); // HTTP to invoicing
+        }
+
+        // invoicing/createInvoice.ts
+        export async function createInvoice(orderId: string, lines: Line[]): Promise<Invoice> {
+          const inv = newInvoice(orderId, lines);
+          await store.save(inv);
+          await mailer.send(inv.pdf());
+          return inv;
+        }
+      roles: { client: [2, 2], context: [1, 6], invoicing: [8, 14] }
+      change:
+        - { after: 11, add: ['  await portal.register(inv); // new: the tax portal, p99 900 ms'] }
+    after:
+      file: checkout/placeOrder.ts · invoicing/worker.ts
+      source: |
+        // checkout/placeOrder.ts
+        // ADR-0007: create invoices asynchronously, through an outbox.
+        // Drivers: checkout p99 under 300 ms at peak; no lost orders while the tax portal is down.
+        // Consequences: an invoice can arrive minutes late; we alert on outbox lag.
+        export async function placeOrder(db: Pool, order: Order): Promise<void> {
+          const client = await db.connect();
+          try {
+            await client.query("BEGIN");
+            await insertOrder(client, order);
+            await insertOutbox(client, "invoice.requested", order.id);
+            await client.query("COMMIT"); // the answer no longer waits for invoicing or the portal
+          } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+          } finally {
+            client.release();
+          }
+        }
+
+        // invoicing/worker.ts: a relay delivers each outbox row, again until it succeeds
+        export async function handle(msg: InvoiceRequested): Promise<void> {
+          const inv = await invoices.createOnce(msg.orderId); // idempotent by order id
+          await portal.register(inv); // keyed by invoice number; throws on outage, redelivered with backoff
+          await invoices.markRegisteredAndMail(inv);
+        }
+      roles: { client: [5, 5], context: [5, 18], strategy: [2, 4], invoicing: [20, 25], portal: [23, 23], driver: [2, 3], commit: [6, 10], respond: [11, 11], relay: [21, 24], cost: [4, 4] }
+    again:
+      file: checkout/adr0007.test.ts
+      source: |
+        // checkout/adr0007.test.ts: the ADR's scenarios, run on every commit
+        test("checkout survives a portal outage", async () => {
+          const env = await testEnv(); // real Postgres in a container, fake portal
+          env.portal.down();
+          for (let i = 0; i < 100; i++) {
+            const start = performance.now();
+            await placeOrder(env.db, sampleOrder(i)); // rejects if the order is lost
+            assert.ok(performance.now() - start < 300, `order ${i} over the 300 ms budget`);
+          }
+          env.portal.up();
+          await env.relay.drainAll();
+          assert.equal(await env.invoices.registeredCount(), 100);
+        });
+    cost:
+      before: { text: p99 over 1 s · a portal outage fails every checkout, value: 0.85 }
+      after: { text: p99 120 ms · 0 lost orders · invoices minutes late, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Every language
+      note: 'Node.js runs your JavaScript on one event-loop thread, so a slow synchronous dependency costs open connections and memory rather than blocked threads. It still lands in the customer''s p99, and a portal outage still fails the request. Workspaces give a modular monolith its packages; a dependency rule checker keeps them from reaching into each other.'
+      seenIn: 'npm and pnpm workspaces. dependency-cruiser and eslint-plugin-boundaries for import rules in CI. node-postgres `Pool` and `client.query("BEGIN")` as above. Testcontainers for Node.'
+
+  rust:
+    before:
+      file: checkout/place_order.rs · invoicing/create.rs
+      source: |
+        // checkout/place_order.rs: checkout waits for the invoice
+        pub async fn place_order(svc: &Services, o: &Order) -> anyhow::Result<()> {
+            svc.orders.insert(o).await?;
+            // synchronous, so the invoice exists before we answer
+            svc.invoicing.create_invoice(&o.id, &o.lines).await?; // HTTP to invoicing
+            Ok(())
+        }
+
+        // invoicing/create.rs
+        pub async fn create_invoice(&self, order_id: &str, lines: &[Line]) -> anyhow::Result<Invoice> {
+            let inv = Invoice::new(order_id, lines);
+            self.store.save(&inv).await?;
+            self.mailer.send(inv.pdf()).await?;
+            Ok(inv)
+        }
+      roles: { client: [2, 2], context: [1, 7], invoicing: [9, 15] }
+      change:
+        - { after: 12, add: ['    self.portal.register(&inv).await?; // new: the tax portal, p99 900 ms'] }
+    after:
+      file: checkout/place_order.rs · invoicing/worker.rs
+      source: |
+        // checkout/place_order.rs
+        // ADR-0007: create invoices asynchronously, through an outbox.
+        // Drivers: checkout p99 under 300 ms at peak; no lost orders while the tax portal is down.
+        // Consequences: an invoice can arrive minutes late; we alert on outbox lag.
+        pub async fn place_order(db: &PgPool, o: &Order) -> anyhow::Result<()> {
+            let mut tx = db.begin().await?; // dropped without commit means rolled back
+            insert_order(&mut tx, o).await?;
+            insert_outbox(&mut tx, "invoice.requested", &o.id).await?;
+            tx.commit().await?; // the answer no longer waits for invoicing or the portal
+            Ok(())
+        }
+
+        // invoicing/worker.rs: a relay delivers each outbox row, again until it succeeds
+        pub async fn handle(&self, msg: InvoiceRequested) -> anyhow::Result<()> {
+            let inv = self.invoices.create_once(&msg.order_id).await?; // idempotent by order id
+            self.portal.register(&inv).await?; // keyed by invoice number; Err means redelivery with backoff
+            self.invoices.mark_registered_and_mail(&inv).await
+        }
+      roles: { client: [5, 5], context: [5, 11], strategy: [2, 4], invoicing: [13, 18], portal: [16, 16], driver: [2, 3], commit: [6, 8], respond: [9, 9], relay: [14, 17], cost: [4, 4] }
+    again:
+      file: checkout/tests/adr0007.rs
+      source: |
+        // checkout/tests/adr0007.rs: the ADR's scenarios, run on every commit
+        #[sqlx::test]
+        async fn checkout_survives_portal_outage(db: PgPool) {
+            let env = TestEnv::new(db).await; // fresh database per test, fake portal
+            env.portal.down();
+            for i in 0..100 {
+                let start = Instant::now();
+                place_order(&env.db, &sample_order(i)).await.expect("order lost during the outage");
+                assert!(start.elapsed() < Duration::from_millis(300), "order {i} over the 300 ms budget");
+            }
+            env.portal.up();
+            env.relay.drain_all().await;
+            assert_eq!(env.invoices.registered_count().await, 100);
+        }
+    cost:
+      before: { text: p99 over 1 s · a portal outage fails every checkout, value: 0.85 }
+      after: { text: p99 120 ms · 0 lost orders · invoices minutes late, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Every language
+      note: 'Cargo workspaces make module boundaries real: a crate can use only the crates it declares, and Cargo refuses dependency cycles between crates, so a modular monolith in Rust is enforced by the build. The price is compile time, which grows with the workspace and becomes a modifiability concern of its own.'
+      seenIn: 'Cargo workspaces and `pub(crate)`. `cargo deny` for dependency policy. sqlx `Transaction` (rolled back on drop) and `#[sqlx::test]`, which gives each test a fresh database.'
+
+walk:
+  - text: Start from the requirement, not the diagram. Write it as two scenarios with numbers. At 5 times normal peak, checkout p99 stays under 300 ms. During a 30-minute portal outage, no order is lost. These are the requirements that decide the structure.
+    nodes: [strategy]
+    edges: []
+    role: driver
+  - text: Checkout writes the order and an outbox row in one local transaction. Both exist, or neither does.
+    nodes: [client, context]
+    edges: [client>context]
+    role: commit
+  - text: The commit is the last thing the customer waits for, about 120 ms. Invoicing and the portal are off the request path, so their latency and their outages are no longer checkout's.
+    nodes: [client, context]
+    edges: [client>context]
+    role: respond
+  - text: A relay hands each row to invoicing, which creates the invoice once and registers it. While the portal is down, delivery retries with backoff and orders keep coming in.
+    nodes: [context, invoicing, portal]
+    edges: [context>invoicing, invoicing>portal]
+    role: relay
+  - text: The ADR names the price. An invoice can now arrive minutes late, and there is a queue and a relay to run and watch. Written down, the next team can see why, and what reversing it would cost.
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: cost
+
+checks:
+  overview:
+    question: What makes a design decision architectural?
+    options:
+      - text: It would be expensive to change once code, data and teams depend on it.
+        correct: true
+        why: Right. The deployment unit, how services talk and who owns which data all take weeks to undo. A class name or a loop does not.
+      - text: It appears on the system diagram.
+        why: Diagrams show some decisions and leave out others. Whether checkout waits for invoicing barely shows as an arrow, and it decides latency and availability.
+      - text: It is made by an architect or a senior engineer.
+        why: Who makes it does not change its cost. Many costly decisions are made by whoever writes the first version, often without noticing.
+  engineer:
+    question: Product asks for checkout to be "fast and reliable". What do you do before choosing between a synchronous call and an outbox?
+    options:
+      - text: Turn it into scenarios with numbers, such as p99 under 300 ms at peak and no lost orders during a 30-minute portal outage, and score each option against them.
+        correct: true
+        why: Right. Measurable scenarios tell you which attributes matter and how much, so you can see what each option gains and gives up.
+      - text: Pick the outbox, because asynchronous designs scale better.
+        why: The outbox costs a queue, a relay and invoices that arrive late. If no scenario needs what it buys, you paid for nothing.
+      - text: Build it synchronously and decide later from production metrics.
+        why: Measuring is good, but a synchronous call on the request path takes weeks to reverse once more code depends on it. Agreeing the targets first is cheap.
+  deep:
+    question: Why is splitting one shared database into a database per service usually among the most expensive reversals?
+    options:
+      - text: Other modules' joins, foreign keys and multi-table transactions depend on the shared tables. Each must become an API call or an event, and the data must move while live traffic writes it.
+        correct: true
+        why: Right. Code and data both depend on the shared schema, and the migration must keep every reader and writer correct while it runs.
+      - text: Each new database needs its own licence.
+        why: Postgres has no licence fee, and managed databases cost money either way. The cost is the rewrite and the migration, not the bill.
+      - text: Separate databases are slower than one.
+        why: Each is often faster, with less contention. The difficulty is the queries and transactions that used to span them.
+
+reference:
+  roles:
+    - role: Quality-attribute scenario
+      example: no order lost during a 30-minute portal outage
+      job: Makes a quality requirement testable, with a stimulus, an environment and a measured response.
+    - role: Architecturally significant requirement
+      example: checkout p99 under 300 ms at 5x peak
+      job: A requirement that would change the structure if it changed. The input to every architectural decision.
+    - role: Decision
+      example: invoices created asynchronously through an outbox
+      job: Picks one option and accepts what it gives up. Costly to reverse once code and data depend on it.
+    - role: Architecture decision record
+      example: ADR-0007
+      job: Records context, decision, status and consequences, so a later team knows why and what changing it would cost.
+    - role: Scenario test
+      example: TestCheckoutSurvivesPortalOutage
+      job: Runs a scenario on every commit, so a later change cannot quietly break the attribute the decision was made for.
+  useWhen:
+    - A decision would take weeks to undo, such as the deployment unit, integration style, data ownership, or a vendor.
+    - A requirement comes with a number attached, or should. "Fast", "reliable" and "scalable" need one before they can choose anything.
+    - People disagree about an option. Scoring both against the same scenarios turns opinions into a trade-off everyone can see.
+  avoidWhen:
+    - The decision is cheap to reverse, such as a library behind an interface or a config value. Decide quickly and skip the ADR.
+    - Nobody can say which attribute matters yet. Pick the option that is cheapest to reverse, and revisit when a number appears.
+  tradeoffs:
+    - Every option buys some attributes with others. A synchronous call is simpler and cheaper; an outbox survives outages and cuts latency but delivers invoices late.
+    - Scenarios and ADRs take time to write. They pay off only for decisions that are expensive to change.
+    - The attributes that matter change as the team and traffic grow, so a right decision at launch can be wrong a year later. Record the context so the change is visible.
+  lookalikes:
+    - name: Design
+      how: The same activity at a smaller scale. A decision is architectural when it is costly to reverse, not when it is drawn at the top of a diagram.
+    - name: Best practice
+      how: An answer without a question. Microservices, an outbox or one database are each right for some attribute priorities and wrong for others.
+    - name: The Dependency Rule
+      how: One specific architectural decision, about which way source dependencies point. It is chosen mainly for modifiability and testability.
+---
+
+## [concept] Architecture is the decisions that are costly to change
+
+**Architecture is the set of decisions that are expensive to change once code, data and teams depend on them. You make them well by naming the quality attributes the system must have, measuring each option against them, and writing down what you gave up.**
+
+Most design choices are cheap to revisit, like renaming a function or rewriting a loop. A few are not, such as whether the product ships as one deployable or several, whether checkout waits for invoicing, who owns which tables, and who runs the database. Each of these takes weeks to undo a year later. Grady Booch puts it as measuring a decision's significance by its cost of change; those are the <Term id="software-architecture-decision">architectural decisions</Term>.
+
+What decides them is rarely a feature. Any of the structures above can create an invoice. They differ in <Term id="quality-attribute">quality attributes</Term>: latency, availability, how fast a change ships, what it costs to run, and whether one team can deploy without waiting for another. No option is best at all of them.
+
+<Depth level={2}>
+Write each attribute as a <Term id="quality-attribute-scenario">quality-attribute scenario</Term>, a sentence with a stimulus and a number, for example "during a 30-minute portal outage at normal load, checkout loses no orders". The few scenarios that would change the structure if they changed are the <Term id="architecturally-significant-requirement">architecturally significant requirements</Term>. Find them first, because they, not the diagram, choose between the options.
+</Depth>
+
+<Depth level={3}>
+The scenario format comes from the Software Engineering Institute's work on architecture evaluation (Bass, Clements and Kazman's *Software Architecture in Practice*). It has six parts: source, stimulus, artifact, environment, response and response measure. The SEI's Architecture Tradeoff Analysis Method ranks such scenarios in a utility tree by business importance and by how hard they are to meet, then looks for sensitivity points, where one decision moves one attribute, and tradeoff points, where one decision moves several in opposite directions.
+</Depth>
+
+## [problem] An invoice created inside the checkout request
+
+Checkout saves the order, then calls invoicing over HTTP, which saves the invoice and emails the PDF. The call is synchronous so that the invoice exists before the customer sees the confirmation. It is a reasonable choice, it is fast in testing, and nobody wrote down why it was made.
+
+<Depth level={2}>
+That one arrow is an architectural decision. It ties checkout's latency to invoicing's latency and checkout's availability to invoicing's availability. While invoicing answers in 60 ms and rarely fails, the cost is invisible, so it never came up.
+</Depth>
+
+<Depth level={3}>
+Availabilities multiply along a synchronous chain. If checkout alone is up 99.95% of the time and invoicing 99.9%, checkout-with-invoicing is about 99.85%. That is roughly 13 hours of failed checkouts a year instead of about 4.4.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** from January every invoice must be registered with the tax authority's e-invoicing portal, which answers in 900 ms at p99 and goes down for maintenance.
+
+The code change is three lines inside invoicing. The consequence is in checkout. Its p99 now includes the portal's 900 ms, so it passes a second. When the portal is down for 30 minutes at 20 orders a minute, 600 checkouts fail, and a customer who cannot pay often does not come back. Nobody changed checkout. The old decision did this.
+
+<Depth level={2}>
+The <Term id="tail-latency">tail latency</Term> is the part that hurts. The portal's median may be fine; its slow tail now sits in every customer's checkout. Nothing in the code says "checkout depends on the portal", which is why the review of a three-line change did not catch it.
+</Depth>
+
+<Depth level={3}>
+Retries make it worse. A checkout that retries the invoice call holds the customer's request for every attempt, and during an outage every checkout retries at once, adding load to a portal that is trying to recover.
+</Depth>
+
+## [morph] Name the attributes, then decide
+
+Drag the slider. Before anything moves, the requirement is written as two scenarios: p99 under 300 ms at peak, and no lost orders during a portal outage. Against those, the synchronous call fails both. Checkout now writes the order and an outbox row in one transaction and answers; invoicing catches up. The decision and its price go into ADR-0007.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The outbox was not free. It costs a relay and a queue to run, one more contract to version, and invoices that can arrive minutes after the order. The <Term id="architecture-decision-record">architecture decision record</Term> says so in its consequences. If Finance had needed the invoice inside the confirmation page, the same scenarios would have pointed elsewhere, perhaps to registering with the portal later while keeping the invoice itself synchronous. The <Term id="transactional-outbox">transactional outbox</Term> is the mechanism; the scenarios are why.
+</Depth>
+
+<Depth level={3}>
+Michael Nygard proposed the ADR format in 2011: a title, the context, the decision, a status, and the consequences. Records are numbered and kept with the code. An accepted record is not edited; when the decision changes, a new record supersedes it, so the history shows what was believed and when.
+</Depth>
+
+## [walk] Follow one decision
+
+From the requirement to the record, through one order. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`defer tx.Rollback()` is safe after a successful `Commit`: it returns `sql.ErrTxDone`, which is ignored. The comment block above the function is a pointer, not the ADR itself; the record lives in `docs/adr/0007-async-invoicing.md`.</Lang>
+<Lang only="python">psycopg 3's `conn.transaction()` commits when the block ends normally and rolls back if it raises, so the order and the outbox row stay together.</Lang>
+<Lang only="typescript">node-postgres runs `BEGIN` and `COMMIT` on one client checked out from the pool. Running them through `pool.query` would send them on different connections and lose the transaction.</Lang>
+<Lang only="rust">An sqlx `Transaction` rolls back when it is dropped without `commit`, so an early `?` return cannot leave an order without its outbox row.</Lang>
+</Depth>
+
+## [again] The same request, the second time
+
+The portal goes down for 30 minutes. Checkout keeps answering in about 120 ms and loses no orders. Invoices pile up in the outbox and are registered within minutes of the portal coming back. The test above runs that scenario on every commit, so a later change that puts the portal back on the request path fails the build.
+
+<Depth level={2}>
+The test is the scenario from the ADR, made executable. Without it, the decision is a document; with it, the decision defends itself. Checks like this are sometimes called fitness functions, a topic for the evolutionary-architecture lesson.
+</Depth>
+
+<Depth level={3}>
+One run of 100 orders in CI does not measure a p99 at peak. It catches the regression that matters, the portal on the request path again. The real p99 comes from production latency histograms and a load test at peak rates, measured against the same 300 ms.
+</Depth>
+
+## [play] Decide, then live with it
+
+Make four decisions for a billing product, one requirement at a time. Before each, predict which scenario your choice makes worse; then see every option scored. Jump a year later, when the team is 45 engineers in 5 teams, and reverse what no longer fits, paying the <Term id="reversal-cost">reversal cost</Term> in engineer-weeks. Try a <Term id="modular-monolith">modular monolith</Term> once.
+
+## [lens] How each language changes the options
+
+The decisions are language-neutral. What a language changes is the cost of each option: how a boundary is enforced, how many processes you run, how long a big build takes.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="what-is-architecture" />
+
+### Writing an ADR
+
+Keep it to one page and one decision. **Context:** the forces, including the scenarios with their numbers (p99 under 300 ms at peak; no lost orders during a 30-minute portal outage) and the constraints (two people on call). **Decision:** one sentence in the active voice ("We create invoices asynchronously, through an outbox"). **Status:** proposed, accepted, or superseded by a later number. **Consequences:** what gets better and, just as plainly, what gets worse (invoices can be minutes late; a relay to run; outbox lag to alert on). If the consequences list nothing that gets worse, the trade-off has not been found yet.
