@@ -1,0 +1,606 @@
+---
+title: Why distributed is hard
+track: distributed-systems
+group: Failure and retries
+order: 1
+summary: Once a call crosses a network, parts fail on their own and silence has many causes. A timeout tells the caller only that it does not know.
+intent: Stop writing remote calls as if they were local ones. Give every call three outcomes, yes, no and unknown, and ask the side that knows when the answer is unknown.
+changeRequest: Customers are told their payment failed, then find the charge on their card. Stop reporting failures that are not failures.
+languages: [go, python, typescript, rust]
+glossary: [partial-failure, fallacies-of-distributed-computing, unknown-outcome, process-pause, clock-skew, idempotency-key]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: []
+skills: [distributed-systems]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: why-distributed-is-hard
+  scenarios:
+    - try: "Drop the request, then drop the reply. Guess the charge before you reveal each one."
+      notice: "The checkout sees the same 3 second timeout both times. The card was charged only the second time."
+    - try: "Pause the provider for GC, or delay the request, then open the merged logs."
+      notice: "The charge lands after the checkout gave up, and the provider's slow clock makes the logs say it came first."
+    - try: "After each reveal, read the row for Retry once."
+      notice: "It is right only when nothing was charged, which is exactly what the checkout cannot know."
+    - try: "Switch to Hidden fault and run five checkouts."
+      notice: "From the checkout's side you can only guess. Count how often you got it wrong."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 124, h: 52, title: Checkout, sub: calls Charge() }
+      after:  { x: 12, y: 30, w: 124, h: 52, title: Checkout, sub: paid · failed · unknown }
+    - id: net
+      kind: concrete
+      before: { x: 160, y: 36, w: 100, h: 40, title: Network, sub: a wire }
+      after:  { x: 160, y: 110, w: 116, h: 52, title: Network, sub: drops · delays · copies }
+    - id: context
+      kind: context
+      before: { x: 286, y: 18, w: 262, h: 236, title: Payment provider, sub: like a function call }
+      after:  { x: 300, y: 30, w: 156, h: 56, title: Payment provider, sub: crashes · pauses }
+    - id: ledger
+      kind: concrete
+      before: { x: 306, y: 150, w: 222, h: 44, title: Card charges }
+      after:  { x: 390, y: 204, w: 150, h: 40, title: Card charges }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 12, y: 180, w: 170, h: 56, title: "" }
+      after:  { x: 12, y: 180, w: 170, h: 56, title: Unknown outcome, sub: pending → look up }
+  edges:
+    - { from: client, to: net, label: POST }
+    - { from: net, to: context, label: maybe }
+    - { from: context, to: ledger, label: writes }
+    - { from: client, to: strategy, label: on timeout }
+    - { from: strategy, to: context, label: GET by ref }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: checkout.go
+      source: |
+        // checkout.go
+        func (c *Checkout) Pay(ctx context.Context, o *Order) error {
+            callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+            defer cancel()
+            _, err := c.provider.Charge(callCtx, ChargeReq{Ref: o.ID, Cents: o.Cents})
+            if err != nil {
+                o.Status = StatusFailed // the page says: payment failed, try again
+            } else {
+                o.Status = StatusPaid
+            }
+            return c.orders.Save(ctx, o)
+        }
+      roles: { client: [1, 12], net: [5, 5], context: [5, 5], timeout: [3, 4], failed: [6, 7] }
+      change:
+        - { line: 3, replace: '    callCtx, cancel := context.WithTimeout(ctx, 60*time.Second) // it must just be slow' }
+    after:
+      file: checkout.go · recheck.go
+      source: |
+        // checkout.go
+        func (c *Checkout) Pay(ctx context.Context, o *Order) error {
+            o.Status = StatusPending // saved before the call, so no payment goes untracked
+            if err := c.orders.Save(ctx, o); err != nil {
+                return err
+            }
+            callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+            defer cancel()
+            _, err := c.provider.Charge(callCtx, ChargeReq{Ref: o.ID, Cents: o.Cents})
+            var declined *DeclinedError
+            switch {
+            case err == nil:
+                o.Status = StatusPaid
+            case errors.As(err, &declined):
+                o.Status = StatusFailed // the provider answered no: that is certain
+            default:
+                o.Status = StatusUnknown // no answer: charged, not charged, or not yet
+                c.recheck.After(time.Minute, o.ID)
+            }
+            return c.orders.Save(ctx, o)
+        }
+
+        // recheck.go: ask the side that knows
+        func (c *Checkout) Resolve(ctx context.Context, id string) error {
+            o, err := c.orders.Get(ctx, id)
+            if err != nil || o.Status != StatusUnknown {
+                return err
+            }
+            p, err := c.provider.FindByRef(ctx, id)
+            switch {
+            case err == nil:
+                o.Status = p.Status // paid or failed, from the provider's own record
+            case errors.Is(err, ErrNotFound):
+                o.Status = StatusFailed // nothing landed in a minute
+            default:
+                return err // still unreachable: the next recheck tries again
+            }
+            return c.orders.Save(ctx, o)
+        }
+      roles: { client: [1, 21], pending: [3, 6], send: [7, 9], net: [9, 9], context: [9, 9], unknown: [16, 18], strategy: [23, 39], ledger: [29, 32], resolve: [29, 37] }
+    again:
+      file: checkout_test.go
+      source: |
+        // checkout_test.go: the provider charges, then the reply is lost
+        func TestLostReplyIsUnknownNotFailed(t *testing.T) {
+            ctx := t.Context()
+            c := newTestCheckout(t, &fakeProvider{chargeThenTimeOut: true})
+            o := &Order{ID: "ord_1042", Cents: 4000}
+            if err := c.Pay(ctx, o); err != nil || o.Status != StatusUnknown {
+                t.Fatalf("got %v, %v; want unknown: the card was charged", o.Status, err)
+            }
+            if err := c.Resolve(ctx, o.ID); err != nil {
+                t.Fatal(err)
+            }
+            if got := c.mustGet(t, o.ID).Status; got != StatusPaid {
+                t.Fatalf("after the recheck: %v, want paid", got)
+            }
+        }
+    cost:
+      before: { text: 1 customer told “failed” per lost reply, value: 0.8 }
+      after: { text: 0 wrong answers · 1 lookup per timeout, value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Every remote call
+      note: '`http.Client{}` with a zero `Timeout` waits forever, so bound each call with `context.WithTimeout`. When the deadline passes you get an error that wraps `context.DeadlineExceeded`. It says your caller stopped waiting. It says nothing about what the server did.'
+      seenIn: 'gRPC documents that `DEADLINE_EXCEEDED` may be returned for a state-changing call that actually completed. `http.Client.Timeout`. `database/sql` retries on `driver.ErrBadConn`, which drivers must not return when the server might already have run the statement.'
+
+  python:
+    before:
+      file: checkout.py
+      source: |
+        # checkout.py
+        def pay(order: Order) -> None:
+            try:
+                r = http.post(f"{PROVIDER}/charges", json={"ref": order.id, "cents": order.cents}, timeout=10.0)
+                r.raise_for_status()
+                order.status = "paid"
+            except httpx.HTTPError:
+                order.status = "failed"  # the page says: payment failed, try again
+            orders.save(order)
+      roles: { client: [1, 9], net: [4, 4], context: [4, 4], timeout: [4, 4], failed: [7, 8] }
+      change:
+        - { line: 4, replace: '        r = http.post(f"{PROVIDER}/charges", json={"ref": order.id, "cents": order.cents}, timeout=60.0)' }
+    after:
+      file: checkout.py · recheck.py
+      source: |
+        # checkout.py
+        def pay(order: Order) -> None:
+            order.status = "pending"
+            orders.save(order)  # saved before the call, so no payment goes untracked
+            try:
+                r = http.post(f"{PROVIDER}/charges", json={"ref": order.id, "cents": order.cents}, timeout=10.0)
+                order.status = outcome(r.status_code)
+            except httpx.TransportError:  # timed out or the connection broke: no answer
+                order.status = "unknown"
+            if order.status == "unknown":
+                recheck.enqueue(order.id, delay_s=60)
+            orders.save(order)
+
+        def outcome(status: int) -> str:
+            if 200 <= status < 300:
+                return "paid"
+            if 400 <= status < 500:
+                return "failed"  # the provider answered no: that is certain
+            return "unknown"  # a 502 or 504 may come from a proxy that gave up waiting
+
+        # recheck.py: ask the side that knows
+        def resolve(order_id: str) -> None:
+            order = orders.get(order_id)
+            if order.status != "unknown":
+                return
+            r = http.get(f"{PROVIDER}/charges", params={"ref": order_id}, timeout=5.0)
+            r.raise_for_status()  # still unreachable: the job runs again later
+            found = r.json()["data"]
+            order.status = found[0]["status"] if found else "failed"  # nothing landed in a minute
+            orders.save(order)
+      roles: { client: [1, 12], pending: [3, 4], send: [5, 7], net: [6, 6], context: [6, 6], unknown: [8, 11], strategy: [21, 30], ledger: [26, 29], resolve: [26, 29] }
+    again:
+      file: test_checkout.py
+      source: |
+        # test_checkout.py: the provider charges, then the reply is lost
+        def test_lost_reply_is_unknown_not_failed(provider):
+            provider.charge_then_time_out()
+            order = Order(id="ord_1042", cents=4000)
+            pay(order)
+            assert order.status == "unknown"  # not "failed": the card was charged
+            resolve(order.id)
+            assert orders.get(order.id).status == "paid"
+    cost:
+      before: { text: 1 customer told “failed” per lost reply, value: 0.8 }
+      after: { text: 0 wrong answers · 1 lookup per timeout, value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Every remote call
+      note: '`requests` has no timeout unless you pass one, so a lost packet can hang a worker forever. `httpx` defaults to 5 seconds. In `httpx`, `TransportError` covers timeouts and broken connections, the cases with no answer; an `HTTPStatusError` carries an answer you can read.'
+      seenIn: '`httpx.TimeoutException` and `httpx.ConnectError`. `asyncio.timeout()` around any awaitable. `grpc.StatusCode.DEADLINE_EXCEEDED`, which gRPC says may arrive for a call that completed.'
+
+  typescript:
+    before:
+      file: checkout.ts
+      source: |
+        // checkout.ts
+        async function pay(order: Order): Promise<void> {
+          try {
+            const res = await fetch(`${PROVIDER}/charges`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ref: order.id, cents: order.cents }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            order.status = res.ok ? "paid" : "failed";
+          } catch {
+            order.status = "failed"; // the page says: payment failed, try again
+          }
+          await orders.save(order);
+        }
+      roles: { client: [1, 15], net: [4, 9], context: [4, 9], timeout: [8, 8], failed: [11, 12] }
+      change:
+        - { line: 8, replace: '      signal: AbortSignal.timeout(60_000), // it must just be slow' }
+    after:
+      file: checkout.ts · recheck.ts
+      source: |
+        // checkout.ts
+        async function pay(order: Order): Promise<void> {
+          order.status = "pending";
+          await orders.save(order); // saved before the call, so no payment goes untracked
+          try {
+            const res = await fetch(`${PROVIDER}/charges`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ref: order.id, cents: order.cents }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            order.status = outcome(res.status);
+          } catch {
+            order.status = "unknown"; // timed out or the connection broke: no answer
+          }
+          if (order.status === "unknown") await recheck.enqueue(order.id, { delayMs: 60_000 });
+          await orders.save(order);
+        }
+
+        function outcome(status: number): Status {
+          if (status >= 200 && status < 300) return "paid";
+          if (status >= 400 && status < 500) return "failed"; // the provider answered no
+          return "unknown"; // a 502 or 504 may come from a proxy that gave up waiting
+        }
+
+        // recheck.ts: ask the side that knows
+        async function resolve(orderId: string): Promise<void> {
+          const order = await orders.get(orderId);
+          if (order.status !== "unknown") return;
+          const res = await fetch(`${PROVIDER}/charges?ref=${encodeURIComponent(orderId)}`, {
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!res.ok) throw new Error(`lookup failed: ${res.status}`); // the job runs again later
+          const { data } = (await res.json()) as { data: { status: Status }[] };
+          order.status = data[0]?.status ?? "failed"; // nothing landed in a minute
+          await orders.save(order);
+        }
+      roles: { client: [1, 18], pending: [3, 4], send: [5, 12], net: [6, 11], context: [6, 11], unknown: [13, 16], strategy: [26, 37], ledger: [30, 35], resolve: [30, 35] }
+    again:
+      file: checkout.test.ts
+      source: |
+        // checkout.test.ts: the provider charges, then the reply is lost
+        test("a lost reply is unknown, not failed", async () => {
+          provider.chargeThenTimeOut();
+          const order = newOrder("ord_1042", 4000);
+          await pay(order);
+          assert.equal(order.status, "unknown"); // not "failed": the card was charged
+          await resolve(order.id);
+          assert.equal((await orders.get(order.id)).status, "paid");
+        });
+    cost:
+      before: { text: 1 customer told “failed” per lost reply, value: 0.8 }
+      after: { text: 0 wrong answers · 1 lookup per timeout, value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Every remote call
+      note: '`fetch` has no overall timeout of its own; `AbortSignal.timeout(ms)` gives it one and makes it reject with a `TimeoutError`. A network failure rejects with a `TypeError`. Both mean no answer. A resolved `Response` with a 5xx status may still be a proxy that gave up.'
+      seenIn: '`AbortSignal.timeout()` and `AbortSignal.any()` in Node 20+ and browsers. `@grpc/grpc-js` deadlines. The `undici` agent''s `headersTimeout` and `bodyTimeout`.'
+
+  rust:
+    before:
+      file: checkout.rs
+      source: |
+        // checkout.rs
+        async fn pay(http: &reqwest::Client, orders: &Orders, order: &mut Order) -> Result<(), Error> {
+            let res = http
+                .post(format!("{PROVIDER}/charges"))
+                .json(&ChargeReq { reference: order.id.clone(), cents: order.cents })
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            order.status = match res {
+                Ok(r) if r.status().is_success() => Status::Paid,
+                _ => Status::Failed, // the page says: payment failed, try again
+            };
+            orders.save(order).await
+        }
+      roles: { client: [1, 14], net: [3, 8], context: [3, 8], timeout: [6, 6], failed: [9, 12] }
+      change:
+        - { line: 6, replace: '        .timeout(Duration::from_secs(60)) // it must just be slow' }
+    after:
+      file: checkout.rs · recheck.rs
+      source: |
+        // checkout.rs
+        async fn pay(http: &reqwest::Client, orders: &Orders, order: &mut Order) -> Result<(), Error> {
+            order.status = Status::Pending;
+            orders.save(order).await?; // saved before the call, so no payment goes untracked
+            let res = http
+                .post(format!("{PROVIDER}/charges"))
+                .json(&ChargeReq { reference: order.id.clone(), cents: order.cents })
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            order.status = match res {
+                Ok(r) => outcome(r.status()),
+                Err(_) => Status::Unknown, // timed out or the connection broke: no answer
+            };
+            if order.status == Status::Unknown {
+                recheck::enqueue(&order.id, Duration::from_secs(60)).await?;
+            }
+            orders.save(order).await
+        }
+
+        fn outcome(s: StatusCode) -> Status {
+            if s.is_success() {
+                Status::Paid
+            } else if s.is_client_error() {
+                Status::Failed // the provider answered no: that is certain
+            } else {
+                Status::Unknown // a 502 or 504 may come from a proxy that gave up waiting
+            }
+        }
+
+        // recheck.rs: ask the side that knows
+        async fn resolve(http: &reqwest::Client, orders: &Orders, id: &str) -> Result<(), Error> {
+            let mut order = orders.get(id).await?;
+            if order.status != Status::Unknown {
+                return Ok(());
+            }
+            let found: Page<Charge> = http
+                .get(format!("{PROVIDER}/charges?ref={id}"))
+                .timeout(Duration::from_secs(5))
+                .send().await?
+                .error_for_status()? // still unreachable: the job runs again later
+                .json().await?;
+            order.status = found.data.first().map_or(Status::Failed, |c| c.status); // nothing landed
+            orders.save(&order).await
+        }
+      roles: { client: [1, 19], pending: [3, 4], send: [5, 10], net: [5, 10], context: [5, 10], unknown: [11, 17], strategy: [31, 45], ledger: [37, 43], resolve: [37, 43] }
+    again:
+      file: tests/checkout.rs
+      source: |
+        // tests/checkout.rs: the provider charges, then the reply is lost
+        #[tokio::test]
+        async fn lost_reply_is_unknown_not_failed() {
+            let (http, orders, provider) = test_setup().await;
+            provider.charge_then_time_out();
+            let mut order = Order::new("ord_1042", 4000);
+            pay(&http, &orders, &mut order).await.unwrap();
+            assert_eq!(order.status, Status::Unknown); // not Failed: the card was charged
+            resolve(&http, &orders, &order.id).await.unwrap();
+            assert_eq!(orders.get(&order.id).await.unwrap().status, Status::Paid);
+        }
+    cost:
+      before: { text: 1 customer told “failed” per lost reply, value: 0.8 }
+      after: { text: 0 wrong answers · 1 lookup per timeout, value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Every remote call
+      note: '`reqwest` has no timeout unless you set one on the client or the request. `reqwest::Error::is_timeout()` and `is_connect()` tell you why no answer came, never what the server did. `tokio::time::timeout` bounds any future, and dropping the future does not stop work the server already started.'
+      seenIn: '`tonic::Code::DeadlineExceeded` for gRPC. `tower::timeout::Timeout` as a middleware layer. `tokio::time::timeout`, which bounds any future.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The checkout saves the order as pending before it calls. If the checkout itself dies mid-call, the order is still there to be checked.
+    nodes: [client]
+    edges: []
+    role: pending
+  - text: The request crosses the network with a 10 second deadline. The provider charges the card, and the reply is lost on the way back.
+    nodes: [client, net, context, ledger]
+    edges: [client>net, net>context, context>ledger]
+    role: send
+  - text: The deadline passes. The checkout records unknown, not failed, and the customer sees “confirming your payment”.
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: unknown
+  - text: A minute later the recheck asks the provider for the payment with this order's reference. The provider's record says paid, so the order becomes paid.
+    nodes: [strategy, context, ledger]
+    edges: [strategy>context, context>ledger]
+    role: resolve
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: What makes a system spread over several machines harder to reason about than one program on one machine?
+    options:
+      - text: Parts fail on their own, and a part that stops answering may be dead, slow or cut off. The others cannot tell which.
+        correct: true
+        why: Right. One program mostly works or crashes as a whole. Across machines, partial failure is the normal state, and silence is ambiguous.
+      - text: The network is slower than memory.
+        why: It is, but a known, steady delay is easy to plan for. The hard part is delay with no upper bound, which makes slow and dead look alike.
+      - text: Each machine may run a different language.
+        why: That is a convenience problem. Two services in the same language on two machines have every difficulty in this lesson.
+  engineer:
+    question: Which of these can end in a timeout at the checkout even though the provider charged the card?
+    options:
+      - text: The reply was lost, or the provider paused for garbage collection and charged after the deadline.
+        correct: true
+        why: Right. In both, the work happened and the answer never reached the caller in time. A delayed request does the same.
+      - text: The request was lost before it reached the provider.
+        why: Nothing was charged. This is the one case where the naive code is right, and the checkout cannot tell it apart from the others.
+      - text: The provider crashed before the charge committed.
+        why: The charge never committed, so nothing was charged. It still looks identical to a lost reply from the checkout's side.
+  deep:
+    question: Why can no client, however clever, reliably tell a slow server from a dead one?
+    options:
+      - text: Messages and pauses have no upper bound on their delay, so any deadline you pick can be exceeded by a server that is still alive.
+        correct: true
+        why: Right. In an asynchronous model a live server can always be slower than your guess. Real systems assume bounds that usually hold and treat a timeout as a suspicion.
+      - text: Because TCP hides crashes from the application.
+        why: TCP does report resets when it gets them. A crashed machine or a lost link sends no reset, and a paused process keeps its connections open.
+      - text: Because clocks drift. With perfectly synchronised clocks the client could tell.
+        why: Perfect clocks would still not bound how long a message waits in a queue or how long a process pauses. The problem is delay, not time-keeping.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Caller
+      example: the checkout service
+      job: Sends a request, starts a timer, and must decide what silence means.
+    - role: Network
+      example: links, switches, proxies and load balancers in between
+      job: Delivers, drops, delays, duplicates or reorders messages, without telling anyone which.
+    - role: Remote node
+      example: the payment provider
+      job: Does the work, unless it crashes before, crashes after, or pauses in the middle.
+    - role: Clocks
+      example: each machine's own wall clock
+      job: Stamp events and logs. They drift apart, so stamps from two machines do not order events.
+  useWhen:
+    - Any call that leaves the process, such as HTTP, gRPC, a database query, a cache lookup or a message to a broker.
+    - Any code that measures time across machines, such as lease expiry, log correlation or "newest wins" rules.
+  avoidWhen:
+    - Calls inside one process. A function either returns or the process dies with it, so there is no third outcome to handle.
+    - Reads with no side effects. Silence there costs a retry, not a wrong answer.
+  tradeoffs:
+    - An unknown state adds a status, a recheck job and a "confirming" message that the product has to design for.
+    - A longer timeout trades wrong answers for stuck workers and waiting customers, and still never reaches zero wrong answers.
+    - A shorter timeout fails faster and turns more slow-but-successful calls into unknowns.
+    - Looking the outcome up is only as good as the other side's record, and a lookup can run before a delayed request lands.
+  lookalikes:
+    - name: Concurrency on one machine
+      how: Also has interleavings you did not plan for, but threads share memory and a clock, and the process fails as a whole.
+    - name: Two Generals problem
+      how: The formal version of this lesson's ambiguity. No number of messages over a lossy link lets two sides be sure they agree. It comes next in the track.
+    - name: Idempotency
+      how: Does not tell you what happened. It makes sending the request again harmless, so you no longer need to know.
+---
+
+## [concept] Why distributed is hard
+
+**Once a call crosses a network, the other side can fail without you, and silence has many causes. A timeout tells the caller one thing only: it does not know what happened.**
+
+On one machine a function call returns or the whole program dies. Across machines, the checkout can be fine while the payment provider has crashed, paused or charged the card and lost the reply. That is <Term id="partial-failure">partial failure</Term>, and it is the normal state of any system with more than one machine.
+
+<Depth level={2}>
+Four realities follow. The network loses, delays, duplicates and reorders messages. A remote node can crash before or after doing the work, or stop for seconds in a <Term id="process-pause">process pause</Term> and carry on as if no time passed. Each machine has its own clock, and they disagree by milliseconds or more (<Term id="clock-skew">clock skew</Term>). And the caller's only detector for all of this is a timer, so after a timeout every remote call has an <Term id="unknown-outcome">unknown outcome</Term>.
+</Depth>
+
+<Depth level={3}>
+Theory names this the asynchronous system model: no upper bound on message delay or on how long a process takes to run a step. In that model a slow node and a crashed node are indistinguishable from outside, by any algorithm. Real networks are not that bad most of the time, so real systems assume delays usually stay under a bound and treat a timeout as a suspicion, never as proof. The failure models lesson makes this precise.
+</Depth>
+
+## [problem] A checkout that calls the provider like a function
+
+The checkout charges the card with a 10 second timeout. If the call returns, the order is paid. If it returns an error, for any reason, the page says the payment failed and asks the customer to try again. In tests the provider runs locally and always answers.
+
+<Depth level={2}>
+The code is the first two <Term id="fallacies-of-distributed-computing">fallacies of distributed computing</Term> written out: the network is reliable, and latency is zero. It treats "no answer" as "no". That is true only when the request was the thing that got lost.
+</Depth>
+
+<Depth level={3}>
+Waldo, Wyant, Wollrath and Kendall's "A Note on Distributed Computing" (Sun Labs, 1994) argued that making a remote call look like a local one hides the parts that matter: latency, memory that is not shared, concurrency and, above all, partial failure. An SDK method called `Charge` that looks like any other method is exactly that disguise.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** customers are told their payment failed, then find the charge on their card. Stop reporting failures that are not failures.
+
+The team reads "timeout" as "the provider was slow" and raises the timeout to 60 seconds, the marked line. The reports drop and never stop. A lost reply never arrives, however long you wait. Meanwhile every lost request now holds a checkout worker and a customer for a full minute.
+
+<Depth level={2}>
+The longer timeout fixes only the slow-provider case, and makes the others worse. The customers who were told "failed" pressed Pay again, so many of them now have two charges, and support is refunding by hand.
+</Depth>
+
+<Depth level={3}>
+Debugging it is hard too. A request delayed in a queue can reach the provider after the customer's second attempt, so the two charges land in the opposite order to the clicks. Support compares the provider's dashboard with the checkout's logs, and the times do not line up, because each side stamps events with its own clock.
+</Depth>
+
+## [morph] Give the call three outcomes
+
+Drag the slider. The network and the provider stop being a function call, and an unknown outcome appears between the checkout and the customer.
+
+Paid and failed are kept for real answers. Anything without an answer becomes unknown: the order is saved as pending first, the customer sees "confirming your payment", and a recheck asks the provider, by the order's reference, what it recorded.
+
+<Depth level={2}>
+What counts as an answer matters. A 2xx says yes. A 4xx such as a decline says no. A timeout, a reset connection, or a 502 or 504 from a gateway that gave up waiting are all silence from the provider, so they are unknown. Saving the order before the call means that even a crash of the checkout itself leaves a pending order for the recheck to find.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`errors.As(err, &declined)` picks out the one error that carries the provider's answer. Everything else, including `context.DeadlineExceeded` and `*net.OpError`, falls to `default` and becomes unknown.</Lang>
+<Lang only="python">`httpx.TransportError` is the base class for timeouts, connect errors and broken reads. A response with a status code never raises it, so every code goes through `outcome`.</Lang>
+<Lang only="typescript">`fetch` resolves for any status, so `outcome(res.status)` sees 4xx and 5xx. It rejects only when no response arrived: `TimeoutError` from the signal, or a `TypeError` for a network failure.</Lang>
+<Lang only="rust">`send().await` returns `Err` when no usable response arrived. A status code, good or bad, comes back as `Ok(Response)`, so `outcome` decides what it means.</Lang>
+</Depth>
+
+## [walk] Follow one payment whose reply is lost
+
+One payment, with the provider's reply lost on the way back. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The recheck waits a minute on purpose. A lookup straight after the timeout races the request itself: a request still sitting in a queue, or a provider in a GC pause, can charge the card after the lookup said there was no payment. The playground shows both.
+</Depth>
+
+<Depth level={3}>
+"Not found" is a snapshot. Any wait is a guess, because the network gives no bound on how late a request can land. Two things close the gap for good: the provider refusing to act on a request after a deadline it carries, or the request carrying an <Term id="idempotency-key">idempotency key</Term> so that a repeat, early or late, cannot charge twice. Keys are the next lesson.
+</Depth>
+
+## [again] The same lost reply, with three outcomes
+
+The same lost reply with the new code. The customer sees "confirming" for a minute, then "paid". Nobody is told a charged payment failed, nobody pays twice, and the timeout is back to 10 seconds. The test loses the reply on purpose and checks both steps.
+
+<Depth level={2}>
+Unknown is not rare at scale. If one call in ten thousand ends without an answer, a service making a million calls a day has a hundred unknowns a day. Count them, alert when they rise, and make sure the recheck drains them.
+</Depth>
+
+<Depth level={3}>
+The same shape shows up wherever a request crosses a network. A database `COMMIT` whose connection drops before the reply leaves the commit in doubt. A message published to a broker whose acknowledgement is lost may or may not be in the queue. In each case the fix starts the same way: name the unknown, then ask the side that knows.
+</Depth>
+
+## [play] Be the network, then be the checkout
+
+You control the network and the provider: drop the request or the reply, delay it, pause the provider, crash it before or after the charge, or let a proxy resend. The checkout's view sits beside the truth. Guess what happened from the checkout's side, then reveal it.
+
+Then hide the fault and play the checkout. Every timeout looks the same, which is the whole lesson.
+
+## [lens] How each language bounds a remote call
+
+All four languages give you a way to stop waiting, and none of them can tell you what the other side did. Some HTTP clients have no timeout at all by default, which turns a lost packet into a worker that waits forever.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Measure deadlines with a monotonic clock, never with the wall clock, which NTP can step backwards or forwards. Go's `time.Now` carries a monotonic reading that `time.Since` and context deadlines use. Python has `time.monotonic()`, JavaScript `performance.now()`, and Rust `std::time::Instant`, as opposed to `SystemTime`.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="why-distributed-is-hard" />
+
+### The eight fallacies
+
+L Peter Deutsch listed seven false assumptions at Sun Microsystems in 1994, building on earlier notes by Bill Joy and Dave Lyon. James Gosling added the eighth a few years later. Each one is a line of code that works on a laptop.
+
+1. The network is reliable. Messages are lost, delayed, duplicated and reordered.
+2. Latency is zero. Every call costs a round trip, and the tail of that cost is long.
+3. Bandwidth is infinite. Large payloads queue behind each other.
+4. The network is secure. Anything on the path can read or change traffic that is not protected.
+5. Topology does not change. Nodes come and go, and addresses move.
+6. There is one administrator. Different teams and companies own different parts of the path.
+7. Transport cost is zero. Serialisation, connections and data transfer all cost time and money.
+8. The network is homogeneous. Different hardware, versions and protocols sit side by side.
