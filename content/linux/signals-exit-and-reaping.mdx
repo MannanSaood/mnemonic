@@ -1,0 +1,530 @@
+---
+title: "Signals, exit and reaping"
+track: linux
+group: Processes and memory
+order: 5
+summary: A signal runs the default action, is ignored or runs a handler; a dead process stays a zombie until its parent calls wait(); orphans go to PID 1. In a container, PID 1 is special on both counts, so the app needs exec form, a SIGTERM handler and an init.
+intent: Make sure the stop signal reaches a process that handles it, and that whoever is PID 1 waits for every orphan, so deploys drain cleanly and dead processes never pile up.
+changeRequest: Ship the invoice renderer on every merge, about 20 deploys a day, without failing a render.
+languages: [go, python, typescript, rust]
+glossary: [unix-signal, signal-disposition, signal-mask, sigterm-signal, sigkill-signal, sigchld-signal, exit-status, zombie-process, orphan-process, child-subreaper, process-group, container-init, shell-form-entrypoint, pid-one, termination-grace-period, execve]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [linux/fork-clone-exec-and-cow]
+skills: [linux, os]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: signals-exit-and-reaping
+  scenarios:
+    - try: "Predict, then press docker stop as the container starts: start.sh runs the server without exec."
+      notice: "Nothing happens for 10 s. sh is PID 1, has no handler, and the kernel drops SIGTERM. Then SIGKILL takes sh and the kernel kills the rest: all 3 renders are cut, exit 137, and the server's drain handler never ran."
+    - try: "Deploy again with start.sh: exec server, and stop it."
+      notice: "The server is PID 1 now, its handler runs, and the stop takes 6 s, the longest render. Nothing is cut. Switch the handler off: in Go the runtime exits at once, in the other languages SIGTERM is ignored for 10 s."
+    - try: "Keep exec, press time out: kill group on a render, then +6 h of traffic twice."
+      notice: "The helpers' parent is gone, so they are reparented to PID 1, the server, which never waits for them. Zombies pile up until the container's pids.max is used and new renders fail with EAGAIN."
+    - try: "Switch on tini and run the same traffic, then docker stop."
+      notice: "tini is PID 1. It reaps every orphan, so zombies stay at 0, and it forwards SIGTERM, so the drain still works."
+
+# ---------------------------------------------------------------- diagram
+# before: "docker stop tells my app to stop, and dead children go away". after: who really is PID 1.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: rt
+      kind: client
+      before: { x: 8, y: 60, w: 120, h: 56, title: docker stop, sub: TERM · KILL at 10 s }
+      after:  { x: 8, y: 40, w: 120, h: 50, title: docker stop, sub: TERM to PID 1 }
+    - id: pid1
+      kind: context
+      before: { x: 150, y: 18, w: 400, h: 236, title: Container, sub: what you picture }
+      after:  { x: 150, y: 40, w: 124, h: 50, title: tini · PID 1, sub: forwards · reaps }
+    - id: fwd
+      kind: strategy
+      appears: after
+      before: { x: 294, y: 40, w: 116, h: 50, title: "" }
+      after:  { x: 294, y: 40, w: 116, h: 50, title: exec, sub: no shell left }
+    - id: app
+      kind: concrete
+      before: { x: 170, y: 84, w: 360, h: 44, title: server, sub: drains on SIGTERM }
+      after:  { x: 430, y: 40, w: 122, h: 50, title: server · PID 7, sub: drains on TERM }
+    - id: kids
+      kind: concrete
+      before: { x: 170, y: 146, w: 360, h: 44, title: render processes, sub: gone when they exit }
+      after:  { x: 150, y: 176, w: 160, h: 50, title: orphaned helpers, sub: reparented to PID 1 }
+  edges:
+    - { from: rt, to: pid1, label: SIGTERM }
+    - { from: pid1, to: fwd }
+    - { from: fwd, to: app, label: forward }
+    - { from: pid1, to: kids, label: wait }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: main.go
+      source: |
+        // main.go: invoice PDFs. Dockerfile: CMD ["./start.sh"]
+        // start.sh: ./migrate && ./server
+        func render(ctx context.Context, html, out string) error {
+            ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+            defer cancel()
+            cmd := exec.CommandContext(ctx, "chromium", "--headless", "--print-to-pdf="+out, html)
+            return cmd.Run() // on timeout: SIGKILL to chromium
+        }
+
+        func main() {
+            srv := &http.Server{Addr: ":8080", Handler: routes()}
+            ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+            defer stop()
+            go srv.ListenAndServe()
+            <-ctx.Done() // SIGTERM: stop accepting, finish renders in flight
+            drain, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+            defer cancel()
+            srv.Shutdown(drain)
+        }
+      roles: { rt: [1, 1], pid1: [2, 2], app: [10, 19], kids: [3, 8] }
+      change:
+        - { after: 2, add: ['// docker stop: sh is PID 1 and drops SIGTERM; SIGKILL at 10 s cuts every render'] }
+        - { after: 7, add: ['    // chromium''s helpers outlive it as orphans of PID 1'] }
+    after:
+      file: main.go
+      source: |
+        // Dockerfile: ENTRYPOINT ["tini", "--"]  CMD ["./start.sh"]
+        // start.sh: ./migrate && exec ./server   (the server replaces the shell)
+        func render(ctx context.Context, html, out string) error {
+            ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+            defer cancel()
+            cmd := exec.CommandContext(ctx, "chromium", "--headless", "--print-to-pdf="+out, html)
+            cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its own process group
+            cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+            return cmd.Run() // the group dies; tini reaps the orphaned helpers
+        }
+
+        func main() {
+            srv := &http.Server{Addr: ":8080", Handler: routes()}
+            ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+            defer stop()
+            go srv.ListenAndServe()
+            <-ctx.Done() // tini forwarded SIGTERM: stop accepting, finish renders
+            drain, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+            defer cancel()
+            srv.Shutdown(drain)
+        }
+      roles: { rt: [1, 1], pid1: [1, 1], fwd: [2, 2], app: [12, 21], kids: [7, 9], stop: [1, 1], forward: [2, 2], drain: [14, 20], reap: [7, 9] }
+    again:
+      file: main.go
+      source: |
+        // per deploy: 10 s and every render in flight cut -> about 6 s, none cut
+        // zombies after a week of timeouts: hundreds, then EAGAIN -> 0
+    cost:
+      before: { text: "10 s per stop · renders cut · zombies", value: 0.85 }
+      after: { text: "6 s drain · 0 cut · 0 zombies", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The Go runtime catches SIGTERM even without `signal.Notify`, and on it the program exits. As PID 1 the re-raised signal is dropped, so the runtime exits by itself with 143. Either way the process dies mid-request: you need `signal.NotifyContext` and `Shutdown` to drain. `os/exec` waits only for the PID it started, so a Go server as PID 1 never reaps orphans.'
+      seenIn: '`signal.NotifyContext`, `http.Server.Shutdown`. `exec.Cmd.Cancel` and `WaitDelay` (Go 1.20), `SysProcAttr.Setpgid` and `Pdeathsig`.'
+
+  python:
+    before:
+      file: app.py
+      source: |
+        # app.py: invoice PDFs. Dockerfile: CMD ["./start.sh"]
+        # start.sh: ./migrate && uvicorn app:app --host 0.0.0.0
+        app = FastAPI()
+
+        def render(html: str, out: str) -> None:
+            # on timeout: SIGKILL to chromium, then wait
+            subprocess.run(["chromium", "--headless", f"--print-to-pdf={out}", html],
+                           check=True, timeout=20)
+
+        @app.post("/invoices/{invoice_id}/pdf")
+        def invoice_pdf(invoice_id: str) -> FileResponse:  # runs in a worker thread
+            out = f"/tmp/{invoice_id}.pdf"
+            render(write_html(invoice_id), out)
+            return FileResponse(out)
+        # uvicorn handles SIGTERM: stop accepting, finish requests in flight
+      roles: { rt: [1, 1], pid1: [2, 2], app: [10, 15], kids: [5, 8] }
+      change:
+        - { after: 2, add: ['# docker stop: sh is PID 1 and drops SIGTERM; SIGKILL at 10 s cuts every render'] }
+        - { after: 8, add: ['    # chromium''s helpers outlive it as orphans of PID 1'] }
+    after:
+      file: app.py
+      source: |
+        # Dockerfile: ENTRYPOINT ["tini", "--"]  CMD ["./start.sh"]
+        # start.sh: ./migrate && exec uvicorn app:app --host 0.0.0.0
+        app = FastAPI()
+
+        def render(html: str, out: str) -> None:
+            proc = subprocess.Popen(["chromium", "--headless", f"--print-to-pdf={out}", html],
+                                    start_new_session=True)  # its own process group
+            try:
+                if proc.wait(timeout=20) != 0:
+                    raise RenderError(proc.returncode)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)  # chromium and its helpers
+                proc.wait()  # reap chromium; tini reaps the orphaned helpers
+                raise
+
+        @app.post("/invoices/{invoice_id}/pdf")
+        def invoice_pdf(invoice_id: str) -> FileResponse:  # runs in a worker thread
+            out = f"/tmp/{invoice_id}.pdf"
+            render(write_html(invoice_id), out)
+            return FileResponse(out)
+        # tini forwards SIGTERM to uvicorn: stop accepting, finish requests in flight
+      roles: { rt: [1, 1], pid1: [1, 1], fwd: [2, 2], app: [16, 21], kids: [6, 14], stop: [1, 1], forward: [2, 2], drain: [21, 21], reap: [11, 14] }
+    again:
+      file: app.py
+      source: |
+        # per deploy: 10 s and every render in flight cut -> about 6 s, none cut
+        # zombies after a week of timeouts: hundreds, then EAGAIN -> 0
+    cost:
+      before: { text: "10 s per stop · renders cut · zombies", value: 0.85 }
+      after: { text: "6 s drain · 0 cut · 0 zombies", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'CPython installs a handler for SIGINT only, so a bare script as PID 1 ignores `docker stop`. Python handlers run in the main thread, between bytecodes, never inside the C signal handler, which makes them safe to write in Python. uvicorn and gunicorn install their own SIGTERM handlers. `subprocess` waits only for its own `Popen` objects.'
+      seenIn: '`signal.signal`, `loop.add_signal_handler`, `subprocess.Popen(start_new_session=True)` or `process_group=` (3.11), `os.killpg`, `os.waitpid(-1, os.WNOHANG)`.'
+
+  typescript:
+    before:
+      file: server.ts
+      source: |
+        // server.ts: invoice PDFs. Dockerfile: CMD ["./start.sh"]
+        // start.sh: ./migrate && node server.js
+        import { execFile } from "node:child_process";
+        import { promisify } from "node:util";
+        const run = promisify(execFile);
+
+        export async function render(html: string, out: string): Promise<void> {
+          // on timeout: SIGKILL to chromium
+          await run("chromium", ["--headless", `--print-to-pdf=${out}`, html], { timeout: 20_000, killSignal: "SIGKILL" });
+        }
+
+        const server = app.listen(8080);
+        process.on("SIGTERM", () => {
+          server.close(() => process.exit(0)); // stop accepting, finish renders in flight
+        });
+      roles: { rt: [1, 1], pid1: [2, 2], app: [12, 15], kids: [7, 10] }
+      change:
+        - { after: 2, add: ['// docker stop: sh is PID 1 and drops SIGTERM; SIGKILL at 10 s cuts every render'] }
+        - { after: 9, add: ['  // chromium''s helpers outlive it as orphans of PID 1'] }
+    after:
+      file: server.ts
+      source: |
+        // Dockerfile: ENTRYPOINT ["tini", "--"]  CMD ["./start.sh"]
+        // start.sh: ./migrate && exec node server.js
+        import { spawn } from "node:child_process";
+        import { once } from "node:events";
+
+        export async function render(html: string, out: string): Promise<void> {
+          const child = spawn("chromium", ["--headless", `--print-to-pdf=${out}`, html], { detached: true }); // own group
+          const timer = setTimeout(() => process.kill(-child.pid!, "SIGKILL"), 20_000); // chromium and its helpers
+          const [code] = await once(child, "exit"); // libuv reaps chromium; tini reaps the orphans
+          clearTimeout(timer);
+          if (code !== 0) throw new Error(`chromium failed: ${code}`);
+        }
+
+        const server = app.listen(8080);
+        process.on("SIGTERM", () => {
+          server.close(() => process.exit(0)); // tini forwarded it: stop accepting, finish renders
+        });
+      roles: { rt: [1, 1], pid1: [1, 1], fwd: [2, 2], app: [14, 17], kids: [7, 11], stop: [1, 1], forward: [2, 2], drain: [15, 17], reap: [7, 9] }
+    again:
+      file: server.ts
+      source: |
+        // per deploy: 10 s and every render in flight cut -> about 6 s, none cut
+        // zombies after a week of timeouts: hundreds, then EAGAIN -> 0
+    cost:
+      before: { text: "10 s per stop · renders cut · zombies", value: 0.85 }
+      after: { text: "6 s drain · 0 cut · 0 zombies", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Node installs a SIGTERM handler that restores the terminal and re-raises the signal with the default action. As PID 1 the kernel drops that, so Node keeps running until SIGKILL. A `process.on("SIGTERM")` listener replaces it. libuv calls `waitpid` only for the PIDs of its own child handles, so orphans of a Node PID 1 stay zombies.'
+      seenIn: '`process.on("SIGTERM")`, `server.close`, `spawn(…, { detached: true })` with `process.kill(-pid)`. The Node Docker images'' best-practices guide recommends `docker run --init`.'
+
+  rust:
+    before:
+      file: main.rs
+      source: |
+        // main.rs: invoice PDFs. Dockerfile: CMD ["./start.sh"]
+        // start.sh: ./migrate && ./server
+        async fn render(html: &Path, out: &Path) -> anyhow::Result<()> {
+            let mut child = Command::new("chromium") // tokio::process::Command
+                .arg("--headless").arg(format!("--print-to-pdf={}", out.display())).arg(html)
+                .spawn()?;
+            let waited = timeout(Duration::from_secs(20), child.wait()).await;
+            match waited {
+                Ok(status) => ensure!(status?.success(), "chromium failed"),
+                Err(_) => { child.kill().await?; bail!("render timed out") } // SIGKILL to chromium
+            }
+            Ok(())
+        }
+
+        #[tokio::main]
+        async fn main() -> anyhow::Result<()> {
+            let listener = TcpListener::bind("0.0.0.0:8080").await?;
+            let mut term = signal(SignalKind::terminate())?;
+            axum::serve(listener, routes())
+                .with_graceful_shutdown(async move { term.recv().await; }) // drain on SIGTERM
+                .await?;
+            Ok(())
+        }
+      roles: { rt: [1, 1], pid1: [2, 2], app: [15, 23], kids: [3, 13] }
+      change:
+        - { after: 2, add: ['// docker stop: sh is PID 1 and drops SIGTERM; SIGKILL at 10 s cuts every render'] }
+        - { after: 10, add: ['        // chromium''s helpers outlive it as orphans of PID 1'] }
+    after:
+      file: main.rs
+      source: |
+        // Dockerfile: ENTRYPOINT ["tini", "--"]  CMD ["./start.sh"]
+        // start.sh: ./migrate && exec ./server
+        async fn render(html: &Path, out: &Path) -> anyhow::Result<()> {
+            let mut child = Command::new("chromium")
+                .arg("--headless").arg(format!("--print-to-pdf={}", out.display())).arg(html)
+                .process_group(0) // its own process group
+                .spawn()?;
+            let group = Pid::from_raw(child.id().context("already reaped")? as i32);
+            let waited = timeout(Duration::from_secs(20), child.wait()).await;
+            match waited {
+                Ok(status) => ensure!(status?.success(), "chromium failed"),
+                Err(_) => {
+                    killpg(group, Signal::SIGKILL)?; // nix: chromium and its helpers
+                    child.wait().await?; // reap chromium; tini reaps the orphaned helpers
+                    bail!("render timed out");
+                }
+            }
+            Ok(())
+        }
+
+        #[tokio::main]
+        async fn main() -> anyhow::Result<()> {
+            let listener = TcpListener::bind("0.0.0.0:8080").await?;
+            let mut term = signal(SignalKind::terminate())?;
+            axum::serve(listener, routes())
+                .with_graceful_shutdown(async move { term.recv().await; }) // tini forwarded it: drain
+                .await?;
+            Ok(())
+        }
+      roles: { rt: [1, 1], pid1: [1, 1], fwd: [2, 2], app: [21, 29], kids: [6, 16], stop: [1, 1], forward: [2, 2], drain: [24, 27], reap: [12, 16] }
+    again:
+      file: main.rs
+      source: |
+        // per deploy: 10 s and every render in flight cut -> about 6 s, none cut
+        // zombies after a week of timeouts: hundreds, then EAGAIN -> 0
+    cost:
+      before: { text: "10 s per stop · renders cut · zombies", value: 0.85 }
+      after: { text: "6 s drain · 0 cut · 0 zombies", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'A Rust binary installs no signal handlers, so as PID 1 it ignores SIGTERM until SIGKILL. `tokio::signal::unix::signal` registers one. Dropping a `std::process::Child` neither kills nor waits for it, so the dead child stays a zombie; tokio reaps dropped children only on a best-effort basis. Always `wait` or `kill().await`.'
+      seenIn: '`tokio::signal::unix::signal`, `signal-hook`, `CommandExt::process_group` (Rust 1.64) and tokio''s `Command::process_group`, `nix::sys::signal::killpg`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: 'A deploy replaces the container. docker stop (or the kubelet) sends SIGTERM to PID 1, which is now tini. tini blocks the signals it forwards and waits for them, and a blocked signal stays queued, so tini gets it.'
+    nodes: [rt, pid1]
+    edges: [rt>pid1]
+    role: stop
+  - text: 'tini sends the same signal to its one child. Because start.sh ends in `exec`, the shell replaced itself with the server: same PID, no shell left in between to swallow the signal.'
+    nodes: [pid1, fwd, app]
+    edges: [pid1>fwd, fwd>app]
+    role: forward
+  - text: { go: 'The server is not PID 1, but it would not matter: `NotifyContext` installed a handler. The context is cancelled, `Shutdown` closes the listener and waits for renders in flight, and `main` returns 0.', python: 'uvicorn''s handler runs in the main thread: it stops accepting and waits for requests in flight, then the process exits 0.', typescript: 'The `SIGTERM` listener runs on the event loop: `server.close` stops accepting and calls back when the last connection ends, and the process exits 0.', rust: 'The `signal` stream yields, `with_graceful_shutdown` stops accepting and waits for connections in flight, and `main` returns `Ok`.' }
+    nodes: [app]
+    edges: []
+    role: drain
+  - text: 'Earlier that hour a render timed out. The server killed chromium''s whole process group and waited for chromium. The helpers'' parent was gone, so the kernel reparented them to PID 1, and tini waited for them. Nothing stays a zombie.'
+    nodes: [pid1, kids]
+    edges: [pid1>kids]
+    role: reap
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: ps in a container shows a dozen processes in state Z, marked <defunct>. What are they?
+    options:
+      - text: Processes that have exited and whose parent has not called wait() for them yet. They hold only a PID and an exit status.
+        correct: true
+        why: Right. A zombie is gone except for its process-table entry. It disappears when its parent waits for it, or when the parent dies and the new parent waits.
+      - text: Processes stuck in the kernel waiting for disk, which cannot be killed.
+        why: That is state D, uninterruptible sleep. A zombie is already dead.
+      - text: Processes that ignore SIGKILL and keep using memory.
+        why: Nothing can ignore SIGKILL, and a zombie's memory is already freed. You cannot kill a zombie; only a wait() by its parent removes it.
+  engineer:
+    question: "Every docker stop of a service takes exactly 10 seconds and the container exits with code 137. The Dockerfile has CMD ./entrypoint.sh, and the script ends with: node server.js. The server has a SIGTERM handler. What is wrong?"
+    options:
+      - text: The shell running the script is PID 1. It has no SIGTERM handler, so the kernel drops the signal, and the server never sees it. After 10 s SIGKILL ends everything, which is exit code 137 (128 + 9).
+        correct: true
+        why: Right. End the script with exec node server.js, so the server takes the shell's PID, or put an init such as tini in front that forwards signals.
+      - text: Node needs a few seconds to run its handler, and Docker's timeout is too short.
+        why: Then the stop time would vary with load and the exit code would be 0. Exactly 10 s and 137 means the signal never did anything.
+      - text: SIGTERM cannot be caught by a process running in a container.
+        why: It can. Only SIGKILL and SIGSTOP cannot be caught. The problem is which process receives it.
+  deep:
+    question: A Go server runs as PID 1 (exec form, no init). On a render timeout it kills chromium's whole process group and calls cmd.Wait. Zombies still pile up. Why?
+    options:
+      - text: When chromium dies, its children are reparented to PID 1, the Go server. os/exec waits only for the PID it started, so nothing ever calls wait() for the helpers.
+        correct: true
+        why: Right. Reparenting hands the reaping job to PID 1, and an app does not do it. Run tini (or docker run --init) as PID 1, or make the server a child subreaper that calls wait4(-1) in a loop.
+      - text: SIGKILL does not reach processes in another process group.
+        why: kill with a negative PID signals the whole group; the helpers do die. The problem is what happens after they die.
+      - text: The kernel keeps killed processes as zombies until the container stops.
+        why: No. A zombie is removed as soon as its parent waits for it. The kernel only removes all of them when PID 1 exits and the namespace is torn down.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Signal and disposition
+      example: "SIGTERM: default terminate, or a handler"
+      job: Each signal gets the default action, is ignored, or runs a handler. SIGKILL and SIGSTOP cannot be caught, blocked or ignored.
+    - role: Exit and wait
+      example: "exit(3) → waitpid() → WIFEXITED, WTERMSIG"
+      job: A process that exits stays a zombie with its status until its parent waits for it.
+    - role: PID 1 of a namespace
+      example: "tini, sh, or your app"
+      job: Gets only signals it has handlers for (SIGKILL from the host always). Adopts orphans and must wait for them. Its death kills the namespace.
+    - role: Container init
+      example: "tini, dumb-init, docker run --init"
+      job: Sits at PID 1, forwards signals to the app, reaps orphans, and exits with the app's status.
+    - role: Process group
+      example: "setpgid(0, 0), kill(-pgid, SIGKILL)"
+      job: Lets you signal a child and all its descendants at once.
+  useWhen:
+    - Any long-running process in a container. Exec form or a script that ends in exec, plus a SIGTERM handler that drains.
+    - An app that starts subprocesses which start their own (browsers, shells, build tools). Run an init as PID 1, or the orphans become zombies.
+    - Killing a child on timeout. Put it in its own process group and kill the group, then wait for it.
+  avoidWhen:
+    - Entrypoint scripts that run the server as their last line without exec.
+    - Relying on PID 1's default signal actions. There are none.
+    - Setting SIGCHLD to SIG_IGN to avoid zombies in a program that also uses a subprocess library. The library's wait calls then fail with ECHILD.
+  tradeoffs:
+    - An init adds one tiny process and one more layer between the runtime and your app; it removes a whole class of PID 1 bugs.
+    - A drain handler makes stops take as long as the slowest request in flight, up to the grace period.
+    - Killing a process group kills everything in it, including helpers that might have cleaned up on SIGTERM.
+  lookalikes:
+    - name: SIGTERM and SIGKILL
+      how: SIGTERM asks and can be handled; SIGKILL cannot be caught and gives no chance to clean up. Runtimes send the first, wait the grace period, then send the second.
+    - name: Zombie and orphan
+      how: A zombie is dead and not yet waited for. An orphan is alive and has lost its parent. An orphan becomes a zombie if it exits under a parent that never waits.
+    - name: Init and supervisor
+      how: An init reaps and forwards. A supervisor (systemd, s6, supervisord) also restarts services. A container usually needs only the first.
+---
+
+## [concept] Signals, exit and reaping
+
+**A <Term id="unix-signal">signal</Term> runs its default action, is ignored or runs a handler. A process that exits stays a <Term id="zombie-process">zombie</Term> until its parent calls `wait()`, and an <Term id="orphan-process">orphan</Term> is handed to PID 1. In a container, <Term id="pid-one">PID 1</Term> is special on both counts.**
+
+So "docker stop sends my app SIGTERM" is true only if your app is the process that gets it and has a handler, and "dead processes go away" is true only if someone waits for them.
+
+<Depth level={2}>
+Every signal has a <Term id="signal-disposition">disposition</Term>. <Term id="sigterm-signal">SIGTERM</Term> terminates by default and can be caught to shut down cleanly. <Term id="sigkill-signal">SIGKILL</Term> and SIGSTOP cannot be caught, blocked or ignored. <Term id="sigchld-signal">SIGCHLD</Term> tells a parent a child changed state and is ignored by default. A thread can block signals with its <Term id="signal-mask">signal mask</Term>; a blocked signal waits as pending until it is unblocked.
+
+When a process exits, the kernel frees its memory and keeps its PID and <Term id="exit-status">exit status</Term> until the parent collects them with `wait`, `waitpid` or `waitid`. If the parent dies first, the children are reparented to the nearest <Term id="child-subreaper">child subreaper</Term> or to PID 1 of their PID namespace, which inherits the job of waiting for them.
+</Depth>
+
+<Depth level={3}>
+Delivery happens on the way back to user mode: the kernel checks the task's pending signals against its mask, and for a handled signal builds a frame on the user stack so the thread runs the handler and then returns through `rt_sigreturn`. A process-directed signal, such as one from `kill`, goes to any thread that does not block it. Standard signals do not queue, so two SIGCHLDs that arrive together are one; a reaper must loop on `waitpid(-1, …, WNOHANG)` until it returns 0.
+</Depth>
+
+## [problem] A renderer that handles SIGTERM
+
+An invoice service renders PDFs by running a headless browser per request, with a 20 s timeout. The browser starts helper processes of its own. Deploys should be graceful, so the team added a SIGTERM handler that stops accepting and finishes renders in flight.
+
+The Dockerfile runs `start.sh`, which applies migrations and then starts the server. In local tests, Ctrl-C stops it cleanly.
+
+<Depth level={2}>
+The picture behind it: docker stop signals "the app", the handler drains, and finished or killed child processes disappear by themselves.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`exec.CommandContext` kills the browser with SIGKILL when the context expires, and `Run` waits for it.</Lang>
+<Lang only="python">`subprocess.run(timeout=20)` kills the browser with SIGKILL on timeout and waits for it before raising.</Lang>
+<Lang only="typescript">`execFile` with `timeout` and `killSignal: "SIGKILL"` kills the browser when the timer fires; libuv waits for it.</Lang>
+<Lang only="rust">`child.kill().await` sends SIGKILL and waits for the browser.</Lang>
+</Depth>
+
+## [pain] Every deploy waits 10 s and cuts renders
+
+In production every `docker stop` takes exactly 10 seconds, every render in flight fails, and the container exits with 137. The drain handler never logs a line.
+
+The marked lines are the cause. The script's shell is PID 1 and runs the server as its child. The kernel delivers a signal to PID 1 only if PID 1 has a handler for it, and `sh` has none, so SIGTERM is dropped. After the grace period the runtime sends SIGKILL, which always gets through; PID 1 dies, and the kernel kills everything else in the namespace.
+
+<Depth level={2}>
+The obvious fix is `exec`, so the server replaces the shell and becomes PID 1. Stops now drain. A week later renders start failing with "resource temporarily unavailable". `ps` shows hundreds of `<defunct>` chromium helpers: each timed-out render orphaned its helpers, the kernel gave them to PID 1, and the server never waits for processes it did not start. Each zombie holds a PID, and the container's `pids.max` runs out.
+</Depth>
+
+<Depth level={3}>
+Exit code 137 is the runtime's report of "killed by signal 9", in the shell's 128 + N convention. `wait` itself reports it differently: `WIFSIGNALED` is true and `WTERMSIG` is 9. A process that calls `exit(137)` and one killed by SIGKILL look the same in `docker ps`, and different to `waitpid`.
+</Depth>
+
+## [morph] From "the container" to "who is PID 1"
+
+Drag the slider. The container you picture splits into what actually runs: tini as PID 1, the server it starts through an `exec`, and the orphaned helpers that tini waits for.
+
+Hover a box to see its code.
+
+<Depth level={2}>
+Four changes, each for one job. `exec` at the end of the script removes the shell, so the signal reaches the server. The handler turns SIGTERM into a drain. A <Term id="container-init">container init</Term> at PID 1 forwards signals and reaps orphans. Killing the browser's <Term id="process-group">process group</Term> on timeout stops the helpers too, instead of leaving them running.
+</Depth>
+
+<Depth level={3}>
+tini runs your command as a child, blocks the signals it forwards and collects them with `sigtimedwait`, and reaps with `waitpid(-1, …, WNOHANG)`. The PID 1 rule drops only signals whose disposition is the default; a blocked signal stays pending, so tini sees it. When its own child exits, it exits with the same status. If it cannot be PID 1, `tini -s` uses `prctl(PR_SET_CHILD_SUBREAPER)`, available since Linux 3.4, so orphans of its descendants come to it instead. Avoid the <Term id="shell-form-entrypoint">shell form</Term> of `CMD` and `ENTRYPOINT`: Docker documents that it runs your program under `/bin/sh -c`, which does not pass signals on.
+</Depth>
+
+## [walk] Follow one deploy
+
+One stop, from the runtime to the last render, and one timeout earlier in the hour. Step through it with the numbered buttons.
+
+<Depth level={3}>
+When the last process in a PID namespace other than init exits, nothing special happens. When init itself exits, the kernel sends SIGKILL to every other process in the namespace and no new process can be created in it. That is why a container ends the moment PID 1 does, whatever else is running.
+</Depth>
+
+## [again] The same deploy, with exec, a handler and tini
+
+The same deploy after the change. `docker stop` takes as long as the slowest render in flight, about 6 s, and cuts none. Timed-out renders leave nothing behind: tini waits for every orphan, so the zombie count stays at zero and `pids.max` stays far away.
+
+<Depth level={2}>
+On Kubernetes the same rules apply with a 30 s default `terminationGracePeriodSeconds`. The kubelet sends SIGTERM to PID 1 of each container, so the PID 1 rules decide whether your handler runs at all. The lesson on probes and pod shutdown covers the other half: getting traffic away from the pod before SIGTERM.
+</Depth>
+
+<Depth level={3}>
+A handler should do little. It interrupts the thread at an arbitrary point, possibly while that thread holds the allocator's lock, so a C handler may call only async-signal-safe functions. Runtimes solve this for you: Go delivers signals to a channel, CPython runs Python handlers later in the main thread, Node emits an event on the loop, and tokio wakes a task. In C, use the self-pipe trick or `signalfd`.
+</Depth>
+
+## [play] Stop it, time it out, and count the zombies
+
+Pick how the container starts, then run `docker stop` and read the timeline. Time out renders and watch the helpers' parent change to 1. Break it: run hours of traffic with the server as PID 1 until renders fail.
+
+## [lens] How each language meets signals and children
+
+Every runtime turns signals into something safe to handle, and every child-process API waits only for the children it started. What differs is what happens with no handler at all, which decides how your app behaves as PID 1.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={3}>
+<Lang only="go">The runtime's handler only queues the signal; a goroutine in `os/signal` reads the queue and sends on your channel, so your code runs as an ordinary goroutine. `SysProcAttr.Pdeathsig` asks the kernel to signal a child when the thread that started it exits, which keeps helpers from outliving a crashed server.</Lang>
+<Lang only="python">The C-level handler only sets a flag; the interpreter runs your Python handler at the next bytecode boundary in the main thread. A thread blocked in a long C call delays it. In asyncio, `loop.add_signal_handler` routes the signal through the loop instead.</Lang>
+<Lang only="typescript">libuv catches signals with a handler that writes to a pipe, and the loop emits `process` events. Listeners for SIGTERM or SIGINT remove Node's default exit, so a listener must close the server and exit itself.</Lang>
+<Lang only="rust">`tokio::signal` and `signal-hook` install a minimal handler that records the signal and wakes a task or a pipe. Your code never runs in the handler, so it can lock, allocate and log freely.</Lang>
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="signals-exit-and-reaping" />
+
+### Exit codes and what they mean
+
+A process that calls `exit(n)` reports `n & 0xff`. One killed by a signal reports the signal number, which shells and container runtimes print as 128 + N: 130 for SIGINT, 137 for SIGKILL (often the OOM killer, or a stop that ran out of grace period), 143 for SIGTERM. In `waitpid`, test `WIFEXITED` and read `WEXITSTATUS`, or test `WIFSIGNALED` and read `WTERMSIG`. Go as PID 1 with no handler exits 143 by calling `exit` itself, because the kernel would not let SIGTERM kill it.
