@@ -1,0 +1,571 @@
+---
+title: What a database does for you
+track: databases
+group: Foundations
+order: 1
+summary: "A JSON file you read and rewrite works until the process crashes, the power goes, a second instance writes at the same moment, or the file grows. A database answers each with its own mechanism: a log it fsyncs before saying saved, transactions, row locks and indexes."
+intent: Know which promise each part of a database keeps (durability, atomic multi-step changes, safe concurrent writes, fast lookups), so you can tell when a file is enough and what you give up when you tune a setting away.
+changeRequest: Run a second instance of the order service, so a deploy never takes checkout down.
+languages: [go, python, typescript, rust]
+glossary: [write-ahead-log, db-transaction, crash-recovery, synchronous-commit, secondary-index, fsync, atomic-rename, lost-update, seq-scan, page-cache]
+
+prerequisites: []
+skills: [databases]
+depths: [overview, engineer, deep]
+
+playground:
+  model: what-a-database-does
+  scenarios:
+    - try: "Two instances at once is selected. Predict both designs, then press Run it on both."
+      notice: "Both customers hear saved. orders.json keeps only the second order, because each instance wrote back the whole file it had read. The database keeps both; instance B waited for A's row lock."
+    - try: "Pick Killed mid-write and run it. Then turn Careful writes on and run it again."
+      notice: "The plain file is cut off halfway and no order can be read. Careful writes keep each file whole, but stock.json was already replaced, so a unit is sold with no order. The database's transaction never committed, so neither change exists."
+    - try: "Pick Power cut after saved. Run it, then turn the database's WAL fsync off and run again."
+      notice: "The plain file loses the order the customer was told about. With synchronous_commit off the database can lose it too, but whole: stock and orders still agree."
+    - try: "Pick One customer's orders at 2,000,000 orders, with the index on and then off."
+      notice: "The file reads 360 MB to return 12 orders. The database reads 123 KB through its index, and 273 MB without it."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 116, h: 48, title: order service, sub: instance 1 }
+      after:  { x: 12, y: 30, w: 116, h: 48, title: order service, sub: instance 1 }
+    - id: instance2
+      kind: concrete
+      appears: change
+      before: { x: 12, y: 110, w: 116, h: 48, title: order service, sub: instance 2 }
+      after:  { x: 12, y: 110, w: 116, h: 48, title: order service, sub: instance 2 }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 396, h: 236, title: orders.json + stock.json, sub: read all · rewrite all }
+      after:  { x: 150, y: 18, w: 150, h: 56, title: PostgreSQL, sub: parse · plan · run }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 150, y: 110, w: 150, h: 56, title: "" }
+      after:  { x: 150, y: 110, w: 150, h: 56, title: transaction, sub: row locks · all or none }
+    - id: pages
+      kind: concrete
+      before: { x: 170, y: 70, w: 356, h: 44, title: whole file in memory, sub: "orders[] · stock map" }
+      after:  { x: 330, y: 110, w: 216, h: 56, title: table pages, sub: orders · stock · 8 KB pages }
+    - id: wal
+      kind: concrete
+      before: { x: 170, y: 126, w: 356, h: 44, title: write it all back, sub: truncate · write · no fsync }
+      after:  { x: 330, y: 18, w: 216, h: 56, title: write-ahead log, sub: fsync before COMMIT returns }
+    - id: index
+      kind: concrete
+      before: { x: 170, y: 182, w: 356, h: 44, title: find by customer, sub: loop over every order }
+      after:  { x: 330, y: 198, w: 216, h: 56, title: index, sub: orders by customer_id }
+  edges:
+    - { from: client, to: context, label: SQL }
+    - { from: instance2, to: context }
+    - { from: context, to: strategy, label: BEGIN }
+    - { from: strategy, to: wal, label: log first }
+    - { from: strategy, to: pages, label: then pages }
+    - { from: context, to: index, label: plan }
+    - { from: index, to: pages }
+
+code:
+  go:
+    before:
+      file: orders.go
+      source: |
+        // orders.go: one JSON file per collection, rewritten on every order
+        func (s *Store) PlaceOrder(o Order) error {
+            s.mu.Lock() // one request at a time
+            defer s.mu.Unlock()
+
+            var stock map[string]int
+            if err := readJSON("stock.json", &stock); err != nil {
+                return err
+            }
+            if stock[o.SKU] < o.Qty {
+                return ErrSoldOut
+            }
+            var orders []Order
+            if err := readJSON("orders.json", &orders); err != nil {
+                return err
+            }
+            stock[o.SKU] -= o.Qty
+            orders = append(orders, o)
+            if err := writeJSON("stock.json", stock); err != nil { // os.WriteFile: truncate, then write
+                return err
+            }
+            return writeJSON("orders.json", orders)
+        }
+      roles: { client: [2, 2], context: [2, 23], pages: [6, 18], wal: [19, 22], instance2: [3, 3] }
+      change:
+        - { line: 3, replace: '    s.mu.Lock() // instance 2 has its own mutex: this no longer guards the files' }
+    after:
+      file: orders.go
+      source: |
+        // orders.go: the same order, as one transaction
+        func (s *Store) PlaceOrder(ctx context.Context, o Order) error {
+            return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+                tag, err := tx.Exec(ctx,
+                    `UPDATE stock SET qty = qty - $1 WHERE sku = $2 AND qty >= $1`, o.Qty, o.SKU)
+                if err != nil {
+                    return err
+                }
+                if tag.RowsAffected() == 0 {
+                    return ErrSoldOut
+                }
+                _, err = tx.Exec(ctx,
+                    `INSERT INTO orders (id, customer_id, sku, qty) VALUES ($1, $2, $3, $4)`,
+                    o.ID, o.CustomerID, o.SKU, o.Qty)
+                return err
+            }) // COMMIT returns once the WAL is fsynced; any error rolls back both writes
+        }
+
+        // schema.sql: CREATE INDEX orders_by_customer ON orders (customer_id, created_at);
+      roles: { client: [2, 2], context: [3, 3], strategy: [3, 16], pages: [4, 14], wal: [16, 16], index: [19, 19], instance2: [4, 5], begin: [3, 3], lock: [4, 5], insert: [12, 14], commit: [16, 16] }
+    again:
+      file: history.go
+      source: |
+        // history.go: the order history page, served by either instance
+        func (s *Store) History(ctx context.Context, customerID int64) ([]Order, error) {
+            rows, err := s.pool.Query(ctx,
+                `SELECT id, sku, qty, created_at FROM orders
+                 WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50`, customerID)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByNameLax[Order])
+        }
+    cost:
+      before: { text: 1 order lost per overlapping pair · a kill mid-write loses every order, value: 0.9 }
+      after: { text: 0 orders lost · instance 2 waits one commit for the row lock, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Every service
+      note: 'A `*sql.DB` or `*pgxpool.Pool` is a pool of connections, safe to share between goroutines; a transaction pins one connection until it ends. `pgx.BeginTxFunc` commits when the function returns nil and rolls back otherwise. The file version needs more than it looks: `os.WriteFile` never calls fsync, so a durable save is `os.CreateTemp`, `f.Sync()`, `os.Rename`, then `Sync` on the opened directory.'
+      seenIn: '`database/sql`, `pgxpool.Pool`, `pgx.BeginTxFunc`. For an embedded store with transactions: `modernc.org/sqlite` or `mattn/go-sqlite3` behind `database/sql`, and `go.etcd.io/bbolt`.'
+
+  python:
+    before:
+      file: orders.py
+      source: |
+        # orders.py: one JSON file per collection, rewritten on every order
+        import json
+        import threading
+
+        _lock = threading.Lock()
+
+
+        def place_order(order: Order) -> None:
+            with _lock:  # one request at a time
+                with open("stock.json") as f:
+                    stock = json.load(f)
+                if stock[order.sku] < order.qty:
+                    raise SoldOut(order.sku)
+                with open("orders.json") as f:
+                    orders = json.load(f)
+                stock[order.sku] -= order.qty
+                orders.append(order.to_dict())
+                with open("stock.json", "w") as f:  # "w" truncates first
+                    json.dump(stock, f)
+                with open("orders.json", "w") as f:
+                    json.dump(orders, f)
+      roles: { client: [8, 8], context: [8, 21], pages: [10, 17], wal: [18, 21], instance2: [9, 9] }
+      change:
+        - { line: 9, replace: '    with _lock:  # instance 2 has its own lock: this no longer guards the files' }
+    after:
+      file: orders.py
+      source: |
+        # orders.py: the same order, as one transaction
+        import psycopg
+
+
+        def place_order(conn: psycopg.Connection, order: Order) -> None:
+            with conn.transaction():  # COMMIT on exit waits for the WAL fsync; an exception rolls back both
+                cur = conn.execute(
+                    "UPDATE stock SET qty = qty - %s WHERE sku = %s AND qty >= %s",
+                    (order.qty, order.sku, order.qty),
+                )
+                if cur.rowcount == 0:
+                    raise SoldOut(order.sku)
+                conn.execute(
+                    "INSERT INTO orders (id, customer_id, sku, qty) VALUES (%s, %s, %s, %s)",
+                    (order.id, order.customer_id, order.sku, order.qty),
+                )
+
+        # schema.sql: CREATE INDEX orders_by_customer ON orders (customer_id, created_at);
+      roles: { client: [5, 5], context: [6, 6], strategy: [6, 16], pages: [7, 16], wal: [6, 6], index: [18, 18], instance2: [7, 10], begin: [6, 6], lock: [7, 10], insert: [13, 16], commit: [6, 6] }
+    again:
+      file: history.py
+      source: |
+        # history.py: the order history page, served by either instance
+        def history(conn: psycopg.Connection, customer_id: int) -> list[tuple]:
+            return conn.execute(
+                "SELECT id, sku, qty, created_at FROM orders"
+                " WHERE customer_id = %s ORDER BY created_at DESC LIMIT 50",
+                (customer_id,),
+            ).fetchall()
+    cost:
+      before: { text: 1 order lost per overlapping pair · a kill mid-write loses every order, value: 0.9 }
+      after: { text: 0 orders lost · instance 2 waits one commit for the row lock, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Every service
+      note: '`with conn.transaction():` in psycopg 3 commits on a clean exit and rolls back on an exception. The standard library''s `sqlite3` gives you the same thing with no server: `with conn:` commits or rolls back (it does not close the connection). By hand, a durable file save is `f.flush()`, `os.fsync(f.fileno())`, `os.replace(tmp, path)`, then an fsync of the directory; `open(path, "w")` alone truncates and returns before anything is on disk.'
+      seenIn: '`sqlite3` in the standard library, `psycopg.Connection.transaction`, `psycopg_pool.ConnectionPool`, SQLAlchemy''s `Session.begin()`.'
+
+  typescript:
+    before:
+      file: orders.ts
+      source: |
+        // orders.ts: one JSON file per collection, rewritten on every order
+        import { readFile, writeFile } from "node:fs/promises";
+
+        let queue: Promise<unknown> = Promise.resolve(); // one request at a time
+
+        export function placeOrder(order: Order): Promise<void> {
+          const run = queue.then(async () => {
+            const stock: Record<string, number> = JSON.parse(await readFile("stock.json", "utf8"));
+            if (stock[order.sku] < order.qty) throw new SoldOut(order.sku);
+            const orders: Order[] = JSON.parse(await readFile("orders.json", "utf8"));
+            stock[order.sku] -= order.qty;
+            orders.push(order);
+            await writeFile("stock.json", JSON.stringify(stock)); // truncates, then writes
+            await writeFile("orders.json", JSON.stringify(orders));
+          });
+          queue = run.catch(() => {});
+          return run;
+        }
+      roles: { client: [6, 6], context: [6, 18], pages: [8, 12], wal: [13, 14], instance2: [4, 4] }
+      change:
+        - { line: 4, replace: 'let queue: Promise<unknown> = Promise.resolve(); // instance 2 has its own queue' }
+    after:
+      file: orders.ts
+      source: |
+        // orders.ts: the same order, as one transaction
+        import type { Pool } from "pg";
+
+        export async function placeOrder(pool: Pool, order: Order): Promise<void> {
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            const res = await client.query(
+              "UPDATE stock SET qty = qty - $1 WHERE sku = $2 AND qty >= $1",
+              [order.qty, order.sku],
+            );
+            if (res.rowCount === 0) throw new SoldOut(order.sku);
+            await client.query(
+              "INSERT INTO orders (id, customer_id, sku, qty) VALUES ($1, $2, $3, $4)",
+              [order.id, order.customerId, order.sku, order.qty],
+            );
+            await client.query("COMMIT"); // resolves once the WAL is fsynced
+          } catch (err) {
+            await client.query("ROLLBACK"); // undo both writes
+            throw err;
+          } finally {
+            client.release();
+          }
+        }
+
+        // schema.sql: CREATE INDEX orders_by_customer ON orders (customer_id, created_at);
+      roles: { client: [4, 4], context: [5, 5], strategy: [7, 20], pages: [8, 16], wal: [17, 17], index: [26, 26], instance2: [8, 11], begin: [7, 7], lock: [8, 11], insert: [13, 16], commit: [17, 17] }
+    again:
+      file: history.ts
+      source: |
+        // history.ts: the order history page, served by either instance
+        export async function history(pool: Pool, customerId: number) {
+          const { rows } = await pool.query(
+            "SELECT id, sku, qty, created_at FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50",
+            [customerId],
+          );
+          return rows;
+        }
+    cost:
+      before: { text: 1 order lost per overlapping pair · a kill mid-write loses every order, value: 0.9 }
+      after: { text: 0 orders lost · instance 2 waits one commit for the row lock, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Every service
+      note: 'Node runs your callbacks on one thread, yet two requests still interleave at every `await`, which is why the file version needs its promise queue even with one instance. node-postgres has no transaction object: send `BEGIN`, `COMMIT` and `ROLLBACK` yourself on one client from `pool.connect()`, since `pool.query` may use a different connection per call. `fs.writeFile` does not fsync; `FileHandle.sync()` does.'
+      seenIn: '`pg.Pool`, `pool.connect()`, `better-sqlite3`''s `db.transaction(fn)`, the built-in `node:sqlite` module, Prisma''s `$transaction`.'
+
+  rust:
+    before:
+      file: orders.rs
+      source: |
+        // orders.rs: one JSON file per collection, rewritten on every order
+        use std::{collections::HashMap, fs, sync::Mutex};
+
+        static FILES: Mutex<()> = Mutex::new(()); // one request at a time
+
+        pub fn place_order(order: &Order) -> anyhow::Result<()> {
+            let _guard = FILES.lock().unwrap();
+            let mut stock: HashMap<String, i32> = serde_json::from_str(&fs::read_to_string("stock.json")?)?;
+            let mut orders: Vec<Order> = serde_json::from_str(&fs::read_to_string("orders.json")?)?;
+            let left = stock.get_mut(&order.sku).ok_or(SoldOut)?;
+            if *left < order.qty {
+                anyhow::bail!(SoldOut);
+            }
+            *left -= order.qty;
+            orders.push(order.clone());
+            fs::write("stock.json", serde_json::to_vec(&stock)?)?; // truncates, then writes
+            fs::write("orders.json", serde_json::to_vec(&orders)?)?;
+            Ok(())
+        }
+      roles: { client: [6, 6], context: [6, 19], pages: [8, 15], wal: [16, 17], instance2: [7, 7] }
+      change:
+        - { line: 7, replace: '    let _guard = FILES.lock().unwrap(); // instance 2 has its own mutex' }
+    after:
+      file: orders.rs
+      source: |
+        // orders.rs: the same order, as one transaction
+        use sqlx::PgPool;
+
+        pub async fn place_order(pool: &PgPool, order: &Order) -> anyhow::Result<()> {
+            let mut tx = pool.begin().await?; // dropped without commit() means ROLLBACK
+            let updated = sqlx::query("UPDATE stock SET qty = qty - $1 WHERE sku = $2 AND qty >= $1")
+                .bind(order.qty)
+                .bind(&order.sku)
+                .execute(&mut *tx)
+                .await?;
+            if updated.rows_affected() == 0 {
+                anyhow::bail!(SoldOut);
+            }
+            sqlx::query("INSERT INTO orders (id, customer_id, sku, qty) VALUES ($1, $2, $3, $4)")
+                .bind(order.id)
+                .bind(order.customer_id)
+                .bind(&order.sku)
+                .bind(order.qty)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?; // returns once the WAL is fsynced
+            Ok(())
+        }
+
+        // schema.sql: CREATE INDEX orders_by_customer ON orders (customer_id, created_at);
+      roles: { client: [4, 4], context: [5, 5], strategy: [5, 21], pages: [6, 20], wal: [21, 21], index: [25, 25], instance2: [6, 10], begin: [5, 5], lock: [6, 10], insert: [14, 20], commit: [21, 21] }
+    again:
+      file: history.rs
+      source: |
+        // history.rs: the order history page, served by either instance
+        pub async fn history(pool: &PgPool, customer_id: i64) -> sqlx::Result<Vec<OrderRow>> {
+            sqlx::query_as::<_, OrderRow>(
+                "SELECT id, sku, qty, created_at FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50",
+            )
+            .bind(customer_id)
+            .fetch_all(pool)
+            .await
+        }
+    cost:
+      before: { text: 1 order lost per overlapping pair · a kill mid-write loses every order, value: 0.9 }
+      after: { text: 0 orders lost · instance 2 waits one commit for the row lock, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Every service
+      note: '`pool.begin()` returns a `Transaction` that rolls back when dropped without `commit()`, so an early `?` cannot leave half an order behind. The `Mutex` in the file version guards one process; it is the right tool for in-memory state and the wrong one for shared files. `fs::write` does not sync; a durable save needs `File::sync_all` on the temp file, `fs::rename`, and `sync_all` on the opened directory.'
+      seenIn: '`sqlx::PgPool`, `sqlx::Transaction`, `rusqlite::Connection::transaction`, `File::sync_all`.'
+
+walk:
+  - text: Instance 1 calls PlaceOrder. The driver takes one connection from the pool and sends BEGIN. Everything until COMMIT is one transaction.
+    nodes: [client, context, strategy]
+    edges: [client>context, context>strategy]
+    role: begin
+  - text: The UPDATE checks the stock and takes it in one statement, and locks the sku-7 row. If instance 2 sells sku-7 now, its UPDATE waits here until this transaction ends, then runs on the new value.
+    nodes: [strategy, pages, instance2]
+    edges: [strategy>pages, instance2>context]
+    role: lock
+  - text: The INSERT adds the order. Both changes now live in table pages in memory and in WAL records. Nothing is on disk yet, and no other session can see them.
+    nodes: [strategy, pages]
+    edges: [strategy>pages]
+    role: insert
+  - text: COMMIT appends a commit record and fsyncs the WAL. Only then does it return, and only then does the service reply saved. A crash before this point leaves no trace of the order; after it, recovery replays the log into the table pages.
+    nodes: [strategy, wal]
+    edges: [strategy>wal]
+    role: commit
+
+checks:
+  overview:
+    question: Two instances of the order service each read orders.json, append one new order, and write the file back at the same moment. Both reply saved. What is in the file?
+    options:
+      - text: At most one of the two new orders. Each instance wrote back the whole file from the copy it read, so the second write replaced the first
+        correct: true
+        why: Right. The unit of writing is the whole file, so the last writer wins even though the two orders had nothing to do with each other. A database writes rows and makes the second writer wait for a lock.
+      - text: Both orders, because each instance only added its own entry
+        why: Each instance added its entry to its own copy in memory. Writing the copy back replaces the whole file, including the other instance's entry.
+      - text: Both orders, as long as the code holds a mutex while it writes
+        why: A mutex lives in one process. The second instance has its own mutex and never waits for the first.
+  engineer:
+    question: PostgreSQL returned from COMMIT, and the service told the customer their order is saved. With default settings, what must already be on disk?
+    options:
+      - text: The transaction's WAL records, up to and including its commit record
+        correct: true
+        why: Right. COMMIT waits for the WAL flush. The table and index pages may still be only in memory; after a crash, recovery replays the log to rebuild them.
+      - text: The table pages holding the new order row and the stock row
+        why: Those are written later, by the background writer or the next checkpoint. Writing scattered pages at every commit is exactly the cost the log avoids.
+      - text: Nothing yet. PostgreSQL batches commits and flushes them every few hundred milliseconds
+        why: That is what synchronous_commit = off does. By default each COMMIT waits for its own flush, although concurrent commits may share one fsync.
+  deep:
+    question: A team sets synchronous_commit = off to speed up checkout, and the server loses power. What can they find after the restart?
+    options:
+      - text: The last few transactions that were reported as committed may be missing, but each transaction is either all there or not there at all
+        correct: true
+        why: Right. COMMIT returned before its WAL was flushed, so the newest commits can be lost, up to about three times wal_writer_delay. Recovery still replays the log in order, so the database is consistent. Contrast fsync = off, which can corrupt it.
+      - text: Half-applied transactions, such as an order with no matching stock change
+        why: The setting only moves the moment the WAL is flushed. Recovery replays whole transactions in commit order, so no half order can appear.
+      - text: Nothing is lost; the setting only matters for replicas
+        why: It also controls the local flush on the primary. With it off, a crash can lose recent commits on the primary itself.
+
+reference:
+  roles:
+    - role: Write-ahead log
+      example: pg_wal in PostgreSQL, the -wal file in SQLite's WAL mode
+      job: Records each change before the data files change. Flushed at COMMIT, replayed after a crash.
+    - role: Transaction
+      example: BEGIN ... COMMIT around the stock update and the order insert
+      job: Makes several writes succeed or fail as one unit, crash included.
+    - role: Row lock
+      example: taken by the UPDATE of the sku-7 row
+      job: Makes a second writer of the same row wait for the first, so neither overwrites the other.
+    - role: Index
+      example: orders (customer_id, created_at)
+      job: Lets a query read the few pages that hold matching rows instead of the whole table.
+    - role: Query planner
+      example: chooses the index scan for the history page
+      job: Turns what you asked for into a plan for reading pages. You say what, it decides how.
+  useWhen:
+    - Several processes or instances change the same data.
+    - A user is told saved and must be able to rely on it after a crash or power cut.
+    - One action changes several records that must agree, such as an order and its stock.
+    - You look records up by anything other than reading all of them.
+  avoidWhen:
+    - Data written once by one process and read whole, such as a config file or a build artifact. A temp file, fsync and rename is enough.
+    - Append-only logs or metrics that tolerate losing the last seconds; a log file or a time-series store fits better.
+    - You only need a database in-process. Then use an embedded one such as SQLite rather than a server, which still gives you transactions and a journal.
+  tradeoffs:
+    - A server is another process to run, back up, upgrade and connect to. Connections are a limited resource, so you need a pool.
+    - Every durable commit waits for one log flush, typically from tens of microseconds to a few milliseconds. Group commit shares it across concurrent transactions.
+    - Indexes speed up reads and make every insert and update write more pages.
+    - Turning off synchronous_commit trades the last few commits for latency. Turning off fsync trades the whole database.
+  lookalikes:
+    - name: A file with careful writes
+      how: Temp file, fsync, rename and a directory fsync make one file durable and whole. It does nothing for two files that must change together, two writers, or lookups.
+    - name: An in-memory store such as Redis
+      how: Fast, shared and queryable by key. Durability depends on its append-only file and snapshot settings, which you choose.
+    - name: A message queue or log such as Kafka
+      how: Durable and shared, built for appending and reading in order. It does not give you updates in place or lookups by arbitrary columns.
+---
+
+## [concept] What a database does for you
+
+**A database is a program that keeps shared data safe across crashes, applies several changes as one, lets many clients write at once without overwriting each other, and finds what you ask for without reading everything.**
+
+Each promise has a mechanism behind it. Durability comes from a <Term id="write-ahead-log">write-ahead log</Term> flushed with <Term id="fsync">fsync</Term> before the database says saved. All-or-nothing changes come from <Term id="db-transaction">transactions</Term>. Safe concurrent writes come from locks on rows. Fast lookups come from indexes. This lesson shows what goes wrong without each one, and the rest of the track opens each box.
+
+<Depth level={2}>
+A request moves through layers. The server parses your SQL and the planner turns it into a plan: which index to use, which order to join in. The executor runs the plan, asking the storage engine for pages, which it keeps in a cache of its own, the buffer pool. Writes go to the log first and to the data files later. The transaction manager decides what each session can see and who waits for whom. SQL says what result you want; the planner decides how to get it, so two different query texts can run the same way.
+</Depth>
+
+<Depth level={3}>
+The same promises come in different packages. SQLite is a library inside your process, with a journal (rollback or WAL) and file locks between processes. PostgreSQL is a server: one operating system process per connection, sharing a buffer pool in shared memory. MySQL separates the server from pluggable storage engines (InnoDB is the default), and RocksDB is a storage engine used inside other databases. In every case "the database" is more than its data files. It is also the log and the pages in memory that have not reached those files yet.
+</Depth>
+
+## [problem] An order service that keeps its orders in files
+
+A small shop's order service keeps two JSON files: `orders.json` with every order, and `stock.json` with a count per SKU. To place an order it reads both files, checks the stock, appends the order, subtracts the quantity, and writes both files back. A mutex makes requests take turns. It is tested, and it has run for a year on one instance.
+
+Read the code once. Every line does what it says.
+
+<Depth level={2}>
+Look at the unit of each operation. Reading means parsing every order ever placed. Writing means rewriting the whole file to add 180 bytes. The two files change in two separate writes. The file's contents are trusted as soon as the write call returns.
+</Depth>
+
+<Depth level={3}>
+A write call that returns has copied the bytes into the kernel's <Term id="page-cache">page cache</Term>, nothing more. The kernel writes dirty pages back to disk in the background, typically within about 30 seconds. Opening a file for writing with truncation also empties it at once, before the new content exists anywhere. The Linux track's lesson on writeback, fsync and durability takes that path apart step by step.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** run a second instance of the order service, so a deploy never takes checkout down.
+
+Nothing in the code changes, and that is the trouble. The marked line is the guard everyone relied on. It lives in one process, and instance 2 has its own. When both take an order at the same moment, each reads the files, each adds its order to its own copy, and each writes its copy back. The second write replaces the first. Both customers were told saved, and one order is gone. This is a <Term id="lost-update">lost update</Term> on the scale of the whole file.
+
+<Depth level={2}>
+More instances also mean more restarts, and each restart can hit a save halfway through. A kill while `orders.json` is being rewritten leaves it cut off, which is invalid JSON, so every order becomes unreadable, not just the new one. A kill between the two files leaves stock taken for an order that does not exist. A power cut a second after the reply can lose the order entirely, because the bytes were still in the page cache.
+</Depth>
+
+<Depth level={3}>
+You can fix each problem by hand. Write a temp file, fsync it, use an <Term id="atomic-rename">atomic rename</Term>, fsync the directory: each file is now whole and durable. Take a lock file both instances can see: they now take turns, as long as they share a host or a file system with working locks. Then you notice the two files still change in two steps, so you add a journal to replay them. That journal is a write-ahead log, and by then you are writing a database.
+</Depth>
+
+## [morph] Hand the data to a database
+
+Drag the slider. The two files turn into a server with four parts: a transaction, a log, table pages and an index.
+
+The order becomes one transaction of two statements. The `UPDATE` checks and takes the stock in a single statement, and the `INSERT` adds the order. Both instances send their SQL to the same server, which changes rows rather than files and keeps a lock per row.
+
+<Depth level={2}>
+Several things moved out of your code. The mutex is gone; the row lock replaces it and works across instances. The stock check is in the `WHERE` clause, so it cannot go stale between a read and a write. The rollback on any error is the driver's job. And the history page, which used to loop over every order, becomes a `WHERE customer_id = $1` that the planner can answer from an index.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL does not need an undo pass after a crash. A transaction's new row versions can reach the data files before it commits, but every row version carries the id of the transaction that wrote it, and a transaction that never logged a commit record counts as aborted. Its rows are skipped by every reader and cleaned up later by vacuum. Engines with update-in-place, such as InnoDB, keep undo logs and roll back incomplete transactions during recovery.
+</Depth>
+
+## [walk] Follow one order into the database
+
+One order from instance 1, through the transaction, to the moment it is safe to say saved. Use the numbered buttons.
+
+<Depth level={2}>
+COMMIT costs one log flush. On an SSD with power-loss protection that is tens of microseconds; on a disk that honestly flushes its cache, milliseconds. When many sessions commit at once, PostgreSQL lets one flush cover all of them (group commit), so throughput grows faster than the flush rate suggests.
+</Depth>
+
+<Depth level={3}>
+The table pages changed by the order are written later, by the background writer or at the next checkpoint. A checkpoint flushes all dirty pages and records how far the log has been applied, so recovery only replays the log from there. The first change to a page after a checkpoint also logs the full page image (`full_page_writes`), so recovery can repair a page that was torn by a crash in the middle of its write.
+</Depth>
+
+## [again] Two instances, and a history page
+
+The same request on the new design: start instance 2. It runs the same code against the same server. When both sell sku-7 at once, the second UPDATE waits for the first transaction's row lock, about one commit, then subtracts from the new value. Both orders are kept, and the stock is right.
+
+The next request arrives with it: show each customer their orders. With a <Term id="secondary-index">secondary index</Term> on `(customer_id, created_at)` the query reads a few index pages and the customer's rows. The file version reads every order, and the cost grows with the shop.
+
+<Depth level={2}>
+Without the index, the database falls back to a <Term id="seq-scan">sequential scan</Term> and reads the whole table, which is the same idea as reading the file with denser pages. An index is a choice you make per query shape, and every index adds work to every insert. The B+-tree and index design lessons cover how to choose.
+</Depth>
+
+<Depth level={3}>
+A crash during either query or order is now the database's problem. On restart it runs <Term id="crash-recovery">crash recovery</Term>: read the log from the last checkpoint, redo every change into the pages, and treat transactions with no commit record as aborted. The service sees a database that is either before or after each transaction, never between.
+</Depth>
+
+## [play] Break both designs on purpose
+
+The same order service runs on JSON files and on a database. Pick an event (an order, a kill mid-write, a power cut, two instances at once, a history lookup), predict what each design does, then run it and read what is left on disk.
+
+Turn on careful writes for the files, then turn off the WAL fsync or the index for the database, and see which promise each knob buys.
+
+## [lens] How each language talks to a database
+
+Every language reaches the database through a driver and a pool of connections. The unit you hold is a connection, and a transaction pins one connection from BEGIN to COMMIT. The drivers differ in whether a transaction is an object that cleans up after itself.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Keep transactions short and never hold one open across a network call to another service or across user input. An open transaction holds its locks and its connection, and other requests queue behind both.
+</Depth>
+
+<Depth level={3}>
+None of the file APIs in these four languages fsync for you: `os.WriteFile`, Python's `open(..., "w")`, Node's `fs.writeFile` and Rust's `fs::write` all return once the kernel has the bytes. Database drivers get durability from the server, which fsyncs its log at COMMIT. An embedded database such as SQLite does the same inside your process.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="what-a-database-does" />
+
+### When a file is enough
+
+A file is a fine database when one process writes it, readers take it whole, and losing the last write is acceptable or prevented by temp file, fsync and rename. Configuration, caches you can rebuild, and exported reports fit. Once a second writer appears, or one action changes two things that must agree, or you need to find records by a field, reach for SQLite if the data stays in one process, and for a database server if several processes share it.
