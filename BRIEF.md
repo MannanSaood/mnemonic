@@ -196,3 +196,15 @@ Like roadmap.sh (https://roadmap.sh), but tailored to a goal and with depth.
   GitHub Pages via Actions). 114 lessons live across all 23 tracks: the full design track
   (30), and 3-9 lessons in every other track, each with its own researched playground.
   Remaining planned lessons are listed on each track page as coming soon.
+- 2026-11-29 (early morning autopilot): 27 more lessons, each with a researched playground,
+  reviewed in the browser at phone width and verified by check, tests, typecheck and a full
+  static build: Amdahl and scaling, thread safety (concurrency); availability math, error
+  budgets (reliability); stack growth, select, goroutine basics (Go internals); estimation
+  (system design); regex to automata (compilers); structural typing, inference and widening
+  (TypeScript); USE method, what performance means (performance); dicts and sets, data model
+  (Python); slices and strings, structs and enums (Rust); control plane (Kubernetes); threat
+  models (security); complexity and growth (algorithms); state machines and invariants (math);
+  layers and encapsulation (networking); managing complexity (code craft); why distributed is
+  hard (distributed systems); signals, exit and reaping (Linux); what an OS does (operating
+  systems); goal of testing (testing). 141 lessons live. Lesson authors now share one brief,
+  `../mnemonic-author-brief.md` (outside the repo).
