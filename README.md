@@ -10,7 +10,7 @@ Live at https://mannansaood.github.io/mnemonic/
 
 ## What is in it
 
-141 lessons across all 23 tracks, each with its own hands-on playground:
+144 lessons across all 23 tracks, each with its own hands-on playground:
 
 | Track | Lessons |
 |---|---|
@@ -19,8 +19,7 @@ Live at https://mannansaood.github.io/mnemonic/
 | Distributed systems | 10 |
 | Linux, Networking | 7 each |
 | Concurrency, Performance, Reliability, Python, TypeScript, Rust | 5 each |
-| Operating systems, System design, Kubernetes, Testing, Code craft, Security, Algorithms, Math for CS, Compilers | 4 each |
-| Databases, Software architecture, Computer architecture | 3 each |
+| Operating systems, System design, Kubernetes, Testing, Code craft, Security, Algorithms, Math for CS, Compilers, Databases, Software architecture, Computer architecture | 4 each |
 
 Every track page also lists its full planned outline (coming soon), and `/roadmaps` turns a
 goal (for example "Go backend engineer") into an ordered path through written and planned

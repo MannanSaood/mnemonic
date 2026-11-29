@@ -206,5 +206,7 @@ Like roadmap.sh (https://roadmap.sh), but tailored to a goal and with depth.
   models (security); complexity and growth (algorithms); state machines and invariants (math);
   layers and encapsulation (networking); managing complexity (code craft); why distributed is
   hard (distributed systems); signals, exit and reaping (Linux); what an OS does (operating
-  systems); goal of testing (testing). 141 lessons live. Lesson authors now share one brief,
+  systems); goal of testing (testing); then bits, bytes and hex (computer architecture), what a
+  database does (databases), what architecture is (software architecture). 144 lessons live;
+  every track now has at least 4. Lesson authors now share one brief,
   `../mnemonic-author-brief.md` (outside the repo).
