@@ -1,0 +1,595 @@
+---
+title: "Event logs and streams"
+track: distributed-systems
+group: Event streams
+order: 25
+summary: A log keeps its messages after they are read, and each reader keeps its own position. New readers can replay the past, order holds inside one partition, and the moment you save the position decides between losing and repeating work.
+intent: Publish each event once, and let every present and future reader go through it at its own pace.
+changeRequest: The fraud team needs a reader that has seen every order event of the last 90 days, starting this week.
+languages: [go, python, typescript, rust]
+glossary: [event-log, log-offset, committed-position, log-consumer-group, log-retention, keyed-log-compaction, change-data-capture, idempotent-consumer, hot-partition]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/replication-leader-follower, distributed-systems/sagas-and-outbox]
+skills: [data-pipelines]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-event-logs-and-streams
+  scenarios:
+    - try: "Predict, send four emails, and then add the sales report."
+      notice: "The report reads every event from offset 0, including the four that were handled. The mailer's marker stays where it was."
+    - try: "Press Crash halfway through it, then mail the same event."
+      notice: "The email was sent and the position was not saved, so the restarted mailer sends it again."
+    - try: "Let the mailer save its position first, and crash it again."
+      notice: "It restarts after the event. That customer never gets the email, and no error is shown anywhere."
+    - try: "Choose No key and start with partition 1."
+      notice: "The customer hears that order A is paid before hearing that it was placed. Inside each partition the order was still correct."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 100, w: 100, h: 56, title: Orders, sub: one send each }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Orders, sub: one append }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Queues, sub: one per reader }
+      after:  { x: 180, y: 18, w: 130, h: 56, title: Order log, sub: keeps 90 days }
+    - id: mailer
+      kind: concrete
+      before: { x: 200, y: 80, w: 150, h: 48, title: For mailer, sub: read and deleted }
+      after:  { x: 430, y: 18, w: 120, h: 48, title: Mailer, sub: near the end }
+    - id: search
+      kind: concrete
+      before: { x: 200, y: 170, w: 150, h: 48, title: For search, sub: read and deleted }
+      after:  { x: 430, y: 96, w: 120, h: 48, title: Search, sub: near the end }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 160, w: 130, h: 60, title: "" }
+      after:  { x: 180, y: 160, w: 130, h: 60, title: Positions, sub: one per group }
+    - id: added
+      kind: concrete
+      appears: change
+      before: { x: 430, y: 170, w: 120, h: 48, title: For fraud, sub: starts empty }
+      after:  { x: 430, y: 174, w: 120, h: 48, title: Fraud, sub: from the oldest }
+  edges:
+    - { from: client, to: context, label: append }
+    - { from: context, to: mailer }
+    - { from: context, to: search }
+    - { from: context, to: added }
+    - { from: strategy, to: added, label: start }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: announce.go · reader.go
+      source: |
+        // announce.go, in the order service
+        func (s *Orders) announce(ctx context.Context, e OrderEvent) error {
+            return errors.Join(
+                s.queues.Send(ctx, "mailer", e),
+                s.queues.Send(ctx, "search", e),
+            )
+        }
+
+        // reader.go, run by the mailer and by search, each on its own queue
+        func Read(ctx context.Context, queues Queues, name string, handle Handler) error {
+            for {
+                m, err := queues.Receive(ctx, name)
+                if err != nil {
+                    return err
+                }
+                if err := handle(ctx, m.Event); err != nil {
+                    return err
+                }
+                if err := m.Delete(ctx); err != nil { // from now on nobody can read it
+                    return err
+                }
+            }
+        }
+      roles: { client: [2, 7], context: [3, 6], mailer: [4, 4], search: [5, 5] }
+      change:
+        - { after: 5, add: ['        s.queues.Send(ctx, "fraud", e), // receives events from today on'] }
+    after:
+      file: announce.go · reader.go
+      source: |
+        // announce.go, called by the outbox relay
+        func announce(ctx context.Context, kafka *kgo.Client, e OrderEvent) error {
+            rec := &kgo.Record{Topic: "orders", Key: []byte(e.OrderID), Value: e.JSON()}
+            return kafka.ProduceSync(ctx, rec).FirstErr()
+        }
+
+        // reader.go, run by the mailer, by search and by fraud, each with its own group name
+        func Read(ctx context.Context, brokers []string, group string, handle Handler) error {
+            kafka, err := kgo.NewClient(
+                kgo.SeedBrokers(brokers...),
+                kgo.ConsumerGroup(group), // the positions are kept under this name
+                kgo.ConsumeTopics("orders"),
+                kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), // no position yet: begin at the oldest
+                kgo.DisableAutoCommit(),
+            )
+            if err != nil {
+                return err
+            }
+            defer kafka.Close()
+
+            for {
+                batch := kafka.PollFetches(ctx)
+                if err := batch.Err(); err != nil {
+                    return err
+                }
+                for _, rec := range batch.Records() {
+                    var e OrderEvent
+                    if err := json.Unmarshal(rec.Value, &e); err != nil {
+                        return err
+                    }
+                    if err := handle(ctx, e); err != nil { // can run twice for the same event
+                        return err // the position is not saved, so the event comes again
+                    }
+                }
+                if err := kafka.CommitUncommittedOffsets(ctx); err != nil {
+                    return err
+                }
+            }
+        }
+      roles: { client: [2, 5], write: [2, 5], mailer: [8, 39], search: [8, 39], context: [9, 15], strategy: [11, 13], start: [11, 13], read: [22, 34], repeat: [26, 37], commit: [35, 37] }
+    again:
+      file: main.go in the fraud service
+      source: |
+        // main.go, in the fraud service: a new name is all it takes to read the past
+        func main() {
+            ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+            defer stop()
+
+            scores := fraud.NewScores(openDB())
+            // The first start reads every event that the log still has. Later starts continue.
+            err := events.Read(ctx, brokers(), "fraud", scores.Apply)
+            if err != nil && !errors.Is(err, context.Canceled) {
+                log.Fatal(err)
+            }
+        }
+    cost:
+      before: { text: "1 line, and 90 days of events missing", value: 0.8 }
+      after: { text: "1 new reader, 0 edits to the order service", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Situational
+      note: 'In `franz-go`, `CommitUncommittedOffsets` saves the position after everything the last poll returned, so call it when the whole batch is done. Handling records in goroutines breaks that rule, unless you wait for all of them before the commit.'
+      seenIn: '`franz-go`, `sarama` and `confluent-kafka-go` for Kafka. The `Watch` method of the etcd client takes a start revision, which is the same idea of reading a log from a position.'
+
+  python:
+    before:
+      file: announce.py · reader.py
+      source: |
+        # announce.py, in the order service
+        def announce(queues: Queues, e: OrderEvent) -> None:
+            queues.send("mailer", e)
+            queues.send("search", e)
+
+        # reader.py, run by the mailer and by search, each on its own queue
+        def read(queues: Queues, name: str, handle: Handler) -> None:
+            while True:
+                message = queues.receive(name)
+                handle(message.event)
+                message.delete()  # from now on nobody can read it
+      roles: { client: [2, 4], context: [3, 4], mailer: [3, 3], search: [4, 4] }
+      change:
+        - { after: 4, add: ['    queues.send("fraud", e)  # receives events from today on'] }
+    after:
+      file: announce.py · reader.py
+      source: |
+        # announce.py, called by the outbox relay
+        def announce(kafka: Producer, e: OrderEvent) -> None:
+            kafka.produce("orders", key=e.order_id, value=e.to_json(), on_delivery=raise_on_error)
+            kafka.flush()  # waits, and runs the callback
+
+        def raise_on_error(err: KafkaError | None, _message: Message) -> None:
+            if err is not None:
+                raise KafkaException(err)
+
+        # reader.py, run by the mailer, by search and by fraud, each with its own group name
+        def read(brokers: str, group: str, handle: Handler) -> None:
+            kafka = Consumer({
+                "bootstrap.servers": brokers,
+                "group.id": group,  # the positions are kept under this name
+                "auto.offset.reset": "earliest",  # no position yet: begin at the oldest
+                "enable.auto.commit": False,
+            })
+            kafka.subscribe(["orders"])
+            try:
+                while True:
+                    message = kafka.poll(1.0)
+                    if message is None:
+                        continue
+                    if message.error():
+                        raise KafkaException(message.error())
+                    handle(OrderEvent.from_json(message.value()))  # can run twice
+                    # A crash before the next line leaves the position alone, so the event comes again.
+                    kafka.commit(message=message, asynchronous=False)
+            finally:
+                kafka.close()
+      roles: { client: [2, 4], write: [2, 4], mailer: [11, 30], search: [11, 30], context: [12, 18], strategy: [14, 15], start: [14, 15], read: [21, 26], repeat: [26, 28], commit: [28, 28] }
+    again:
+      file: main.py in the fraud service
+      source: |
+        # main.py, in the fraud service: a new name is all it takes to read the past
+        def main() -> None:
+            scores = FraudScores(open_db())
+            # The first start reads every event that the log still has. Later starts continue.
+            read(os.environ["KAFKA_BROKERS"], group="fraud", handle=scores.apply)
+
+        if __name__ == "__main__":
+            main()
+    cost:
+      before: { text: "1 line, and 90 days of events missing", value: 0.8 }
+      after: { text: "1 new reader, 0 edits to the order service", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Situational
+      note: 'In `confluent-kafka`, `commit(message=m)` saves the offset after `m`. Automatic commits are on by default there, and an event counts as done once `poll` has returned it. A crash inside your handler can then lose it. Turn `enable.auto.commit` off, as here, when an event must not be lost.'
+      seenIn: '`confluent-kafka` and `aiokafka` for Kafka. `XREADGROUP` in `redis-py`, which reads a Redis stream for a named group.'
+
+  typescript:
+    before:
+      file: announce.ts · reader.ts
+      source: |
+        // announce.ts, in the order service
+        async function announce(queues: Queues, e: OrderEvent): Promise<void> {
+          await queues.send("mailer", e);
+          await queues.send("search", e);
+        }
+
+        // reader.ts, run by the mailer and by search, each on its own queue
+        async function read(queues: Queues, name: string, handle: Handler): Promise<void> {
+          for (;;) {
+            const message = await queues.receive(name);
+            await handle(message.event);
+            await message.delete(); // from now on nobody can read it
+          }
+        }
+      roles: { client: [2, 5], context: [3, 4], mailer: [3, 3], search: [4, 4] }
+      change:
+        - { after: 4, add: ['  await queues.send("fraud", e); // receives events from today on'] }
+    after:
+      file: announce.ts · reader.ts
+      source: |
+        import { KafkaJS } from "@confluentinc/kafka-javascript";
+
+        // announce.ts, called by the outbox relay
+        async function announce(producer: KafkaJS.Producer, e: OrderEvent): Promise<void> {
+          await producer.send({
+            topic: "orders",
+            messages: [{ key: e.orderId, value: JSON.stringify(e) }],
+          });
+        }
+
+        // reader.ts, run by the mailer, by search and by fraud, each with its own group name
+        async function read(kafka: KafkaJS.Kafka, group: string, handle: Handler): Promise<void> {
+          const consumer = kafka.consumer({
+            kafkaJS: {
+              groupId: group, // the positions are kept under this name
+              fromBeginning: true, // no position yet: begin at the oldest
+              autoCommit: false,
+            },
+          });
+          await consumer.connect();
+          await consumer.subscribe({ topics: ["orders"] });
+          await consumer.run({
+            eachMessage: async ({ topic, partition, message }) => {
+              await handle(JSON.parse(message.value!.toString())); // can run twice
+              // A crash before the next line leaves the position alone, so the event comes again.
+              const next = (BigInt(message.offset) + 1n).toString();
+              await consumer.commitOffsets([{ topic, partition, offset: next }]);
+            },
+          });
+        }
+      roles: { client: [4, 9], write: [4, 9], mailer: [12, 30], search: [12, 30], context: [13, 21], strategy: [15, 16], start: [15, 16], read: [23, 24], repeat: [24, 27], commit: [26, 27] }
+    again:
+      file: main.ts in the fraud service
+      source: |
+        // main.ts, in the fraud service: a new name is all it takes to read the past
+        const kafka = new KafkaJS.Kafka({
+          kafkaJS: { brokers: process.env.KAFKA_BROKERS!.split(",") },
+        });
+        const scores = new FraudScores(openDb());
+
+        // The first start reads every event that the log still has. Later starts continue.
+        await read(kafka, "fraud", (event) => scores.apply(event));
+    cost:
+      before: { text: "1 line, and 90 days of events missing", value: 0.8 }
+      after: { text: "1 new reader, 0 edits to the order service", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Situational
+      note: 'The offset you save is the next one to read, so it is the current offset plus one. Offsets are 64-bit numbers and arrive as strings, which is why the code uses `BigInt`. The older `kafkajs` package has a nearly identical interface, but there `fromBeginning` belongs to `subscribe` and `autoCommit` to `run`.'
+      seenIn: '`@confluentinc/kafka-javascript` and `kafkajs` for Kafka. The `Last-Event-ID` header of server-sent events, where a browser tells the server the position to continue from.'
+
+  rust:
+    before:
+      file: announce.rs · reader.rs
+      source: |
+        // announce.rs, in the order service
+        async fn announce(queues: &Queues, e: &OrderEvent) -> Result<(), Error> {
+            queues.send("mailer", e).await?;
+            queues.send("search", e).await?;
+            Ok(())
+        }
+
+        // reader.rs, run by the mailer and by search, each on its own queue
+        async fn read(queues: &Queues, name: &str, handle: impl AsyncFn(OrderEvent) -> Result<(), Error>)
+            -> Result<(), Error> {
+            loop {
+                let message = queues.receive(name).await?;
+                handle(message.event()?).await?;
+                message.delete().await?; // from now on nobody can read it
+            }
+        }
+      roles: { client: [2, 6], context: [3, 4], mailer: [3, 3], search: [4, 4] }
+      change:
+        - { after: 4, add: ['    queues.send("fraud", e).await?; // receives events from today on'] }
+    after:
+      file: announce.rs · reader.rs
+      source: |
+        // announce.rs, called by the outbox relay
+        async fn announce(kafka: &FutureProducer, e: &OrderEvent) -> Result<(), Error> {
+            let body = serde_json::to_string(e)?;
+            let record = FutureRecord::to("orders").key(&e.order_id).payload(&body);
+            kafka.send(record, Duration::from_secs(5)).await.map_err(|(err, _)| err)?;
+            Ok(())
+        }
+
+        // reader.rs, run by the mailer, by search and by fraud, each with its own group name
+        async fn read(brokers: &str, group: &str, handle: impl AsyncFn(OrderEvent) -> Result<(), Error>)
+            -> Result<(), Error> {
+            let kafka: StreamConsumer = ClientConfig::new()
+                .set("bootstrap.servers", brokers)
+                .set("group.id", group) // the positions are kept under this name
+                .set("auto.offset.reset", "earliest") // no position yet: begin at the oldest
+                .set("enable.auto.commit", "false")
+                .create()?;
+            kafka.subscribe(&["orders"])?;
+            loop {
+                let message = kafka.recv().await?;
+                let event: OrderEvent = serde_json::from_slice(message.payload().unwrap_or_default())?;
+                handle(event).await?; // can run twice
+                // A crash before the next line leaves the position alone, so the event comes again.
+                kafka.commit_message(&message, CommitMode::Sync)?;
+            }
+        }
+      roles: { client: [2, 7], write: [2, 7], mailer: [10, 26], search: [10, 26], context: [12, 18], strategy: [14, 15], start: [14, 15], read: [20, 22], repeat: [22, 24], commit: [24, 24] }
+    again:
+      file: main.rs in the fraud service
+      source: |
+        // main.rs, in the fraud service: a new name is all it takes to read the past
+        #[tokio::main]
+        async fn main() -> Result<(), Error> {
+            let scores = FraudScores::new(open_db().await?);
+            let brokers = std::env::var("KAFKA_BROKERS")?;
+            // The first start reads every event that the log still has. Later starts continue.
+            read(&brokers, "fraud", async |event| scores.apply(event).await).await
+        }
+    cost:
+      before: { text: "1 line, and 90 days of events missing", value: 0.8 }
+      after: { text: "1 new reader, 0 edits to the order service", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Situational
+      note: '`rdkafka` wraps the C library librdkafka. `CommitMode::Sync` waits for the broker''s answer and blocks the thread while it does, so a fast reader commits every few hundred events instead of after each one. After a crash it repeats at most that many.'
+      seenIn: '`rdkafka` for Kafka. The `StreamConsumer::recv` loop shown here. The `at_least_once` example in the `rdkafka` repository, which also saves the position only after the work.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The order service appends one message with the order as its key. The key picks the partition, so all events of order 1042 are in one partition, in the order they were written. It does not know who reads them.
+    nodes: [client, context]
+    edges: [client>context]
+    role: write
+  - text: The mailer asks for messages from its position on. It gets a batch, and the log deletes nothing. Search does the same at another place.
+    nodes: [context, mailer, search]
+    edges: [context>mailer, context>search]
+    role: read
+  - text: When the work is done, the mailer saves its new position. That is one number for each partition, kept under the name of its group.
+    nodes: [mailer, strategy]
+    edges: []
+    role: commit
+  - text: If it dies after the work and before the save, the next process starts from the old number and does that work again. Saving first would skip the work instead.
+    nodes: [mailer, strategy]
+    edges: []
+    role: repeat
+  - text: A reader called fraud starts for the first time. No position exists under that name, so it begins with the oldest event the log still has and catches up with the present.
+    nodes: [context, strategy, added]
+    edges: [context>added, strategy>added]
+    role: start
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: The mailer has read 1,000 events from a log. A new reader starts and wants the same events. What happens?
+    options:
+      - text: It reads them from the log, because reading moves only the reader's own position.
+        correct: true
+        why: Right. The log keeps its messages until their retention ends, however many readers have been past them.
+      - text: It gets nothing, because the mailer consumed them.
+        why: That is how a queue works when it deletes handled messages. A log keeps them.
+      - text: It gets half of them, because the two readers share the work.
+        why: Sharing happens inside one consumer group. A new reader with its own group gets every event.
+  engineer:
+    question: "A reader saves its position first and then sends the email. It crashes between the two. What does the customer see?"
+    options:
+      - text: No email. The reader restarts after the event and never returns to it.
+        correct: true
+        why: Right. Saving first gives at most once. Save after the work and the same crash sends the email twice, which a stored message ID can prevent.
+      - text: Two emails, because the event is read again.
+        why: That is the result of saving after the work. Here the saved position is already past the event.
+      - text: One email, a little late.
+        why: Nothing remembers that the email is missing. The position says that the event was handled.
+  deep:
+    question: "A topic is keyed by order ID and has 6 partitions. You raise it to 12 while orders are open. What can break?"
+    options:
+      - text: Later events of an open order can go to another partition, so a reader may handle them before the earlier ones.
+        correct: true
+        why: Right. The partition comes from the hash of the key modulo the number of partitions. Old events stay where they are, and order holds only inside one partition.
+      - text: The old events are moved, and their offsets change.
+        why: Kafka does not move existing events when partitions are added, and an offset never changes.
+      - text: Nothing, because the key has not changed.
+        why: The key is the same, but the number that its hash is divided by is not.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Producer
+      example: the order service, through its outbox
+      job: Appends each event once, with a key. It does not know the readers.
+    - role: Log
+      example: a Kafka topic with several partitions
+      job: Keeps the events in order within each partition, for as long as the retention says.
+    - role: Consumer group
+      example: mailer, search, fraud
+      job: Divides the partitions between its processes and keeps one position for each partition.
+    - role: Committed position
+      example: "mailer, partition 0, offset 5120"
+      job: Says where to continue after a restart. The moment it is saved decides between losing and repeating.
+  useWhen:
+    - Several systems need the same events, and more will come later.
+    - You want to replay, after a bug fix or to build a new view of old data.
+    - Events about one entity must be handled in order while many entities are handled in parallel.
+  avoidWhen:
+    - You have a list of separate jobs, each done once by any free worker. A job queue handles delays, retries and priorities for single messages better.
+    - One service calls one other service and needs the answer now. Use a request.
+    - The volume is small and the readers can query a table. A log is another system to run.
+  tradeoffs:
+    - Keeping every event costs disk space, and personal data in the log needs a plan for deletion.
+    - One slow event holds up the rest of its partition, because the position is a single number.
+    - The number of partitions limits how many processes of one group can work at once.
+    - More keys in parallel means less order. Only events with the same key keep theirs.
+  lookalikes:
+    - name: Message queue
+      how: Hands each message to one worker and forgets it when the worker is done. The state is in the queue. In a log it is in the reader's position.
+    - name: Publish and subscribe
+      how: Sends each message to everyone who is listening at that moment. Someone who joins later has missed it.
+    - name: Replication log
+      how: The same structure inside a database. Followers read the leader's log from their own position to become copies of it.
+---
+
+## [concept] Event logs and streams
+
+**An event log is a list that is only ever added to. It keeps its events after they are read, and every reader remembers for itself how far it has come.**
+
+In a queue, a handled message is gone. In an <Term id="event-log">event log</Term>, reading changes nothing. A reader's whole state is a number, the <Term id="log-offset">offset</Term> of the next event it wants. So any number of readers can share one log without knowing about each other, and a new one can start at the beginning and catch up.
+
+<Depth level={2}>
+A busy log is divided into partitions, and each event goes to one of them, usually by the hash of its key. Order is guaranteed inside a partition and nowhere else. Processes that share a job form a <Term id="log-consumer-group">consumer group</Term>. Each partition is read by one process of the group, and the group saves one <Term id="committed-position">committed position</Term> per partition.
+</Depth>
+
+<Depth level={3}>
+You have met this structure before. In [leader-follower replication](/distributed-systems/replication-leader-follower/) a follower reads the leader's log from its own position and becomes a copy. A search index or a report that reads an event log does the same thing, with a different shape of copy. Such a copy can always be thrown away and built again from the log, as long as the log still reaches back far enough.
+</Depth>
+
+## [problem] One queue for each reader
+
+An order service tells the mailer and the search index about every order. Each has its own queue, and the service sends the event to both. A reader takes a message, handles it and deletes it.
+
+<Depth level={2}>
+This works well for a fixed set of readers. It puts the list of readers into the order service, though. It also makes each event exist only for those who were on the list on the day it happened.
+</Depth>
+
+<Depth level={3}>
+Two sends are two writes. If the first succeeds and the second fails, the mailer knows about an order that search does not. An [outbox](/distributed-systems/sagas-and-outbox/) in front of the queues fixes that, and leaves the other problem as it is.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the fraud team needs a reader that has seen every order event of the last 90 days, starting this week.
+
+The marked line adds a third queue. It is empty on the first day and fills from then on. The last 90 days went through the other two queues and were deleted there. Someone has to write a script that guesses the old events from the current state of the orders table.
+
+<Depth level={2}>
+The guess is often impossible. The table says that an order is cancelled. It may not say that the address was changed three times first, which is exactly what the fraud team wants to see.
+</Depth>
+
+<Depth level={3}>
+The script has a second problem at the seam. It copies the past while new events are arriving in the queue, so some orders appear in both and some may appear in neither. With a log there is no seam, since the past and the present are one list with one position.
+</Depth>
+
+## [morph] Keep the events, move the readers
+
+Drag the slider. The queues become one log. The three readers move out of it, and next to it stands a small table of positions with one row for each group and partition.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The key is the order ID, so the events of one order stay together and in order. A key is also a [partition key](/distributed-systems/partitioning-and-consistent-hashing/) with the usual danger. If one key has a large part of the traffic, its partition is a <Term id="hot-partition">hot partition</Term>.
+
+<Term id="log-retention">Retention</Term> is a decision you make. The topic in this example is set to keep 90 days. If a reader is stopped for longer than the retention, the events it missed are gone.
+</Depth>
+
+<Depth level={3}>
+A topic can also be compacted. <Term id="keyed-log-compaction">Log compaction</Term> keeps at least the latest event of every key and may drop the older ones, without changing offsets or order. A new reader can then rebuild the current state of every key from the log, though not its history. This suits <Term id="change-data-capture">change data capture</Term>, where the events are the changed rows of a table.
+</Depth>
+
+## [walk] Follow one event and a late reader
+
+One event from the order service to two readers, a crash, and a third reader that arrives months later. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`batch.Records()` returns the records of all partitions in the batch. Records of one partition keep their order in it. The commit covers the whole batch, so a crash in the middle repeats all of it, including the records that were already handled.</Lang>
+<Lang only="python">`asynchronous=False` waits until the broker has saved the position. Doing that for every event is slow. Real readers commit after a number of events or a few seconds, and accept that a crash repeats that much work.</Lang>
+<Lang only="typescript">With `autoCommit: false`, the position moves only when your code calls `commitOffsets`. Doing that for every event is slow. Real readers commit after a number of events or a few seconds, and accept that a crash repeats that much work.</Lang>
+<Lang only="rust">`recv()` gives a message that borrows from the consumer. `commit_message` saves the offset after that message, so handle messages one after another. Committing a later one says that all earlier ones in the partition are done too.</Lang>
+</Depth>
+
+## [again] The next team that asks
+
+The fraud service is a new program with a new group name. It starts at the oldest event the log still has and works its way to the present. The order service is not touched, and neither are the mailer and search. The next team can do the same.
+
+<Depth level={2}>
+Replaying needs some care. A reader that builds a table can go through the past as often as it likes. A reader that sends emails cannot, since resetting its position would send three months of emails again. Keep those effects separate, or make them <Term id="idempotent-consumer">idempotent</Term> with a stored message ID.
+</Depth>
+
+<Depth level={3}>
+There is a way out of choosing between losing and repeating, when the result is stored in a database. Save the position in that same database, in the same transaction as the result. After a crash the two always agree, and the reader continues from the position it finds there. Kafka offers the same for results that go back into Kafka, by writing the output and the offsets in one transaction. An email has no transaction, so it can only be repeated or lost.
+</Depth>
+
+## [play] Be the mailer
+
+Six order events are in the log. Move the mailer through both partitions, one event at a time, and crash it between its two steps. Then add a second reader and see what is left for it. The two choices at the top change what a crash does and where the events of one order end up.
+
+## [lens] How each language does it
+
+The clients differ in names and agree on the parts, which are a group, a starting point for groups without a position, and a call that saves the position. Check one default everywhere. Many Kafka clients save positions automatically every few seconds, and what they count as done may not be what you count as done.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Another default surprises people more often. In Kafka's Java client and in librdkafka, which many other clients are built on, a group without a saved position starts at the end of the log. A reader that should see the past must ask for the earliest offset, as all four versions here do.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-event-logs-and-streams" />
+
+### Queue or log
+
+| Question | Queue | Log |
+|---|---|---|
+| Who remembers what is done? | The queue, for each message | The reader, with one number per partition |
+| What happens to a handled message? | It is deleted | It stays until the retention ends |
+| Can a new reader see the past? | No | Yes, as far as the log reaches back |
+| Can one message be retried later while others go on? | Yes | Not directly. Copy it to a separate retry topic |
+| How do you add workers? | Start more of them | Up to one for each partition in a group |
+
+### When one event cannot be handled
+
+A log has no way to skip one event and return to it later, because the position is a single number. An event that always fails therefore stops its partition. The usual answer is to try a few times, write the event to a separate topic for failed ones, and move on. Someone must look at that topic, and events of the same key may then be handled out of order.
