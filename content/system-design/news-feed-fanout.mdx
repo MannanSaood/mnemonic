@@ -1,0 +1,658 @@
+---
+title: "News feed: fan-out on write or on read"
+track: system-design
+group: Building blocks
+order: 14
+summary: A feed is work that is paid when somebody posts or when somebody opens it. Copying a post into every follower's feed makes opening cheap and breaks on accounts with millions of followers. Looking accounts up on open breaks on readers who follow thousands. Mix the two by follower count.
+intent: Decide for each account whether its posts are copied to followers or looked up by readers, so that neither one large account nor one busy reader slows the feed down.
+changeRequest: The official announcements account joins. All 2,000,000 users follow it from day one.
+languages: [go, python, typescript, rust]
+glossary: [fan-out-on-write, fan-out-on-read, mixed-fan-out, prepared-feed, follower-skew, cursor-pagination, request-fan-out]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/caching-strategies, system-design/replication-and-sharding]
+skills: [system-design, caching]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-news-feed-fanout
+  scenarios:
+    - try: "Predict, then press Official posts and right after it Ravi posts."
+      notice: "On write, Ravi's 200 copies wait 39 seconds behind two million others. His followers pay for an account that has nothing to do with him."
+    - try: "Reset, then press Omar opens the feed."
+      notice: "On read, his page takes 2,000 lookups and 200 ms, every time he opens it. On write it takes one."
+    - try: "Post from all three accounts and open both feeds. Look at the Mixed column."
+      notice: "Only the large account was left out of the copying. Omar pays 4 lookups for it, and no post waits."
+    - try: "Now set the limit to 100, then to 10 million."
+      notice: "The ends of the limit are the two pure designs, each with its own red number. The useful settings are in between."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 60, w: 100, h: 56, title: Author, sub: 200 followers }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Author, sub: 200 followers }
+    - id: context
+      kind: context
+      before: { x: 138, y: 18, w: 146, h: 236, title: Feed worker, sub: copies to all }
+      after:  { x: 138, y: 18, w: 132, h: 56, title: Feed worker, sub: copies some }
+    - id: feeds
+      kind: concrete
+      before: { x: 314, y: 60, w: 118, h: 56, title: Feeds, sub: 1 per reader }
+      after:  { x: 308, y: 18, w: 118, h: 56, title: Feeds, sub: 1 per reader }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 138, y: 160, w: 132, h: 60, title: "" }
+      after:  { x: 138, y: 160, w: 132, h: 60, title: Size check, sub: "10,000 or more?" }
+    - id: posts
+      kind: concrete
+      appears: after
+      before: { x: 308, y: 162, w: 118, h: 56, title: "" }
+      after:  { x: 308, y: 162, w: 118, h: 56, title: Author lists, sub: 1 per account }
+    - id: reader
+      kind: concrete
+      before: { x: 458, y: 60, w: 94, h: 56, title: Reader, sub: reads 1 list }
+      after:  { x: 458, y: 90, w: 94, h: 56, title: Reader, sub: merges }
+    - id: official
+      kind: concrete
+      appears: change
+      before: { x: 8, y: 162, w: 100, h: 56, title: Official, sub: 2M followers }
+      after:  { x: 8, y: 162, w: 100, h: 56, title: Official, sub: 2M followers }
+  edges:
+    - { from: client, to: context }
+    - { from: official, to: context }
+    - { from: context, to: strategy, label: size }
+    - { from: context, to: feeds }
+    - { from: strategy, to: posts }
+    - { from: feeds, to: reader }
+    - { from: posts, to: reader }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: feeds.go
+      source: |
+        // feeds.go
+        const maxFollowers = 10_000 // the graph refuses more
+
+        // Publish runs in a queue worker, once per post.
+        func (f *Feeds) Publish(ctx context.Context, p Post) error {
+            entry := redis.Z{Score: float64(p.At.UnixMilli()), Member: p.ID}
+            return f.graph.FollowerBatches(ctx, p.Author, 1_000, func(readers []string) error {
+                pipe := f.rdb.Pipeline()
+                for _, r := range readers {
+                    pipe.ZAdd(ctx, "feed:"+r, entry)
+                    pipe.ZRemRangeByRank(ctx, "feed:"+r, 0, -801) // keep the newest 800
+                }
+                _, err := pipe.Exec(ctx)
+                return err
+            })
+        }
+
+        func (f *Feeds) Page(ctx context.Context, reader string, n int64) ([]string, error) {
+            return f.rdb.ZRevRange(ctx, "feed:"+reader, 0, n-1).Result()
+        }
+      roles: { client: [5, 5], context: [5, 15], feeds: [9, 11], reader: [18, 19], official: [2, 2] }
+      change:
+        - { line: 2, replace: 'const maxFollowers = 5_000_000 // room for the official account' }
+    after:
+      file: feeds.go
+      source: |
+        // feeds.go
+        const copyBelow = 10_000 // followers
+
+        func (f *Feeds) Publish(ctx context.Context, p Post) error {
+            entry := redis.Z{Score: float64(p.At.UnixMilli()), Member: p.ID}
+            if err := f.rdb.ZAdd(ctx, "posts:"+p.Author, entry).Err(); err != nil {
+                return err
+            }
+            if p.Followers >= copyBelow {
+                return nil // readers look this account up
+            }
+            return f.graph.FollowerBatches(ctx, p.Author, 1_000, func(readers []string) error {
+                pipe := f.rdb.Pipeline()
+                for _, r := range readers {
+                    pipe.ZAdd(ctx, "feed:"+r, entry)
+                    pipe.ZRemRangeByRank(ctx, "feed:"+r, 0, -801) // keep the newest 800
+                }
+                _, err := pipe.Exec(ctx)
+                return err
+            })
+        }
+
+        func (f *Feeds) Page(ctx context.Context, reader string, n int64) ([]string, error) {
+            large, err := f.graph.FollowedWithAtLeast(ctx, reader, copyBelow)
+            if err != nil {
+                return nil, err
+            }
+            pipe := f.rdb.Pipeline() // one round trip for all lists
+            lists := []*redis.ZSliceCmd{pipe.ZRevRangeWithScores(ctx, "feed:"+reader, 0, n-1)}
+            for _, author := range large {
+                lists = append(lists, pipe.ZRevRangeWithScores(ctx, "posts:"+author, 0, n-1))
+            }
+            if _, err := pipe.Exec(ctx); err != nil {
+                return nil, err
+            }
+            var all []redis.Z
+            for _, l := range lists {
+                all = append(all, l.Val()...)
+            }
+            return newest(all, int(n)), nil
+        }
+
+        // newest sorts by time, then ID, and drops a post that came from two lists.
+        func newest(all []redis.Z, n int) []string {
+            slices.SortFunc(all, func(a, b redis.Z) int {
+                return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(b.Member.(string), a.Member.(string)))
+            })
+            ids := make([]string, 0, n)
+            for _, z := range all {
+                if id := z.Member.(string); len(ids) < n && (len(ids) == 0 || ids[len(ids)-1] != id) {
+                    ids = append(ids, id)
+                }
+            }
+            return ids
+        }
+      roles: { strategy: [2, 2], client: [4, 4], official: [9, 11], posts: [5, 7], context: [4, 20], feeds: [14, 16], fetch: [24, 33], reader: [23, 40], merge: [43, 54] }
+    again:
+      file: feeds_test.go
+      source: |
+        // feeds_test.go: the official account posts between two ordinary posts
+        func TestLargeAccountIsLookedUpNotCopied(t *testing.T) {
+            ctx, f := t.Context(), newFeeds(t) // a real Redis in a container
+            f.graph.Follow("dana", "ravi", "official")
+            at := time.UnixMilli(1_000_000)
+            for i, p := range []Post{
+                {ID: "r1", Author: "ravi", Followers: 200},
+                {ID: "o1", Author: "official", Followers: 2_000_000},
+                {ID: "r2", Author: "ravi", Followers: 200},
+            } {
+                p.At = at.Add(time.Duration(i) * time.Second)
+                if err := f.Publish(ctx, p); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            if n := f.rdb.ZCard(ctx, "feed:dana").Val(); n != 2 {
+                t.Errorf("%d entries copied, want 2", n)
+            }
+            got, err := f.Page(ctx, "dana", 10)
+            if want := []string{"r2", "o1", "r1"}; err != nil || !slices.Equal(got, want) {
+                t.Errorf("page = %v, %v; want %v", got, err, want)
+            }
+        }
+    cost:
+      before: { text: "2,000,000 writes · everyone waits 40 s", value: 1 }
+      after: { text: "1 write · 1 more lookup per open", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'A go-redis `Pipeline` sends many commands in one round trip and hands back typed results after `Exec`. Resist starting a goroutine per follower. Batches of 1,000 through a few workers keep the load on Redis steady.'
+      seenIn: '`Pipeline`, `ZAdd` and `ZRevRangeWithScores` in go-redis. `slices.SortFunc` with `cmp.Or` for two sort keys.'
+
+  python:
+    before:
+      file: feeds.py
+      source: |
+        # feeds.py
+        MAX_FOLLOWERS = 10_000  # the graph refuses more
+
+        def publish(r: redis.Redis, graph: Graph, p: Post) -> None:
+            """Runs in a queue worker, once per post."""
+            entry = {p.id: p.at_ms}
+            for readers in graph.follower_batches(p.author, 1_000):
+                pipe = r.pipeline(transaction=False)
+                for reader in readers:
+                    pipe.zadd(f"feed:{reader}", entry)
+                    pipe.zremrangebyrank(f"feed:{reader}", 0, -801)  # keep the newest 800
+                pipe.execute()
+
+        def page(r: redis.Redis, reader: str, n: int) -> list[str]:
+            return r.zrevrange(f"feed:{reader}", 0, n - 1)  # client has decode_responses=True
+      roles: { client: [4, 4], context: [4, 12], feeds: [9, 11], reader: [14, 15], official: [2, 2] }
+      change:
+        - { line: 2, replace: 'MAX_FOLLOWERS = 5_000_000  # room for the official account' }
+    after:
+      file: feeds.py
+      source: |
+        # feeds.py
+        COPY_BELOW = 10_000  # followers
+
+        def publish(r: redis.Redis, graph: Graph, p: Post) -> None:
+            """Runs in a queue worker, once per post."""
+            entry = {p.id: p.at_ms}
+            r.zadd(f"posts:{p.author}", entry)
+            if p.followers >= COPY_BELOW:
+                return  # readers look this account up
+            for readers in graph.follower_batches(p.author, 1_000):
+                pipe = r.pipeline(transaction=False)
+                for reader in readers:
+                    pipe.zadd(f"feed:{reader}", entry)
+                    pipe.zremrangebyrank(f"feed:{reader}", 0, -801)  # keep the newest 800
+                pipe.execute()
+
+        def page(r: redis.Redis, graph: Graph, reader: str, n: int) -> list[str]:
+            large = graph.followed_with_at_least(reader, COPY_BELOW)
+            pipe = r.pipeline(transaction=False)  # one round trip for all lists
+            for key in [f"feed:{reader}", *(f"posts:{author}" for author in large)]:
+                pipe.zrevrange(key, 0, n - 1, withscores=True)
+            newest: dict[str, float] = {}  # a post that came from two lists is kept once
+            for entries in pipe.execute():
+                newest.update(entries)
+            return sorted(newest, key=lambda post: (newest[post], post), reverse=True)[:n]
+      roles: { strategy: [2, 2], client: [4, 4], official: [8, 9], posts: [7, 7], context: [4, 15], feeds: [12, 14], fetch: [18, 21], reader: [17, 25], merge: [22, 25] }
+    again:
+      file: test_feeds.py
+      source: |
+        # test_feeds.py: the official account posts between two ordinary posts
+        def test_large_account_is_looked_up_not_copied(r, graph):  # a real Redis in a container
+            graph.follow("dana", "ravi", "official")
+            for post in [
+                Post(id="r1", author="ravi", followers=200, at_ms=1_000),
+                Post(id="o1", author="official", followers=2_000_000, at_ms=2_000),
+                Post(id="r2", author="ravi", followers=200, at_ms=3_000),
+            ]:
+                publish(r, graph, post)
+            assert r.zcard("feed:dana") == 2
+            assert page(r, graph, "dana", 10) == ["r2", "o1", "r1"]
+    cost:
+      before: { text: "2,000,000 writes · everyone waits 40 s", value: 1 }
+      after: { text: "1 write · 1 more lookup per open", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'In redis-py, `pipeline(transaction=False)` batches commands without wrapping them in MULTI. `publish` belongs in a background worker such as a Celery task, never in the request that creates the post. The merge is a dictionary, which also removes a post that appears in two lists.'
+      seenIn: '`Redis.pipeline`, `zadd` and `zrevrange` in redis-py. Celery or RQ workers for the copying.'
+
+  typescript:
+    before:
+      file: feeds.ts
+      source: |
+        // feeds.ts
+        export const maxFollowers = 10_000; // the graph refuses more
+
+        /** Runs in a queue worker, once per post. */
+        export async function publish(redis: Redis, graph: Graph, p: Post): Promise<void> {
+          const entry = { score: p.atMs, value: p.id };
+          for await (const readers of graph.followerBatches(p.author, 1_000)) {
+            await Promise.all(readers.flatMap((r) => [
+              redis.zAdd(`feed:${r}`, entry),
+              redis.zRemRangeByRank(`feed:${r}`, 0, -801), // keep the newest 800
+            ]));
+          }
+        }
+
+        export function page(redis: Redis, reader: string, n: number): Promise<string[]> {
+          return redis.zRange(`feed:${reader}`, 0, n - 1, { REV: true });
+        }
+      roles: { client: [5, 5], context: [5, 11], feeds: [8, 10], reader: [15, 16], official: [2, 2] }
+      change:
+        - { line: 2, replace: 'export const maxFollowers = 5_000_000; // room for the official account' }
+    after:
+      file: feeds.ts
+      source: |
+        // feeds.ts
+        const COPY_BELOW = 10_000; // followers
+
+        /** Runs in a queue worker, once per post. */
+        export async function publish(redis: Redis, graph: Graph, p: Post): Promise<void> {
+          const entry = { score: p.atMs, value: p.id };
+          await redis.zAdd(`posts:${p.author}`, entry);
+          if (p.followers >= COPY_BELOW) return; // readers look this account up
+          for await (const readers of graph.followerBatches(p.author, 1_000)) {
+            await Promise.all(readers.flatMap((r) => [
+              redis.zAdd(`feed:${r}`, entry),
+              redis.zRemRangeByRank(`feed:${r}`, 0, -801), // keep the newest 800
+            ]));
+          }
+        }
+
+        export async function page(redis: Redis, graph: Graph, reader: string, n: number): Promise<string[]> {
+          const large = await graph.followedWithAtLeast(reader, COPY_BELOW);
+          const keys = [`feed:${reader}`, ...large.map((author) => `posts:${author}`)];
+          const lists = await Promise.all(
+            keys.map((key) => redis.zRangeWithScores(key, 0, n - 1, { REV: true })),
+          );
+          const newest = new Map<string, number>(); // a post that came from two lists is kept once
+          for (const { value, score } of lists.flat()) newest.set(value, score);
+          return [...newest]
+            .sort(([a, atA], [b, atB]) => atB - atA || (a < b ? 1 : -1))
+            .slice(0, n)
+            .map(([id]) => id);
+        }
+      roles: { strategy: [2, 2], client: [5, 5], official: [8, 8], posts: [7, 7], context: [5, 13], feeds: [10, 12], fetch: [18, 21], reader: [17, 28], merge: [23, 28] }
+    again:
+      file: feeds.test.ts
+      source: |
+        // feeds.test.ts: the official account posts between two ordinary posts
+        test("a large account is looked up, not copied", async () => {
+          graph.follow("dana", "ravi", "official");
+          const posts: Post[] = [
+            { id: "r1", author: "ravi", followers: 200, atMs: 1_000 },
+            { id: "o1", author: "official", followers: 2_000_000, atMs: 2_000 },
+            { id: "r2", author: "ravi", followers: 200, atMs: 3_000 },
+          ];
+          for (const p of posts) await publish(redis, graph, p); // a real Redis in a container
+          assert.equal(await redis.zCard("feed:dana"), 2);
+          assert.deepEqual(await page(redis, graph, "dana", 10), ["r2", "o1", "r1"]);
+        });
+    cost:
+      before: { text: "2,000,000 writes · everyone waits 40 s", value: 1 }
+      after: { text: "1 write · 1 more lookup per open", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'node-redis sends commands issued in the same tick together, so `Promise.all` over a batch behaves like a pipeline. Awaiting each batch before the next keeps memory bounded. Two million promises at once would not. The merge is a `Map`, which also removes a post that appears in two lists.'
+      seenIn: '`zAdd` and `zRangeWithScores` in node-redis. BullMQ workers for the copying. `for await` over batches.'
+
+  rust:
+    before:
+      file: feeds.rs
+      source: |
+        // feeds.rs
+        pub const MAX_FOLLOWERS: u64 = 10_000; // the graph refuses more
+
+        /// Runs in a queue worker, once per post.
+        pub async fn publish(con: &mut MultiplexedConnection, graph: &Graph, p: &Post) -> anyhow::Result<()> {
+            let mut batches = graph.follower_batches(&p.author, 1_000);
+            while let Some(readers) = batches.next().await? {
+                let mut pipe = redis::pipe();
+                for r in &readers {
+                    let feed = format!("feed:{r}");
+                    pipe.zadd(&feed, &p.id, p.at_ms).ignore();
+                    pipe.zremrangebyrank(&feed, 0, -801).ignore(); // keep the newest 800
+                }
+                let () = pipe.query_async(con).await?;
+            }
+            Ok(())
+        }
+
+        pub async fn page(con: &mut MultiplexedConnection, reader: &str, n: isize) -> redis::RedisResult<Vec<String>> {
+            con.zrevrange(format!("feed:{reader}"), 0, n - 1).await
+        }
+      roles: { client: [5, 5], context: [5, 16], feeds: [9, 12], reader: [19, 20], official: [2, 2] }
+      change:
+        - { line: 2, replace: 'pub const MAX_FOLLOWERS: u64 = 5_000_000; // room for the official account' }
+    after:
+      file: feeds.rs
+      source: |
+        // feeds.rs
+        const COPY_BELOW: u64 = 10_000; // followers
+
+        /// Runs in a queue worker, once per post.
+        pub async fn publish(con: &mut MultiplexedConnection, graph: &Graph, p: &Post) -> anyhow::Result<()> {
+            let () = con.zadd(format!("posts:{}", p.author), &p.id, p.at_ms).await?;
+            if p.followers >= COPY_BELOW {
+                return Ok(()); // readers look this account up
+            }
+            let mut batches = graph.follower_batches(&p.author, 1_000);
+            while let Some(readers) = batches.next().await? {
+                let mut pipe = redis::pipe();
+                for r in &readers {
+                    let feed = format!("feed:{r}");
+                    pipe.zadd(&feed, &p.id, p.at_ms).ignore();
+                    pipe.zremrangebyrank(&feed, 0, -801).ignore(); // keep the newest 800
+                }
+                let () = pipe.query_async(con).await?;
+            }
+            Ok(())
+        }
+
+        pub async fn page(
+            con: &mut MultiplexedConnection, graph: &Graph, reader: &str, n: usize,
+        ) -> anyhow::Result<Vec<String>> {
+            let large = graph.followed_with_at_least(reader, COPY_BELOW).await?;
+            let mut pipe = redis::pipe(); // one round trip for all lists
+            pipe.zrevrange_withscores(format!("feed:{reader}"), 0, n as isize - 1);
+            for author in &large {
+                pipe.zrevrange_withscores(format!("posts:{author}"), 0, n as isize - 1);
+            }
+            let lists: Vec<Vec<(String, f64)>> = pipe.query_async(con).await?;
+            let mut all: Vec<_> = lists.into_iter().flatten().collect();
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            all.dedup(); // a post that came from two lists is kept once
+            Ok(all.into_iter().take(n).map(|(id, _)| id).collect())
+        }
+      roles: { strategy: [2, 2], client: [5, 5], official: [7, 9], posts: [6, 6], context: [5, 18], feeds: [13, 16], fetch: [26, 32], reader: [23, 36], merge: [33, 36] }
+    again:
+      file: feeds_test.rs
+      source: |
+        // feeds_test.rs: the official account posts between two ordinary posts
+        #[tokio::test]
+        async fn large_account_is_looked_up_not_copied() -> anyhow::Result<()> {
+            let (mut con, mut graph) = fresh_redis().await?; // a real Redis in a container
+            graph.follow("dana", &["ravi", "official"]);
+            for (id, author, followers, at_ms) in [
+                ("r1", "ravi", 200, 1_000),
+                ("o1", "official", 2_000_000, 2_000),
+                ("r2", "ravi", 200, 3_000),
+            ] {
+                let p = Post { id: id.into(), author: author.into(), followers, at_ms };
+                publish(&mut con, &graph, &p).await?;
+            }
+            let copied: usize = con.zcard("feed:dana").await?;
+            assert_eq!(copied, 2);
+            assert_eq!(page(&mut con, &graph, "dana", 10).await?, ["r2", "o1", "r1"]);
+            Ok(())
+        }
+    cost:
+      before: { text: "2,000,000 writes · everyone waits 40 s", value: 1 }
+      after: { text: "1 write · 1 more lookup per open", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'In the `redis` crate a pipeline is a value you fill and then send with `query_async`, and the result type says what you expect back. `ignore` drops the reply of a command you do not need. Scores are `f64`, which has no total order through `Ord`, so the sort uses `total_cmp`.'
+      seenIn: '`redis::pipe` and `AsyncCommands`. `f64::total_cmp`. `Vec::dedup` after sorting.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Ravi posts. The worker adds the post to his own list first. Every account has one, whatever its size.
+    nodes: [client, context]
+    edges: [client>context]
+    role: posts
+  - text: It checks his follower count. He has 200, which is under the limit, so the worker copies the post's ID into 200 feeds. Only IDs are copied, and the text is stored once.
+    nodes: [context, strategy, feeds]
+    edges: [context>strategy, context>feeds]
+    role: feeds
+  - text: The official account posts. It has 2,000,000 followers, so the worker stops after the account's own list. One write, and the next post in the queue starts at once.
+    nodes: [official, context, strategy, posts]
+    edges: [official>context, context>strategy, strategy>posts]
+    role: official
+  - text: Dana opens her feed. The service reads her prepared feed and the lists of the large accounts she follows. She follows one, so this is two lookups in one round trip.
+    nodes: [reader, feeds, posts]
+    edges: [feeds>reader, posts>reader]
+    role: fetch
+  - text: It merges the lists by time and keeps the newest. A post that is in two lists appears once. This happens when an account grew past the limit after some of its posts were copied.
+    nodes: [reader]
+    edges: []
+    role: merge
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A feed copies each post to all followers when it is posted. Which event hurts it most?
+    options:
+      - text: A post by an account with millions of followers.
+        correct: true
+        why: Right. One post becomes millions of writes, and the posts queued behind it wait too.
+      - text: A reader who follows thousands of accounts opens the feed.
+        why: That is one lookup here, since the feed is already prepared. It hurts the other design, which looks every account up.
+      - text: Many readers opening their feeds at once.
+        why: Each open is one cheap read. This is the case the design was chosen for.
+  engineer:
+    question: You copy posts from accounts below 10,000 followers and look up the rest. Some readers follow 3,000 accounts above the limit, and their feed is slow. What do you do?
+    options:
+      - text: Raise the limit, so that fewer accounts are looked up, and check that the longest copy job is still acceptable.
+        correct: true
+        why: Right. The limit moves work between writes and reads. Raise it until lookups are few, as long as the largest account below it can still be copied in time.
+      - text: Lower the limit, so that less is copied.
+        why: That leaves more accounts to look up on every open and makes these readers slower.
+      - text: Copy everything for all accounts.
+        why: These readers get fast again, and one post by the largest account blocks the queue. That is the problem the limit was meant to solve.
+  deep:
+    question: An account falls from 10,500 to 9,500 followers, so its new posts are copied. Readers then miss its posts from last week. Why?
+    options:
+      - text: Those posts were never copied, and now that the account counts as small nobody looks its list up.
+        correct: true
+        why: Right. Changing sides needs a step of its own. Keep looking the account up for a while, or copy its recent posts when it changes.
+      - text: The feeds were cut to 800 entries.
+        why: That removes the oldest entries of a feed. These posts were never in it.
+      - text: The merge dropped them as duplicates.
+        why: It drops the second copy of a post and keeps the first. Here there was no copy at all.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Author list
+      example: "posts:official"
+      job: Holds an account's own posts, newest last. Written once per post, for every account.
+    - role: Prepared feed
+      example: "feed:dana, the newest 800 post IDs"
+      job: Holds what was copied for one reader. It is a cache and can be rebuilt from the author lists.
+    - role: Feed worker
+      example: a queue consumer that copies in batches of 1,000
+      job: Does the copying away from the request that created the post.
+    - role: Limit
+      example: 10,000 followers
+      job: Splits accounts into copied and looked up. Set it from your own write speed and follow counts.
+  useWhen:
+    - Feeds are opened much more often than posts are written.
+    - A few accounts have far more followers than the rest.
+    - Readers accept that a post arrives a few seconds late.
+  avoidWhen:
+    - Everyone follows a handful of accounts. Look them up with one indexed query and skip the feeds.
+    - Everybody sees the same list. That is one cached page, not a feed per reader.
+    - All accounts are small and will stay so. Copying alone is simpler than a mix.
+  tradeoffs:
+    - Fan-out on write makes opening cheap and spends work on followers who never look.
+    - Fan-out on read wastes nothing and makes each open as slow as the reader's follow list is long.
+    - The mix avoids both and has two code paths, a merge, and accounts that change sides.
+    - Copied feeds take memory for every reader. Keeping only recent entries and active readers limits it.
+  lookalikes:
+    - name: Publish and subscribe
+      how: Also delivers one message to many. It hands it over now and forgets it, while a feed must be readable later and in order.
+    - name: Materialised view
+      how: A prepared feed is one, for a query with a join and a sort. The same question applies of when to pay for keeping it up to date.
+    - name: Request fan-out
+      how: One request calls many services and waits for all. Fan-out on read has the same shape, so its slowest lookup sets the time.
+---
+
+## [concept] News feed: fan-out on write or on read
+
+**A feed takes work, and you choose who pays it, the one who posts or the one who opens.**
+
+With <Term id="fan-out-on-write">fan-out on write</Term>, a new post is copied into the feed of every follower. Opening a feed is then one read. With <Term id="fan-out-on-read">fan-out on read</Term>, a post is stored once, and opening a feed collects the posts of every account the reader follows. Each breaks on an extreme. One post by a huge account is millions of copies, and one open by a reader who follows thousands is thousands of lookups. So copy the posts of ordinary accounts and look up the few large ones.
+
+<Depth level={2}>
+The cost of copying is posts times followers. The cost of looking up is opens times accounts followed. Most products have many more opens than posts, so copying wins on average. Averages hide the problem. A few accounts hold a large share of all followers (<Term id="follower-skew">skew</Term>), and it is their posts that jam the queue.
+</Depth>
+
+<Depth level={3}>
+The choice can be made for each pair of reader and account. If the reader opens the feed more often than the account posts, copying does less work. Otherwise looking up does. The 2010 paper *Feeding Frenzy* works this out and shows that deciding pair by pair is also good for the whole system. A limit on follower count is a simpler rule that catches the most harmful cases.
+</Depth>
+
+## [problem] A copy for every follower
+
+An app lets people follow each other. When somebody posts, a worker copies the post's ID into a sorted list for every follower. Opening the feed reads the top of one list. The follower graph refuses more than 10,000 followers, so the largest job is 10,000 copies, a fifth of a second for workers that write 50,000 entries a second.
+
+<Depth level={2}>
+This is the right design for these numbers. The worker runs behind a queue, so posting is quick. The <Term id="prepared-feed">prepared feed</Term> holds IDs and not text, so an edited post needs one update. Each list is cut to 800 entries, which bounds the memory.
+</Depth>
+
+<Depth level={3}>
+The feed is a Redis sorted set with the time as score and the post ID as member. Adding the same post twice leaves one entry, so a worker that crashes in the middle can run the whole job again. That matters, because queues usually deliver a job at least once.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the official announcements account joins. All 2,000,000 users follow it from day one.
+
+The marked line raises the limit. The first announcement puts 2,000,000 copies in the queue, 40 seconds of work. Ravi posts a second later. His 200 copies take 4 milliseconds and wait 39 seconds for their turn. Every post in the app is late whenever the official account speaks.
+
+<Depth level={2}>
+More workers shorten the queue and move the load to Redis. The work itself is also mostly wasted. Many of the two million will not open the app today, and their copies are pushed out by later posts without being seen.
+</Depth>
+
+<Depth level={3}>
+A separate queue for large jobs is a good first aid. It protects Ravi, since small jobs no longer wait behind large ones. The announcement still costs two million writes, and followers at the end of the list still see it 40 seconds after those at the start. Someone can then reply to a post that others do not have yet.
+</Depth>
+
+## [morph] Copy the many, look up the few
+
+Drag the slider. Every post now goes to its author's own list. A size check decides whether it is also copied. Accounts with 10,000 followers or more are left out, and readers fetch those lists when they open the feed. The announcement costs one write. Each open costs one more lookup for each large account the reader follows.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Set the limit from two of your own numbers. The largest account below it must be copied within the delay you accept. At 50,000 copies a second and 1 second, that is 50,000 followers. And readers should follow few accounts above it. If the two do not meet, you need faster workers or a longer accepted delay.
+</Depth>
+
+<Depth level={3}>
+Large accounts' lists are read by very many people, so their keys are hot. One shard may hold the list that every open needs. The list is short and the same for everyone, so keep a copy in each server's memory for a second or two. That turns two million lookups into a few per server.
+</Depth>
+
+## [walk] Follow two posts and one open
+
+An ordinary post, a large one, and a reader who follows both. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The page in the example returns the newest entries. For the next page, pass the time and ID of the last post shown and continue below it (<Term id="cursor-pagination">cursor pagination</Term>). An offset would shift whenever a new post arrives, and the reader would see posts twice.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Redis scores are doubles, so whole numbers are exact only up to 2^53. Milliseconds fit easily. A 63-bit post ID would not, which is why the ID is the member and the time is the score.</Lang>
+<Lang only="python">Redis scores are doubles, so whole numbers are exact only up to 2^53. Milliseconds fit easily. A 63-bit post ID would not, which is why the ID is the member and the time is the score.</Lang>
+<Lang only="typescript">Redis scores and JavaScript numbers are both doubles, exact for whole numbers up to 2^53. Milliseconds fit easily. A 63-bit post ID would not, so it stays a string and is the member, not the score.</Lang>
+<Lang only="rust">Redis scores are doubles, so whole numbers are exact only up to 2^53. Milliseconds fit easily. A 63-bit post ID would not, which is why the ID is the member and the time is the score.</Lang>
+</Depth>
+
+## [again] The same request, one write
+
+The test lets the official account post between two posts by Ravi. Dana's prepared feed holds Ravi's two posts, and her page shows all three in order. The announcement was written once. It would be written once for twenty million followers too.
+
+<Depth level={2}>
+Follows change as well. After a new follow, copy that account's recent posts into the reader's feed. After an unfollow, remove them or filter them on read. Both are single jobs for one reader and can run in the background.
+</Depth>
+
+<Depth level={3}>
+Accounts cross the limit in both directions. Going up is harmless, because recent posts are in both places and the merge drops the second. Going down loses posts that were never copied. Store "large" as a flag on the account, set it at 10,000, clear it at a lower number such as 8,000, and copy recent posts at the moment you clear it.
+</Depth>
+
+## [play] Post, open, and see who pays
+
+The same posts and opens run through three designs at once. Make the large account post just before a small one. Open the feed of somebody who follows 2,000 accounts. Then move the limit.
+
+## [lens] How each language does it
+
+The design is about data and not about language. What differs is how each client sends many small commands without waiting for each one.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+In every version the copying is split into batches and one batch finishes before the next begins. Without that, one large account fills the worker's memory with pending commands.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-news-feed-fanout" />
+
+### Who pays
+
+| Design | A post costs | An open costs | Breaks on |
+|---|---|---|---|
+| On write | One write per follower | One lookup | An account with very many followers |
+| On read | One write | One lookup per account followed | A reader who follows very many |
+| <Term id="mixed-fan-out">Mixed</Term> | One write per follower, up to the limit | One lookup, plus one per large account followed | A limit that does not fit your numbers |
+
+Skip readers who have not opened the app for weeks. Do not copy to them, and build their feed from the author lists when they return. Fan-out on read is the tool for that one slow open.
