@@ -1,0 +1,660 @@
+---
+title: "Pages and the slotted layout"
+track: databases
+group: Storage
+order: 8
+summary: "Rows live in fixed-size pages, 8 KB in PostgreSQL. A slot array at the front of the page says where each row starts. Deletes and updates leave holes, compaction slides rows together, and an index entry still works because it names a slot and never a byte offset."
+intent: "Know how a page is laid out, so you can explain why a table does not shrink after a delete, why a page with free space can refuse a row, and what an index entry points at."
+changeRequest: "Reclaim the space of finished jobs, so the store stops growing."
+languages: [go, python, typescript, rust]
+glossary: [database-page, slotted-page, row-pointer, page-compaction, table-bloat, toast-storage]
+
+prerequisites: [databases/what-a-database-does]
+skills: [storage-engines, os]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-pages-and-slotted-layout
+  scenarios:
+    - try: "Job 102 is selected. Press Delete, then Insert 1,500 B row."
+      notice: "The insert is refused. The page has 2,040 free bytes, but the gap is only 840 and the other 1,200 are a hole between two rows."
+    - try: "Make your prediction, then press Compact page."
+      notice: "Five rows move. All six slot pointers still find their row, and only one of the six byte offsets does."
+    - try: "Insert the 1,500 B row again."
+      notice: "It fits now, and it takes slot 2, which the deleted row had freed."
+    - try: "Reset, click job 103 and press Update."
+      notice: "The longer version goes into the gap and slot 3 points there. The index entry is unchanged, and the old copy becomes a hole."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 110, w: 110, h: 50, title: index, sub: byte offset }
+      after:  { x: 12, y: 110, w: 110, h: 50, title: index, sub: "page 7, slot 3" }
+    - id: context
+      kind: context
+      before: { x: 200, y: 18, w: 346, h: 236, title: page 7, sub: rows one after another }
+      after:  { x: 200, y: 18, w: 346, h: 236, title: page 7, sub: 8 KB }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 220, y: 100, w: 110, h: 70, title: "" }
+      after:  { x: 220, y: 100, w: 110, h: 70, title: slots, sub: offset · length }
+    - id: rows
+      kind: concrete
+      before: { x: 220, y: 80, w: 306, h: 60, title: rows, sub: length · bytes }
+      after:  { x: 416, y: 64, w: 112, h: 70, title: rows, sub: from the back }
+    - id: holes
+      kind: concrete
+      before: { x: 220, y: 170, w: 306, h: 60, title: deleted rows, sub: never reused }
+      after:  { x: 416, y: 164, w: 112, h: 70, title: holes, sub: until compacted }
+  edges:
+    - { from: client, to: strategy, label: slot }
+    - { from: strategy, to: rows, label: offset }
+    - { from: rows, to: holes }
+
+code:
+  go:
+    before:
+      file: page.go
+      source: |
+        // page.go: jobs in an 8 KB page; the indexes store the byte offset Insert returns
+        type Page struct {
+            buf [8192]byte
+            end int // first free byte
+        }
+
+        func (p *Page) Insert(rec []byte) (off int, ok bool) {
+            if p.end+2+len(rec) > len(p.buf) {
+                return 0, false
+            }
+            off = p.end
+            binary.LittleEndian.PutUint16(p.buf[off:], uint16(len(rec)))
+            copy(p.buf[off+2:], rec)
+            p.end += 2 + len(rec)
+            return off, true
+        }
+
+        func (p *Page) Get(off int) []byte {
+            n := int(binary.LittleEndian.Uint16(p.buf[off:]))
+            return p.buf[off+2 : off+2+n]
+        }
+      roles: { rows: [3, 3], context: [7, 15], client: [18, 21] }
+      change:
+        - { after: 21, add: ["", "func (p *Page) Compact(indexes []*Index) {", "    // every live row moves, so every index has to learn", "    // every new offset, while readers are using the old ones", "}"] }
+    after:
+      file: page.go
+      source: |
+        // page.go: slots grow from the front, rows from the back; indexes store the slot number
+        const header = 4 // number of slots, then the start of the row area
+
+        func (p *Page) Insert(rec []byte) (slot int, ok bool) {
+            n, upper := p.get16(0), p.get16(2)
+            if header+4*(n+1)+len(rec) > upper {
+                return 0, false // the gap is too small
+            }
+            upper -= len(rec)
+            copy(p.buf[upper:], rec)
+            p.setSlot(n, upper, len(rec))
+            p.put16(0, n+1)
+            p.put16(2, upper)
+            return n, true
+        }
+
+        func (p *Page) Get(slot int) []byte {
+            off, size := p.slot(slot) // one extra hop, inside the same page
+            return p.buf[off : off+size]
+        }
+
+        func (p *Page) Delete(slot int) { p.setSlot(slot, 0, 0) } // leaves a hole
+
+        func (p *Page) Compact() {
+            old, upper := p.buf, len(p.buf)
+            for s := range p.get16(0) {
+                off, size := p.slot(s)
+                if size == 0 {
+                    continue
+                }
+                upper -= size
+                copy(p.buf[upper:], old[off:off+size])
+                p.setSlot(s, upper, size) // the offset changes, the slot number does not
+            }
+            p.put16(2, upper)
+        }
+      roles: { context: [4, 15], insert: [4, 15], rows: [4, 15], client: [17, 20], strategy: [17, 20], get: [17, 20], holes: [22, 22], delete: [22, 22], compact: [24, 36] }
+    again:
+      file: store.go
+      source: |
+        // store.go: a lookup before and after compaction, unchanged
+        type Ref struct {
+            Page uint32
+            Slot uint16
+        }
+
+        func (s *Store) Job(id int64) []byte {
+            ref := s.byID[id] // s.byStatus and s.byDueTime hold the same kind of Ref
+            return s.pages[ref.Page].Get(int(ref.Slot))
+        }
+
+        func (s *Store) Vacuum(page uint32) { s.pages[page].Compact() }
+    cost:
+      before: { text: "up to 150 index entries rewritten to tidy one page", value: 0.85 }
+      after: { text: "0 index entries rewritten, one page written", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: "If you build storage"
+      note: "Application code never touches pages, so this matters in Go when you write an embedded store or read one. `encoding/binary` reads fixed-width integers from a byte slice without copying the row. A slice returned by `Get` points into the page, so it is only valid until the page is compacted or evicted; copy it if it outlives the call."
+      seenIn: "`encoding/binary`, `go.etcd.io/bbolt`, whose documentation says that byte slices it returns are only valid during a transaction, and `modernc.org/sqlite`."
+
+  python:
+    before:
+      file: page.py
+      source: |
+        # page.py: jobs in an 8 KB page; the indexes store the byte offset insert returns
+        import struct
+
+
+        class Page:
+            def __init__(self) -> None:
+                self.buf = bytearray(8192)
+                self.end = 0  # first free byte
+
+            def insert(self, rec: bytes) -> int | None:
+                if self.end + 2 + len(rec) > len(self.buf):
+                    return None
+                off = self.end
+                struct.pack_into("<H", self.buf, off, len(rec))
+                self.buf[off + 2 : off + 2 + len(rec)] = rec
+                self.end += 2 + len(rec)
+                return off
+
+            def get(self, off: int) -> bytes:
+                (n,) = struct.unpack_from("<H", self.buf, off)
+                return bytes(self.buf[off + 2 : off + 2 + n])
+      roles: { rows: [7, 7], context: [10, 17], client: [19, 21] }
+      change:
+        - { after: 21, add: ["", "    def compact(self, indexes: list[Index]) -> None:", "        # every live row moves, so every index has to learn", "        # every new offset, while readers are using the old ones", "        ..."] }
+    after:
+      file: page.py
+      source: |
+        # page.py: slots grow from the front, rows from the back; indexes store the slot number
+        import struct
+
+        HEADER = struct.Struct("<HH")  # number of slots, start of the row area
+        SLOT = struct.Struct("<HH")  # offset, length
+
+
+        class Page:
+            def __init__(self) -> None:
+                self.buf = bytearray(8192)
+                HEADER.pack_into(self.buf, 0, 0, len(self.buf))
+
+            def insert(self, rec: bytes) -> int | None:
+                n, upper = HEADER.unpack_from(self.buf, 0)
+                if HEADER.size + SLOT.size * (n + 1) + len(rec) > upper:
+                    return None  # the gap is too small
+                upper -= len(rec)
+                self.buf[upper : upper + len(rec)] = rec
+                self._set_slot(n, upper, len(rec))
+                HEADER.pack_into(self.buf, 0, n + 1, upper)
+                return n
+
+            def get(self, slot: int) -> bytes:
+                off, size = self._slot(slot)  # one extra hop, inside the same page
+                return bytes(self.buf[off : off + size])
+
+            def delete(self, slot: int) -> None:
+                self._set_slot(slot, 0, 0)  # leaves a hole
+
+            def compact(self) -> None:
+                old = bytes(self.buf)
+                n, _ = HEADER.unpack_from(old, 0)
+                upper = len(old)
+                for s in range(n):
+                    off, size = self._slot(s)
+                    if size == 0:
+                        continue
+                    upper -= size
+                    self.buf[upper : upper + size] = old[off : off + size]
+                    self._set_slot(s, upper, size)  # the offset changes, the slot number does not
+                HEADER.pack_into(self.buf, 0, n, upper)
+      roles: { context: [13, 21], insert: [13, 21], rows: [13, 21], client: [23, 25], strategy: [23, 25], get: [23, 25], holes: [27, 28], delete: [27, 28], compact: [30, 41] }
+    again:
+      file: store.py
+      source: |
+        # store.py: a lookup before and after compaction, unchanged
+        from typing import NamedTuple
+
+
+        class Ref(NamedTuple):
+            page: int
+            slot: int
+
+
+        class Store:
+            def job(self, job_id: int) -> bytes:
+                ref = self.by_id[job_id]  # self.by_status and self.by_due_time hold the same kind of Ref
+                return self.pages[ref.page].get(ref.slot)
+
+            def vacuum(self, page: int) -> None:
+                self.pages[page].compact()
+    cost:
+      before: { text: "up to 150 index entries rewritten to tidy one page", value: 0.85 }
+      after: { text: "0 index entries rewritten, one page written", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: "Rarely"
+      note: "You will read page formats in Python more often than write them. `struct.Struct` with an explicit `<` gives fixed sizes and little-endian order on every machine; without a prefix, `struct` uses native sizes and alignment. A `memoryview` over the page avoids copying each row, with the same warning as in Go: it shows whatever the page holds now."
+      seenIn: "`struct.Struct.unpack_from`, `bytearray`, `memoryview`, `mmap`, and the `sqlite3` module, whose engine uses this kind of page."
+
+  typescript:
+    before:
+      file: page.ts
+      source: |
+        // page.ts: jobs in an 8 KB page; the indexes store the byte offset insert returns
+        export class Page {
+          private buf = Buffer.alloc(8192);
+          private end = 0; // first free byte
+
+          insert(rec: Buffer): number | null {
+            if (this.end + 2 + rec.length > this.buf.length) return null;
+            const off = this.end;
+            this.buf.writeUInt16LE(rec.length, off);
+            rec.copy(this.buf, off + 2);
+            this.end += 2 + rec.length;
+            return off;
+          }
+
+          get(off: number): Buffer {
+            const n = this.buf.readUInt16LE(off);
+            return this.buf.subarray(off + 2, off + 2 + n);
+          }
+        }
+      roles: { rows: [3, 3], context: [6, 13], client: [15, 18] }
+      change:
+        - { after: 18, add: ["", "  compact(indexes: Index[]): void {", "    // every live row moves, so every index has to learn", "    // every new offset, while readers are using the old ones", "  }"] }
+    after:
+      file: page.ts
+      source: |
+        // page.ts: slots grow from the front, rows from the back; indexes store the slot number
+        const HEADER = 4; // number of slots, then the start of the row area
+
+        export class Page {
+          private buf = Buffer.alloc(8192);
+          constructor() {
+            this.buf.writeUInt16LE(this.buf.length, 2);
+          }
+
+          insert(rec: Buffer): number | null {
+            const n = this.buf.readUInt16LE(0);
+            const upper = this.buf.readUInt16LE(2) - rec.length;
+            if (HEADER + 4 * (n + 1) > upper) return null; // the gap is too small
+            rec.copy(this.buf, upper);
+            this.setSlot(n, upper, rec.length);
+            this.buf.writeUInt16LE(n + 1, 0);
+            this.buf.writeUInt16LE(upper, 2);
+            return n;
+          }
+
+          get(slot: number): Buffer {
+            const [off, size] = this.slot(slot); // one extra hop, inside the same page
+            return this.buf.subarray(off, off + size);
+          }
+
+          delete(slot: number): void {
+            this.setSlot(slot, 0, 0); // leaves a hole
+          }
+
+          compact(): void {
+            const old = Buffer.from(this.buf); // a copy
+            let upper = old.length;
+            for (let s = 0; s < old.readUInt16LE(0); s++) {
+              const [off, size] = this.slot(s);
+              if (size === 0) continue;
+              upper -= size;
+              old.copy(this.buf, upper, off, off + size);
+              this.setSlot(s, upper, size); // the offset changes, the slot number does not
+            }
+            this.buf.writeUInt16LE(upper, 2);
+          }
+        }
+      roles: { context: [10, 19], insert: [10, 19], rows: [10, 19], client: [21, 24], strategy: [21, 24], get: [21, 24], holes: [26, 28], delete: [26, 28], compact: [30, 41] }
+    again:
+      file: store.ts
+      source: |
+        // store.ts: a lookup before and after compaction, unchanged
+        type Ref = { page: number; slot: number };
+
+        export class Store {
+          private pages: Page[] = [];
+          private byId = new Map<number, Ref>(); // byStatus and byDueTime hold the same kind of Ref
+
+          job(id: number): Buffer | undefined {
+            const ref = this.byId.get(id);
+            return ref && this.pages[ref.page].get(ref.slot);
+          }
+
+          vacuum(page: number): void {
+            this.pages[page].compact();
+          }
+        }
+    cost:
+      before: { text: "up to 150 index entries rewritten to tidy one page", value: 0.85 }
+      after: { text: "0 index entries rewritten, one page written", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: "Rarely"
+      note: "Node's `Buffer` reads and writes fixed-width integers at an offset, which is all a page needs. `subarray` returns a view over the same memory and `Buffer.from(buffer)` makes a copy; `compact` needs the copy, or it would overwrite rows it has not moved yet. In the browser the same code uses `DataView` over an `ArrayBuffer`."
+      seenIn: "`Buffer.readUInt16LE`, `DataView`, `better-sqlite3` and `node:sqlite`, whose engine keeps rows in pages of this kind."
+
+  rust:
+    before:
+      file: page.rs
+      source: |
+        // page.rs: jobs in an 8 KB page; the indexes store the byte offset insert returns
+        pub struct Page {
+            buf: [u8; 8192],
+            end: usize, // first free byte
+        }
+
+        impl Page {
+            pub fn insert(&mut self, rec: &[u8]) -> Option<usize> {
+                let (off, data) = (self.end, self.end + 2);
+                if data + rec.len() > self.buf.len() {
+                    return None;
+                }
+                self.buf[off..data].copy_from_slice(&(rec.len() as u16).to_le_bytes());
+                self.buf[data..data + rec.len()].copy_from_slice(rec);
+                self.end = data + rec.len();
+                Some(off)
+            }
+
+            pub fn get(&self, off: usize) -> &[u8] {
+                let n = u16::from_le_bytes([self.buf[off], self.buf[off + 1]]) as usize;
+                &self.buf[off + 2..off + 2 + n]
+            }
+        }
+      roles: { rows: [3, 3], context: [8, 17], client: [19, 22] }
+      change:
+        - { after: 22, add: ["", "    pub fn compact(&mut self, indexes: &mut [Index]) {", "        // every live row moves, so every index has to learn", "        // every new offset, while readers are using the old ones", "    }"] }
+    after:
+      file: page.rs
+      source: |
+        // page.rs: slots grow from the front, rows from the back; indexes store the slot number
+        const HEADER: usize = 4; // number of slots, then the start of the row area
+
+        impl Page {
+            pub fn insert(&mut self, rec: &[u8]) -> Option<usize> {
+                let (n, mut upper) = (self.get16(0), self.get16(2));
+                if HEADER + 4 * (n + 1) + rec.len() > upper {
+                    return None; // the gap is too small
+                }
+                upper -= rec.len();
+                self.buf[upper..upper + rec.len()].copy_from_slice(rec);
+                self.set_slot(n, upper, rec.len());
+                self.put16(0, n + 1);
+                self.put16(2, upper);
+                Some(n)
+            }
+
+            pub fn get(&self, slot: usize) -> &[u8] {
+                let (off, size) = self.slot(slot); // one extra hop, inside the same page
+                &self.buf[off..off + size]
+            }
+
+            pub fn delete(&mut self, slot: usize) {
+                self.set_slot(slot, 0, 0); // leaves a hole
+            }
+
+            pub fn compact(&mut self) {
+                let old = self.buf; // arrays of u8 are Copy, so this is a snapshot
+                let mut upper = old.len();
+                for s in 0..self.get16(0) {
+                    let (off, size) = self.slot(s);
+                    if size == 0 {
+                        continue;
+                    }
+                    upper -= size;
+                    self.buf[upper..upper + size].copy_from_slice(&old[off..off + size]);
+                    self.set_slot(s, upper, size); // the offset changes, the slot number does not
+                }
+                self.put16(2, upper);
+            }
+        }
+      roles: { context: [5, 16], insert: [5, 16], rows: [5, 16], client: [18, 21], strategy: [18, 21], get: [18, 21], holes: [23, 25], delete: [23, 25], compact: [27, 40] }
+    again:
+      file: store.rs
+      source: |
+        // store.rs: a lookup before and after compaction, unchanged
+        #[derive(Clone, Copy)]
+        pub struct Ref {
+            page: u32,
+            slot: u16,
+        }
+
+        impl Store {
+            pub fn job(&self, id: i64) -> Option<&[u8]> {
+                let r = self.by_id.get(&id)?; // by_status and by_due_time hold the same kind of Ref
+                Some(self.pages[r.page as usize].get(r.slot as usize))
+            }
+
+            pub fn vacuum(&mut self, page: u32) {
+                self.pages[page as usize].compact();
+            }
+        }
+    cost:
+      before: { text: "up to 150 index entries rewritten to tidy one page", value: 0.85 }
+      after: { text: "0 index entries rewritten, one page written", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Natural fit"
+      note: "The borrow checker enforces the rule the other languages leave to a comment. `get` borrows the page, and `compact` needs `&mut self`, so no caller can hold a row slice while the rows move. An index outside the page cannot hold a reference for the same reason, and a page and slot number is the usual answer: the same handle idea appears in arena and slot-map crates."
+      seenIn: "`u16::from_le_bytes`, `copy_from_slice`, and the `slotmap` crate, whose keys stay valid while its storage grows."
+
+walk:
+  - text: "Insert checks the gap between the slot array and the rows. It must hold the row and one new slot. The row goes at the low end of the row area, and the new slot records its offset and length. The caller gets the slot number."
+    nodes: [context, strategy, rows]
+    edges: [strategy>rows]
+    role: insert
+  - text: "A lookup starts at the index, which says page 7, slot 3. The database loads page 7, reads slot 3 and jumps to the offset it finds there."
+    nodes: [client, strategy, rows]
+    edges: [client>strategy, strategy>rows]
+    role: get
+  - text: "Delete clears the slot. The row's bytes stay where they are, between two live rows. That space is free, but a new row cannot use it unless the page is tidied."
+    nodes: [strategy, holes]
+    edges: [rows>holes]
+    role: delete
+  - text: "Compaction copies the live rows to the end of the page, back to back, and writes each new offset into the row's own slot. The holes join the gap. Slot 3 is still slot 3, so no index entry changes."
+    nodes: [context, strategy, rows, holes]
+    edges: [strategy>rows, rows>holes]
+    role: compact
+
+checks:
+  overview:
+    question: "You delete half the rows of a large PostgreSQL table, and plain VACUUM runs. The file on disk is still the same size. Why?"
+    options:
+      - text: "The space inside the pages is marked as free for new rows of this table, but the pages stay in the file"
+        correct: true
+        why: "Right. Plain VACUUM makes the space reusable. It gives pages back to the operating system only when pages at the end of the file are completely empty."
+      - text: "The delete has not committed yet"
+        why: "Even after the commit and the VACUUM the file keeps its pages. The freed space is inside them."
+      - text: "The indexes still hold copies of the deleted rows"
+        why: "Index entries hold keys and row pointers, and VACUUM removes the entries of dead rows. The table file is a separate file with its own pages."
+  engineer:
+    question: "A page has 2,000 free bytes in total, yet a 1,500-byte row does not fit until the page is compacted. Why?"
+    options:
+      - text: "The free bytes are split between the gap and holes left by old rows, and a row needs one contiguous piece"
+        correct: true
+        why: "Right. Compaction slides the live rows together so that the holes join the gap, and then the row fits."
+      - text: "The slot array has no free entry"
+        why: "A new slot takes 4 bytes from the gap. The problem is where the row itself can go."
+      - text: "The index has to be updated before the page can accept rows"
+        why: "Indexes are updated after a row has its slot. They play no part in whether the page has room."
+  deep:
+    question: "In PostgreSQL, a deleted row's bytes can be reclaimed while its line pointer has to stay as a dead stub. What is the stub for?"
+    options:
+      - text: "Index entries may still point at that slot number. Reusing it early would make them lead to an unrelated row"
+        correct: true
+        why: "Right. The stub can be recycled only after VACUUM has removed the index entries that refer to it."
+      - text: "It keeps the old row readable for transactions with an old snapshot"
+        why: "If a snapshot could still see the row, its bytes would have to stay as well. The stub points at nothing."
+      - text: "It holds the row's data until the next checkpoint"
+        why: "The stub holds no data. Changes are protected by the write-ahead log, which is separate."
+
+reference:
+  roles:
+    - role: Page
+      example: 8 KB in PostgreSQL, 16 KB by default in InnoDB
+      job: "The unit the database reads, caches and writes. Every row lives in one."
+    - role: Slot array
+      example: line pointers in PostgreSQL, the cell pointer array in SQLite
+      job: "Holds the offset of each row. It grows from the front of the page."
+    - role: Row pointer
+      example: "ctid (7,3), page 7 and slot 3"
+      job: "What a PostgreSQL index entry stores. It stays valid while rows move inside the page."
+    - role: Hole
+      example: the bytes of a deleted row, or the old copy of an updated one
+      job: "Free space that new rows cannot use until the page is compacted."
+  useWhen:
+    - "Rows have different lengths and change size over time."
+    - "Other structures, such as indexes, need an address for a row that survives moves inside the page."
+    - "You explain why a table is larger than its data, or why it does not shrink after a purge."
+  avoidWhen:
+    - "Every record has the same fixed size. Then record number times size gives the offset, and a bitmap of used places is enough."
+    - "Data is written once and never changed, such as sorted files in an LSM tree. No row moves, so nothing needs repointing."
+    - "Queries read a few columns of many rows. A column layout packs those values together."
+  tradeoffs:
+    - "Each row costs a slot, 4 bytes in PostgreSQL, and each read takes one more step inside the page."
+    - "Compaction copies up to a page of bytes and needs exclusive use of the page for a moment."
+    - "The pointer is stable inside a page only. If a row moves to another page, the engine must update the indexes or leave a forwarding address."
+    - "Bigger pages hold more rows per read and waste more work when you need only one."
+  lookalikes:
+    - name: "Primary key pointer (InnoDB)"
+      how: "InnoDB secondary indexes store the row's primary key, not a page and slot. Rows can move between pages freely, and each lookup walks a second tree."
+    - name: "VACUUM FULL"
+      how: "Rewrites the whole table into a new file without dead space and takes an exclusive lock. Page compaction works inside one page and leaves the file size alone."
+    - name: "LSM compaction"
+      how: "Merges whole sorted files to drop old versions. The name is the same and the mechanism is different."
+---
+
+## [concept] Pages and the slotted layout
+
+**A database stores rows in fixed-size pages. Each page keeps a small array of slots at the front and its rows at the back, and everything outside the page refers to a row by page number and slot number.**
+
+The slot holds the row's current offset. When rows are deleted or grow, they leave holes. The database can slide the remaining rows together to join the holes, and it only has to correct the slots in that same page. An index entry that says page 7, slot 3 keeps working.
+
+<Depth level={2}>
+A <Term id="database-page">page</Term> is the unit of reading, caching and writing: 8 KB in PostgreSQL unless it was built differently, 16 KB by default in InnoDB. In a <Term id="slotted-page">slotted page</Term> the slot array grows from the front and rows are added from the back. The free gap is between them, and the page is full when they meet. Rows can have any length, and their physical order does not matter.
+</Depth>
+
+<Depth level={3}>
+In PostgreSQL the page starts with a 24-byte header. Two of its fields, `pd_lower` and `pd_upper`, mark the start and end of the gap. Each line pointer takes 4 bytes and holds an offset, a length and a few state bits. A row has its own header of 23 bytes, padded for alignment, so a table of very small rows spends more on bookkeeping than on data. SQLite uses the same design with 2-byte cell pointers kept in key order.
+</Depth>
+
+## [problem] A job store that remembers byte offsets
+
+A worker service keeps its jobs in an embedded store. Each job is a variable-length record in an 8 KB page. Three indexes, by id, by status and by due time, remember where each job starts. `Insert` appends the record after the last one and returns its byte offset.
+
+Read it once. Lookups are one jump, and nothing is wasted between records.
+
+<Depth level={2}>
+The offset has escaped from the page. Three indexes hold a copy of it, and any code that cached a lookup holds one too. The page no longer owns the position of its own records, and nothing in the code says so.
+</Depth>
+
+<Depth level={3}>
+The length prefix makes the page readable from the start, one record after the other. It also means the only way to find a record is to know its exact first byte. An offset that is wrong by a few bytes does not fail. It reads two bytes of some other record as a length and returns whatever follows.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** reclaim the space of finished jobs, so the store stops growing.
+
+Finished jobs leave holes, and new jobs only go at the end. The fix sounds small: slide the live records together. But then every record that moves has a new offset, and three indexes still hold the old ones. After one deleted job at the front of a page, almost every other entry for that page is wrong.
+
+A wrong offset is worse than an error. The reader gets old bytes, or the middle of another job.
+
+<Depth level={2}>
+You could update the indexes. For a page with 50 jobs and three indexes that is up to 150 entries, spread over other pages, and they all have to change at the same moment as the page. A reader that fetched an offset just before the move and uses it just after gets the wrong bytes. Updates have the same problem: a job whose payload grows no longer fits in its place, so it has to move as well.
+</Depth>
+
+<Depth level={3}>
+Reusing holes without moving anything is possible. Keep a list of free pieces and put a new record in one that is big enough. The space then breaks into smaller and smaller pieces, and a page with plenty of free bytes refuses a record because no single piece fits. SQLite keeps such a list inside each page (its freeblocks), and it still defragments the page when needed.
+</Depth>
+
+## [morph] Put one level of indirection in the page
+
+Drag the slider. A slot array appears at the front of the page. The index stops at the slot, and the slot points at the row.
+
+Offsets are now private to the page. `Compact` moves rows and rewrites their slots, all within one page that is already in memory and locked. The indexes are not told, because nothing they know has changed.
+
+<Depth level={2}>
+The <Term id="row-pointer">row pointer</Term> is a page number and a slot number. You can see it in PostgreSQL with `SELECT ctid, * FROM jobs`. Do not store it as an id in your own tables: an update gives the row a new version with a new `ctid`, and `VACUUM FULL` moves rows to other pages. It is an address, and the primary key is the identity.
+</Depth>
+
+<Depth level={3}>
+Our `Compact` copies the page first and then writes rows back from the end, because source and destination can overlap. A deleted slot keeps its place in the array, since removing it would renumber the slots after it. When it may be reused depends on who still points at it. In our store, the job's index entries must be removed first.
+</Depth>
+
+## [walk] Follow a job through its page
+
+Insert, lookup, delete and compaction, in the slotted page. Use the numbered buttons.
+
+<Depth level={2}>
+<Term id="page-compaction">Compaction</Term> usually happens on demand. An engine can note that a page has holes and tidy it when a write needs the room. PostgreSQL can do it while an ordinary query visits a page that is nearly full, as well as during VACUUM.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL does not update rows in place. An UPDATE writes a new version of the row with its own line pointer, and the old version stays until no transaction can see it. If the new version fits in the same page and no indexed column changed, the update is heap-only (HOT): the indexes are left alone and still point at the original slot, which leads to the newer version. When the old version is dead, that slot becomes a redirect to the live one. BRIN and other summarizing indexes do not count for this rule.
+</Depth>
+
+## [again] The same request, inside one page
+
+Finished jobs are deleted, and the page is compacted. The lookup code did not change, and neither did any index entry. The only writes were inside one page.
+
+The store stops growing because the freed space is now one gap that new jobs can use.
+
+<Depth level={2}>
+The file does not get smaller. The pages are still there with more room in them, which is called <Term id="table-bloat">bloat</Term> when there is a lot of it. In PostgreSQL, plain `VACUUM` returns only empty pages at the end of the file to the operating system. `VACUUM FULL` writes a new compact copy of the table, needs the disk space for it, and blocks all other access while it runs. A large purge followed by steady inserts needs neither, because the new rows fill the space.
+</Depth>
+
+<Depth level={3}>
+A row never spans pages in PostgreSQL, so a large value needs another home. When a row is wider than about 2 KB, <Term id="toast-storage">TOAST</Term> compresses values or cuts them into chunks in a separate table and leaves a small pointer in the row. Pages are also larger than what storage may write in one piece, so a crash can leave half a new page and half an old one. PostgreSQL logs a full image of a page on its first change after each checkpoint to repair that.
+</Depth>
+
+## [play] Fill, break and compact a page
+
+One page with seven jobs, and an index that keeps both kinds of pointer side by side. Delete a job, try to insert a bigger one, and see why it is refused.
+
+Then predict which pointers survive, compact the page, and read the index again.
+
+The playground makes two simplifications. An update reuses the row's slot, and a deleted row's index entry disappears at once, so its slot is free straight away.
+
+## [lens] Writing a page in each language
+
+You will probably never write this for production. It is still the clearest way to understand a storage engine, and all four languages can treat a block of bytes as a page. They differ in what they say about a row slice that outlives a compaction.
+
+Switch the language at the top of the page; the code and the note follow. The small helpers that read and write 2-byte numbers and slots are left out.
+
+<Depth level={2}>
+Offsets fit in 2 bytes because the page is 8,192 bytes long. That is one reason page formats have a maximum size: SQLite allows up to 65,536 bytes. Fix the byte order when you write the format. Files move between machines, and a page written in one order and read in the other gives nonsense offsets.
+</Depth>
+
+<Depth level={3}>
+A real page also carries a checksum, the log position of its last change and a format version. The log position lets recovery decide whether a change is already in the page. The version lets a newer release read pages written by an older one.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-pages-and-slotted-layout" />
+
+### Look at a real page
+
+PostgreSQL ships an extension, `pageinspect`, that shows pages as they are. It needs superuser rights, so use a local database. After `CREATE EXTENSION pageinspect`, run `SELECT lower, upper FROM page_header(get_raw_page('jobs', 0))` to see the gap, and `SELECT lp, lp_off, lp_len FROM heap_page_items(get_raw_page('jobs', 0))` to list the slots. Delete a few rows, run `VACUUM jobs`, and run both again. The offsets change and the slot numbers of the remaining rows do not.
