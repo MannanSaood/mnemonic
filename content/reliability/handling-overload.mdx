@@ -1,0 +1,582 @@
+---
+title: "Handling overload: shedding, criticality, client throttling"
+track: reliability
+group: Overload
+order: 15
+summary: A server that accepts more than it can do answers everyone too late. Refuse extra work early and cheaply, refuse the least important work first, and have clients hold back when they are refused.
+intent: However much traffic arrives, the server keeps answering as many requests as it can, and the ones that matter most are among them.
+changeRequest: Every night at 02:00 the export job floods the payments API and card payments time out until it finishes. Keep payments working while the exports run.
+languages: [go, python, typescript, rust]
+glossary: [load-shedding, goodput, request-criticality, adaptive-throttling, queueing-delay, retry-budget]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [reliability/load-balancing-policies]
+skills: [resilience, reliability]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: reliability-handling-overload
+  scenarios:
+    - try: "Predict, then press Start the exports. The server accepts everything."
+      notice: "For about four seconds it keeps up. Then every answer is late, and the whole CPU grid turns red: a server at full speed serving nobody."
+    - try: "Switch to Reject when full, then to Reject by priority."
+      notice: "Both hold the curve flat near 100. Only priorities keep all 40 payments; without them half the payments are refused along with the exports."
+    - try: "Stay on Reject by priority and choose Costly rejections."
+      notice: "Saying no now eats the CPU, and the server collapses again even though its policy is right."
+    - try: "Set the clients to Hold back when refused."
+      notice: "Most of the flood never leaves the clients, and payments return to 40 a second with no change on the server."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: clients
+      kind: client
+      before: { x: 12, y: 104, w: 110, h: 56, title: Clients, sub: payments }
+      after:  { x: 12, y: 104, w: 110, h: 56, title: Clients, sub: payments }
+    - id: context
+      kind: context
+      before: { x: 200, y: 14, w: 348, h: 242, title: Payments API, sub: accepts all }
+      after:  { x: 200, y: 104, w: 120, h: 56, title: Admission, sub: yes or no }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 14, w: 120, h: 50, title: "" }
+      after:  { x: 200, y: 14, w: 120, h: 50, title: Limits, sub: per priority }
+    - id: queue
+      kind: concrete
+      before: { x: 240, y: 56, w: 270, h: 50, title: Queue, sub: no limit }
+      after:  { x: 404, y: 30, w: 144, h: 50, title: Short queue, sub: 500 ms at most }
+    - id: workers
+      kind: concrete
+      before: { x: 240, y: 190, w: 270, h: 50, title: Workers, sub: 32 at a time }
+      after:  { x: 404, y: 190, w: 144, h: 50, title: Workers, sub: 32 at a time }
+    - id: refused
+      kind: concrete
+      appears: after
+      before: { x: 200, y: 204, w: 120, h: 50, title: "" }
+      after:  { x: 200, y: 204, w: 120, h: 50, title: Refused, sub: 503 at once }
+    - id: exports
+      kind: concrete
+      appears: change
+      before: { x: 12, y: 204, w: 110, h: 50, title: Exports, sub: a flood }
+      after:  { x: 12, y: 204, w: 110, h: 50, title: Exports, sub: refused first }
+  edges:
+    - { from: clients, to: context, label: calls }
+    - { from: context, to: strategy }
+    - { from: context, to: queue, label: admits }
+    - { from: queue, to: workers, label: feeds }
+    - { from: context, to: refused }
+    - { from: exports, to: context }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: server.go
+      source: |
+        // server.go
+        type Server struct {
+            slots chan struct{} // 32 requests worked on at once
+            api   http.Handler
+        }
+
+        func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+            s.slots <- struct{}{} // wait for a free worker
+            defer func() { <-s.slots }()
+            s.api.ServeHTTP(w, r)
+        }
+
+        func New(api http.Handler) *Server {
+            return &Server{slots: make(chan struct{}, 32), api: api}
+        }
+      roles: { clients: [7, 7], context: [7, 11], queue: [8, 8], workers: [9, 10] }
+      change:
+        - { line: 14, replace: '    return &Server{slots: make(chan struct{}, 128), api: api} // handle the rush' }
+    after:
+      file: server.go
+      source: |
+        // server.go
+        type Server struct {
+            slots   chan struct{} // 32 requests worked on at once
+            waiting atomic.Int64
+            api     http.Handler
+        }
+
+        // How long the queue may be when a request of each priority joins it.
+        var queueLimit = map[Priority]int64{Critical: 64, Normal: 32, Batch: 8}
+
+        func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+            if s.waiting.Add(1) > queueLimit[priorityOf(r)] { // looks at one header, nothing more
+                s.waiting.Add(-1)
+                refuse(w)
+                return
+            }
+            ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+            defer cancel()
+            select {
+            case s.slots <- struct{}{}: // a worker is free
+                s.waiting.Add(-1)
+                defer func() { <-s.slots }()
+                s.api.ServeHTTP(w, r)
+            case <-ctx.Done(): // waited too long, or the caller hung up
+                s.waiting.Add(-1)
+                refuse(w)
+            }
+        }
+
+        func refuse(w http.ResponseWriter) {
+            w.Header().Set("Retry-After", "5")
+            w.WriteHeader(http.StatusServiceUnavailable)
+        }
+      roles: { clients: [11, 11], context: [11, 28], strategy: [8, 9], decide: [12, 16], queue: [17, 19], workers: [20, 23], refused: [30, 33], exports: [12, 16] }
+    again:
+      file: server_test.go
+      source: |
+        // server_test.go: with exports queued to their limit, payments still get in
+        func TestExportsAreRefusedBeforePayments(t *testing.T) {
+            s := New(okHandler)
+            s.waiting.Store(8) // the queue is at the batch limit
+            for path, want := range map[string]int{
+                "/exports":  http.StatusServiceUnavailable,
+                "/payments": http.StatusOK,
+            } {
+                rec := httptest.NewRecorder()
+                s.ServeHTTP(rec, requestFor(path))
+                if rec.Code != want {
+                    t.Errorf("%s: got %d, want %d", path, rec.Code, want)
+                }
+            }
+        }
+    cost:
+      before: { text: exports run · payments time out, value: 0.95 }
+      after: { text: exports refused · payments fine, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: '`net/http` starts a goroutine for every connection and has no limit on requests in progress, so the default is "accept everything". The limit is yours to add as a handler around the others. A buffered channel makes a counting semaphore, and `select` with a context gives the wait a deadline.'
+      seenIn: 'Buffered channels as semaphores. `golang.org/x/sync/semaphore`. `golang.org/x/net/netutil.LimitListener` for connections.'
+
+  python:
+    before:
+      file: server.py
+      source: |
+        # server.py
+        app = FastAPI()
+        slots = asyncio.Semaphore(32)  # requests worked on at once
+
+
+        @app.middleware("http")
+        async def admit(request: Request, call_next) -> Response:
+            async with slots:  # wait for a free worker
+                return await call_next(request)
+      roles: { clients: [7, 7], context: [6, 9], queue: [8, 8], workers: [9, 9] }
+      change:
+        - { line: 3, replace: 'slots = asyncio.Semaphore(128)  # handle the rush' }
+    after:
+      file: server.py
+      source: |
+        # server.py
+        app = FastAPI()
+        slots = asyncio.Semaphore(32)  # requests worked on at once
+        waiting = 0
+
+        # How long the queue may be when a request of each priority joins it.
+        QUEUE_LIMIT = {Priority.CRITICAL: 64, Priority.NORMAL: 32, Priority.BATCH: 8}
+
+
+        def refuse() -> Response:
+            return Response(status_code=503, headers={"Retry-After": "5"})
+
+
+        @app.middleware("http")
+        async def admit(request: Request, call_next) -> Response:
+            global waiting
+            if waiting >= QUEUE_LIMIT[priority_of(request)]:  # looks at one header, nothing more
+                return refuse()
+            waiting += 1
+            try:
+                async with asyncio.timeout(0.5):  # waited too long: the caller has probably gone
+                    await slots.acquire()
+            except TimeoutError:
+                return refuse()
+            finally:
+                waiting -= 1
+            try:
+                return await call_next(request)
+            finally:
+                slots.release()
+      roles: { clients: [15, 15], context: [14, 30], strategy: [6, 7], decide: [17, 18], queue: [19, 26], workers: [27, 30], refused: [10, 11], exports: [17, 18] }
+    again:
+      file: test_server.py
+      source: |
+        # test_server.py: with exports queued to their limit, payments still get in
+        @pytest.mark.parametrize("path, want", [("/exports", 503), ("/payments", 200)])
+        def test_exports_are_refused_before_payments(client, monkeypatch, path, want):
+            monkeypatch.setattr(server, "waiting", 8)  # the queue is at the batch limit
+            assert client.get(path, headers=priority_header(path)).status_code == want
+    cost:
+      before: { text: exports run · payments time out, value: 0.95 }
+      after: { text: exports refused · payments fine, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'In asyncio the plain integer `waiting` is safe, because no other task runs between the check and the increment. The counter is per process: with four worker processes, each has its own queue and its own 32 slots, so size the limits per process. Uvicorn''s `--limit-concurrency` answers 503 above a limit but treats every request alike.'
+      seenIn: '`asyncio.Semaphore` and `asyncio.timeout`. Uvicorn `--limit-concurrency`. Starlette middleware.'
+
+  typescript:
+    before:
+      file: server.ts
+      source: |
+        // server.ts
+        import { Semaphore } from "async-mutex";
+
+        const slots = new Semaphore(32); // requests worked on at once
+
+        app.use(async (req, res, next) => {
+          const [, release] = await slots.acquire(); // wait for a free worker
+          res.once("close", release);
+          next();
+        });
+      roles: { clients: [6, 6], context: [6, 10], queue: [7, 7], workers: [8, 9] }
+      change:
+        - { line: 4, replace: 'const slots = new Semaphore(128); // handle the rush' }
+    after:
+      file: server.ts
+      source: |
+        // server.ts
+        import { Semaphore, withTimeout } from "async-mutex";
+
+        const slots = withTimeout(new Semaphore(32), 500); // give up after 500 ms in the queue
+        export const queue = { waiting: 0 };
+
+        // How long the queue may be when a request of each priority joins it.
+        const queueLimit: Record<Priority, number> = { critical: 64, normal: 32, batch: 8 };
+
+        const refuse = (res: Response) => res.status(503).set("Retry-After", "5").end();
+
+        app.use(async (req, res, next) => {
+          if (queue.waiting >= queueLimit[priorityOf(req)]) { // looks at one header, nothing more
+            return refuse(res);
+          }
+          queue.waiting++;
+          let release: () => void;
+          try {
+            [, release] = await slots.acquire();
+          } catch {
+            return refuse(res); // waited too long: the caller has probably gone
+          } finally {
+            queue.waiting--;
+          }
+          if (res.destroyed) return release(); // the caller hung up while it waited
+          res.once("close", release);
+          next();
+        });
+      roles: { clients: [12, 12], context: [12, 28], strategy: [7, 8], decide: [13, 15], queue: [16, 24], workers: [25, 27], refused: [10, 10], exports: [13, 15] }
+    again:
+      file: server.test.ts
+      source: |
+        // server.test.ts: with exports queued to their limit, payments still get in
+        for (const [path, want] of [["/exports", 503], ["/payments", 200]] as const) {
+          test(`${path} answers ${want}`, async () => {
+            queue.waiting = 8; // the queue is at the batch limit
+            const res = await request(app).get(path).set(priorityHeader(path));
+            assert.equal(res.status, want);
+          });
+        }
+    cost:
+      before: { text: exports run · payments time out, value: 0.95 }
+      after: { text: exports refused · payments fine, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'Node accepts connections as fast as the event loop turns, so an overloaded process keeps saying yes. The limit has to run before body parsing and authentication, which means registering it as the first middleware. If your handlers are CPU-heavy, watch event-loop delay as well: a blocked loop cannot even send the 503.'
+      seenIn: '`async-mutex` (`Semaphore`, `withTimeout`). `@fastify/under-pressure`. `perf_hooks.monitorEventLoopDelay`.'
+
+  rust:
+    before:
+      file: server.rs
+      source: |
+        // server.rs
+        pub struct Gate {
+            slots: Semaphore, // 32 requests worked on at once
+        }
+
+        impl Gate {
+            pub fn new() -> Self {
+                Gate { slots: Semaphore::new(32) }
+            }
+        }
+
+        pub async fn admit(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+            let _slot = gate.slots.acquire().await.unwrap(); // wait for a free worker
+            next.run(req).await
+        }
+      roles: { clients: [12, 12], context: [12, 15], queue: [13, 13], workers: [14, 14] }
+      change:
+        - { line: 8, replace: '        Gate { slots: Semaphore::new(128) } // handle the rush' }
+    after:
+      file: server.rs
+      source: |
+        // server.rs
+        pub struct Gate {
+            slots: Semaphore, // 32 requests worked on at once
+            waiting: AtomicUsize,
+        }
+
+        /// How long the queue may be when a request of each priority joins it.
+        fn queue_limit(p: Priority) -> usize {
+            match p { Priority::Critical => 64, Priority::Normal => 32, Priority::Batch => 8 }
+        }
+
+        /// Counts one waiting request, and uncounts it when dropped.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+        }
+
+        fn refuse() -> Response {
+            (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response()
+        }
+
+        pub async fn admit(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+            let ahead = gate.waiting.fetch_add(1, Ordering::Relaxed);
+            let waiting = Waiting(&gate.waiting);
+            if ahead >= queue_limit(priority_of(&req)) { // looks at one header, nothing more
+                return refuse();
+            }
+            let slot = timeout(Duration::from_millis(500), gate.slots.acquire()).await;
+            drop(waiting);
+            let Ok(Ok(_slot)) = slot else { return refuse() }; // waited too long
+            next.run(req).await
+        }
+      roles: { clients: [22, 22], context: [22, 32], strategy: [7, 10], decide: [23, 27], queue: [28, 30], workers: [30, 31], refused: [18, 20], exports: [25, 27] }
+    again:
+      file: tests/server.rs
+      source: |
+        // with exports queued to their limit, payments still get in
+        #[tokio::test]
+        async fn exports_are_refused_before_payments() {
+            for (path, want) in [("/exports", 503), ("/payments", 200)] {
+                let app = app_with_waiting(8); // the queue is at the batch limit
+                let res = app.oneshot(request_for(path)).await.unwrap();
+                assert_eq!(res.status().as_u16(), want, "{path}");
+            }
+        }
+    cost:
+      before: { text: exports run · payments time out, value: 0.95 }
+      after: { text: exports refused · payments fine, value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'When a caller hangs up, the server can drop the handler''s future at any `.await`. A plain decrement after the wait would then never run and the count would leak upwards until everything is refused. The `Waiting` guard decrements in `Drop`, which runs either way. Tower ships the simple version as layers, `ConcurrencyLimitLayer` and `LoadShedLayer`, without priorities.'
+      seenIn: '`tokio::sync::Semaphore`. `tower::load_shed::LoadShedLayer`. `tower::limit::ConcurrencyLimitLayer`. `axum::middleware::from_fn_with_state`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: An export request arrives in the middle of the flood. Admission reads its priority from one header, before any parsing or database work.
+    nodes: [exports, context, strategy]
+    edges: [exports>context, context>strategy]
+    role: strategy
+  - text: Eight requests are already waiting, which is the batch limit. The export gets a 503 with Retry-After, at almost no cost.
+    nodes: [context, refused]
+    edges: [context>refused]
+    role: decide
+  - text: A card payment arrives next. Its limit is 64, so it joins the same queue with only a few requests ahead of it.
+    nodes: [clients, context, queue]
+    edges: [clients>context, context>queue]
+    role: queue
+  - text: A worker frees up and the payment runs. If it had waited longer than 500 ms it would have been refused too, because a very late answer is wasted work.
+    nodes: [queue, workers]
+    edges: [queue>workers]
+    role: workers
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A server can do 100 requests a second and 200 arrive, second after second. Why does refusing half of them help?
+    options:
+      - text: The queue stays short, so the requests it accepts are answered before their callers give up.
+        correct: true
+        why: Right. Without refusals the queue grows every second until every answer is late, and then the server works flat out for nobody.
+      - text: Refused requests make the server faster.
+        why: The server's speed is the same. What changes is whether its work still has someone waiting for it.
+      - text: The refused clients will not try again.
+        why: Many will. Refusing helps because of the short queue, and clients need their own limits on retries.
+  engineer:
+    question: Your API sheds load when its queue is full. During a batch job, half the card payments are refused. What is the best next step?
+    options:
+      - text: Label requests by priority and let batch traffic use only a small part of the queue.
+        correct: true
+        why: Right. The total was already under control. What was missing is a decision about which requests to refuse first.
+      - text: Make the queue ten times longer so that payments fit.
+        why: Then everyone waits ten times longer, payments included, and callers start timing out.
+      - text: Stop shedding while payments are arriving.
+        why: That brings back the overload that shedding prevents, and payments time out along with everything else.
+  deep:
+    question: A server refuses by priority, yet it collapses at three times its capacity. Profiles show most CPU in authentication and request logging. What is happening?
+    options:
+      - text: It does that work before it refuses, so refusals cost enough to use up the CPU by themselves.
+        correct: true
+        why: Right. If a refusal costs half a served request, two refusals cost as much as one answer. Decide before the expensive steps, and have clients throttle themselves.
+      - text: The priority limits are too low.
+        why: Lower or higher limits change who is refused. They do not change what each refusal costs.
+      - text: The queue is too short.
+        why: A longer queue would add waiting. The profile says the time goes on requests that are refused.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Admission control
+      example: the first middleware
+      job: Decides yes or no before any expensive work starts.
+    - role: Priority limits
+      example: "critical 64, normal 32, batch 8"
+      job: Say how full the queue may be for each class of request, so the least important class is refused first.
+    - role: Bounded queue
+      example: 500 ms at most
+      job: Absorbs short bursts and gives up on requests that waited too long.
+    - role: Client throttling
+      example: accepts and requests over the last two minutes
+      job: Stops refused traffic at the source, where it costs the server nothing.
+  useWhen:
+    - Any server that can receive more than it can do, especially one shared by user traffic and batch jobs.
+    - Traffic you do not control, such as public APIs and partner integrations.
+    - Internal clients that can wait, retry later or run at night.
+  avoidWhen:
+    - The caller cannot be refused at all, such as a queue consumer. Slow the producer down or let the backlog wait in the broker.
+    - You only need fairness between customers under normal load. That is a quota or a rate limit.
+    - The bottleneck is further down. Shed at the component that is short of capacity, using its own signals.
+  tradeoffs:
+    - Refusals hide a capacity problem. Count them by priority and alert when anything above batch is refused.
+    - Everybody believes their traffic is critical. Set priority from who the client is, near the edge, and review it.
+    - Fixed limits age as request costs change. Limits based on CPU or on requests in progress age better than limits in requests per second.
+    - Fast refusals make average latency look excellent. Measure the latency of served requests separately.
+  lookalikes:
+    - name: Rate limiting
+      how: Caps each client whether or not the server is busy. Load shedding looks at the server and acts only when it is full.
+    - name: Backpressure
+      how: Makes the sender wait. Shedding says no at once, for callers that cannot or should not wait.
+    - name: Circuit breaker
+      how: The caller stops calling a failing dependency altogether. Adaptive throttling keeps sending a share, so it notices recovery by itself.
+---
+
+## [concept] Handling overload
+
+**A server past its capacity has to disappoint someone. If it accepts everything, the queue grows until every answer is late and it disappoints everyone. <Term id="load-shedding">Load shedding</Term> refuses the extra work early, so the work it accepts still finishes in time.**
+
+The number to protect is <Term id="goodput">goodput</Term>: answers that arrive while someone is still waiting for them. A healthy server's goodput rises with traffic, reaches capacity and stays there, however much more arrives.
+
+<Depth level={2}>
+Three ideas work together. Refuse early, before parsing or queries. Refuse by <Term id="request-criticality">criticality</Term>, so exports go before card payments. And use <Term id="adaptive-throttling">adaptive client throttling</Term>, so clients that keep being refused stop sending.
+</Depth>
+
+<Depth level={3}>
+The SRE book describes four criticality classes: `CRITICAL_PLUS`, `CRITICAL` (the default for production jobs), `SHEDDABLE_PLUS` (the default for batch jobs) and `SHEDDABLE`. A request passes its class on to the calls it causes, so one label set near the edge holds all the way down.
+</Depth>
+
+## [problem] A payments API that never says no
+
+The payments API works on 32 requests at once, which is what its database can take. When all 32 are busy, new requests wait for a free worker. Card payments, merchant dashboards and nightly exports all come in through the same door.
+
+<Depth level={2}>
+The limit of 32 is good. The problem is the wait in front of it, which has no limit on length or time. Nothing in the code says that a payment matters more than an export.
+</Depth>
+
+<Depth level={3}>
+Callers have timeouts, but the server does not know when they expire. A request whose caller left ten seconds ago still gets a worker, a database query and a carefully built response.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** every night at 02:00 the export job floods the payments API and card payments time out until it finishes. Keep payments working while the exports run.
+
+The marked line is the usual first try: more workers. The database behind them is no faster, so 128 requests now share the capacity that 32 had. Each one takes longer, the queue still grows, and payments still time out.
+
+<Depth level={2}>
+Work out how fast it goes wrong. At 200 requests a second and a capacity of 100, the queue grows by 100 each second. After two seconds a new request has 200 ahead of it, which is two seconds of waiting. If callers give up after two seconds, every answer from then on is wasted.
+</Depth>
+
+<Depth level={3}>
+The excess does not need to be large. At 20% over capacity the same thing happens, only slower: the <Term id="queueing-delay">queueing delay</Term> grows by a fifth of a second every second, so a two-second timeout is reached after about ten seconds. Any sustained excess ends in the same place.
+</Depth>
+
+## [morph] Decide at the door
+
+Drag the slider. The endless wait becomes an admission check: each priority may only join while the queue is shorter than its limit, and nobody waits longer than 500 ms.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Take the priority from something you trust, such as the authenticated client or a header set at your own edge. Treat a request with no label as normal. If a caller can mark its own traffic critical, sooner or later it will.
+</Depth>
+
+<Depth level={3}>
+Requests per second is a poor measure of capacity, because one export may cost as much as fifty balance lookups and the ratio changes with every release. Requests in progress and CPU use follow the real cost. That is why the limit here counts waiting requests and not a rate.
+</Depth>
+
+## [walk] Follow an export and a payment through the flood
+
+Two requests arrive at the same busy moment, and the server treats them differently. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`waiting` is incremented before the check, so two requests arriving together cannot both take the last place. `r.Context()` ends when the client disconnects, so a request whose caller left stops waiting at once.</Lang>
+<Lang only="python">`asyncio.timeout` cancels the `acquire` and turns that cancellation into `TimeoutError`. The `finally` also runs when the whole request is cancelled, so `waiting` always comes back down.</Lang>
+<Lang only="typescript">`withTimeout` makes `acquire` reject after 500 ms. The slot is released on the response's `close` event, which fires both after a normal finish and when the client disconnects.</Lang>
+<Lang only="rust">`ahead` is the count before this request joined, so the comparison is exact even when many requests arrive together. `_slot` holds the permit until the function returns or its future is dropped.</Lang>
+</Depth>
+
+## [again] The same flood again
+
+The next night the same export job arrives. Eight exports wait at a time, the rest get a 503 at once, and payments see a short queue. The export job reads Retry-After, slows down, and finishes later in the night. The test fills the queue to the batch limit and checks that an export is refused while a payment goes through.
+
+<Depth level={2}>
+Two kinds of traffic need special care. Health checks must be answered even under overload, or the load balancer removes the server and moves its load to the others, which is how [a cascade](/reliability/cascading-failures/) begins. And retries need a <Term id="retry-budget">budget</Term>, or each refusal returns as another request.
+</Depth>
+
+<Depth level={3}>
+Refusing is cheap, but it is not free. The connection, the TLS records, the header parsing and the response all cost CPU. Send enough traffic and refusals alone will fill the server. Past that point only the clients, or a proxy in front, can help.
+</Depth>
+
+## [play] Push one server past its limit
+
+One server that can do 100 requests a second, and an export job you control. Watch where each second of CPU goes, then change how the server says no.
+
+## [lens] How each language does it
+
+Servers in all four languages accept work without a limit unless you add one, because waiting is cheap for them. The check itself is a counter and a comparison. The differences are in what happens to a waiting request when its caller leaves.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Put the check before authentication and body parsing in the middleware order. Many frameworks make it easy to add it last, where it saves the least.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-handling-overload" />
+
+### Client-side adaptive throttling
+
+Each client counts, over the last two minutes, the requests it wanted to send and the ones the backend accepted. It refuses a new request locally with this probability:
+
+```text
+max(0, (requests - K * accepts) / (requests + 1))
+```
+
+| Last two minutes | K | Refused locally |
+|---|---|---|
+| 100 requests, 100 accepted | 2 | 0% |
+| 100 requests, 40 accepted | 2 | about 20% |
+| 100 requests, 10 accepted | 2 | about 79% |
+| 100 requests, 40 accepted | 1.1 | about 55% |
+
+The SRE book generally prefers K = 2. It lets more requests through than the backend will accept, which costs some refusals, and in return the client notices quickly when the backend recovers.
