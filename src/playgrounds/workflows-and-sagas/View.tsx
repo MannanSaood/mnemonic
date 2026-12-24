@@ -306,5 +306,6 @@ button.sg-svc { cursor: pointer; }
 .sg-table td.bad { color: var(--pain); font-weight: 600; }
 .sg-ch { margin: 0; padding-left: 1.2em; display: grid; gap: 4px; font-size: .95rem; }
 .sg-ch li.done { color: var(--good); }
+@media (max-width: 420px) { .sg-table { font-size: .82rem; } .sg-table td, .sg-table th { padding-inline: 4px; } }
 @media (prefers-reduced-motion: reduce) { .sg-svc { transition: none; } .sg-msg.fresh { animation: none; } }
 `;

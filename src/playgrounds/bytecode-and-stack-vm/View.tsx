@@ -195,6 +195,7 @@ export default function BytecodePlayground() {
         .vm-compare td:first-child { color: var(--ink-2); }
         .vm-goals { list-style: none !important; padding-left: 0 !important; }
         .vm-goals li.done { color: var(--good); }
+        @media (max-width: 420px) { .vm-code { font-size: .68rem; } .vm-code td { padding: 2px; } }
         @media (prefers-reduced-motion: reduce) { .vm-row { transition: none; } .vm-cell.fresh { animation: none; } }
       `}</style>
     </PgFrame>

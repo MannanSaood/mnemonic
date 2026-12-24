@@ -213,6 +213,6 @@ const CSS = `
 .mc-fig .k.you::before { border-color: var(--accent); }
 .mc-fig .k.patch::before { border-color: var(--pain); border-top-style: dashed; }
 .mc-fig .k.central::before { border-color: var(--good); border-top-style: dashed; }
-@media (max-width: 420px) { .mc-map { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 420px) { .mc-map { grid-template-columns: repeat(2, minmax(0, 1fr)); } .mc-mod { overflow-wrap: anywhere; } }
 @media (prefers-reduced-motion: reduce) { .mc-mod { transition: none; } }
 `;
