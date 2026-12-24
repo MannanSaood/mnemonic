@@ -1,0 +1,487 @@
+---
+title: Service granularity and decomposing a monolith
+track: software-architecture
+group: Boundaries
+order: 11
+summary: Split a service where its parts scale, change or fail differently. Keep together what shares a transaction, calls each other all the time or changes together. One service per noun ignores both and gives you a distributed monolith.
+intent: Cut a system where the forces say so, so that each service can be released, scaled and broken on its own.
+changeRequest: Customers can choose gift wrap for each line of an order.
+languages: [go, python, typescript, rust]
+glossary: [service-granularity, granularity-disintegrator, granularity-integrator, distributed-monolith, entity-service, modular-monolith, saga]
+
+prerequisites: [software-architecture/what-is-architecture, design-patterns/coupling-and-cohesion]
+skills: [architecture, microservices, distributed-systems]
+depths: [overview, engineer, deep]
+
+playground:
+  model: software-architecture-service-granularity-and-decomposition
+  scenarios:
+    - try: "Answer the prediction, then press One per noun."
+      notice: "Placing an order goes from 104 ms to 208 ms, an order can be saved without its stock, and gift wrap needs three releases. All three reasons to keep together are now missed."
+    - try: "Press One service again, then move Search to a new service."
+      notice: "Memory falls by almost half, because Search no longer drags the other features into every copy. Three targets are still missed, because Images crashes next to Orders."
+    - try: "Move Images to a service of its own."
+      notice: "All six targets are met with three services. Each cut follows a force, 24 cores of search and a crash that must not reach checkout."
+    - try: "Now move Payments out, and then Stock."
+      notice: "Payments may sit on either side, 104 ms or 112 ms. Stock may not. Moving it costs the transaction, six calls per order and a second release for gift wrap."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 112, h: 48, title: Checkout, sub: 6 lines }
+      after:  { x: 12, y: 24, w: 112, h: 48, title: Checkout, sub: 6 lines }
+    - id: context
+      kind: context
+      before: { x: 146, y: 14, w: 200, h: 242, title: orders, sub: a call per line }
+      after:  { x: 172, y: 24, w: 146, h: 48, title: orders, sub: one transaction }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 172, y: 152, w: 146, h: 48, title: outbox, sub: order placed }
+      after:  { x: 172, y: 152, w: 146, h: 48, title: outbox, sub: order placed }
+    - id: pricing
+      kind: concrete
+      before: { x: 376, y: 14, w: 172, h: 46, title: Pricing, sub: service · database }
+      after:  { x: 376, y: 14, w: 172, h: 44, title: Pricing, sub: package in orders }
+    - id: stock
+      kind: concrete
+      before: { x: 376, y: 80, w: 172, h: 46, title: Stock, sub: service · database }
+      after:  { x: 376, y: 78, w: 172, h: 44, title: Stock, sub: package in orders }
+    - id: search
+      kind: concrete
+      before: { x: 376, y: 146, w: 172, h: 46, title: Search, sub: service · index }
+      after:  { x: 376, y: 154, w: 172, h: 44, title: Search, sub: service · scales alone }
+    - id: images
+      kind: concrete
+      before: { x: 376, y: 210, w: 172, h: 46, title: Images, sub: service · files }
+      after:  { x: 376, y: 214, w: 172, h: 44, title: Images, sub: service · may crash }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: pricing }
+    - { from: context, to: stock }
+    - { from: context, to: strategy }
+    - { from: strategy, to: search }
+
+code:
+  go:
+    before:
+      file: orders/place.go
+      source: |
+        // orders/place.go: the orders service, calling the pricing and stock services
+        func (s *Server) PlaceOrder(ctx context.Context, o Order) error {
+            for i, l := range o.Lines {
+                cents, err := s.pricing.Get(ctx, l.SKU) // a network call per line
+                if err != nil {
+                    return err
+                }
+                o.Lines[i].Cents = cents * int64(l.Qty)
+                if err := s.stock.Reserve(ctx, o.ID, l.SKU, l.Qty); err != nil {
+                    return err // the lines before this one stay reserved
+                }
+            }
+            return s.db.InsertOrder(ctx, o)
+        }
+      roles: { client: [2, 2], context: [1, 14], pricing: [4, 8], stock: [9, 11], search: [1, 14], images: [1, 14] }
+      change:
+        - { line: 4, replace: '        cents, err := s.pricing.Get(ctx, l.SKU, l.GiftWrap) // pricing must be released first' }
+        - { line: 9, replace: '        if err := s.stock.Reserve(ctx, o.ID, l.SKU, l.Qty, l.GiftWrap); err != nil { // and stock, for the paper' }
+    after:
+      file: orders/place.go
+      source: |
+        // orders/place.go: pricing and stock are packages here, on the same database
+        func (s *Server) PlaceOrder(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+
+            if err := pricing.Price(ctx, tx, o.Lines); err != nil { // one query for all lines
+                return err
+            }
+            if err := stock.Reserve(ctx, tx, o.Lines); err != nil {
+                return err // rolls back, so nothing stays reserved
+            }
+            if err := insertOrder(ctx, tx, o); err != nil {
+                return err
+            }
+            // search and images are other services: they hear about it afterwards
+            if err := outbox.Add(ctx, tx, OrderPlaced{ID: o.ID, Lines: o.Lines}); err != nil {
+                return err
+            }
+            return tx.Commit()
+        }
+      roles: { client: [2, 2], context: [3, 7], pricing: [9, 11], stock: [12, 14], strategy: [18, 22], search: [18, 21], images: [18, 21] }
+    again:
+      file: pricing/price.go
+      source: |
+        // pricing/price.go: gift wrap is one more field on the line
+        func Price(ctx context.Context, tx *sql.Tx, lines []Line) error {
+            unit, err := unitPrices(ctx, tx, lines)
+            if err != nil {
+                return err
+            }
+            for i, l := range lines {
+                lines[i].Cents = unit[l.SKU] * int64(l.Qty)
+                if l.GiftWrap {
+                    lines[i].Cents += wrapCents
+                }
+            }
+            return nil
+        }
+    cost:
+      before: { text: 3 services · 3 releases in order, value: 0.85 }
+      after: { text: 3 packages · 1 release, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Packages first
+      note: 'A Go package gives you most of a service boundary without the network. Unexported names stay inside, and an import cycle does not compile. Put each part under `internal/` and pass it a `*sql.Tx`. If it has to become a service later, the exported functions are the list of calls to replace.'
+      seenIn: '`internal/` packages in one module. Several `main` packages under `cmd/` that build separate binaries from one repo, one for search, one for images. `pprof` and per-package benchmarks to find the part that needs its own machines.'
+
+  python:
+    before:
+      file: orders/place.py
+      source: |
+        # orders/place.py: the orders service, calling the pricing and stock services
+        async def place_order(svc: Services, db: OrderStore, o: Order) -> None:
+            for line in o.lines:
+                cents = await svc.pricing.get(line.sku)  # a network call per line
+                line.cents = cents * line.qty
+                await svc.stock.reserve(o.id, line.sku, line.qty)  # if it raises, earlier lines stay reserved
+            await db.insert_order(o)
+      roles: { client: [2, 2], context: [1, 7], pricing: [4, 5], stock: [6, 6], search: [1, 7], images: [1, 7] }
+      change:
+        - { line: 4, replace: '        cents = await svc.pricing.get(line.sku, line.gift_wrap)  # pricing must be released first' }
+        - { line: 6, replace: '        await svc.stock.reserve(o.id, line.sku, line.qty, line.gift_wrap)  # and stock, for the paper' }
+    after:
+      file: orders/place.py
+      source: |
+        # orders/place.py: pricing and stock are packages here, on the same database
+        async def place_order(conn: AsyncConnection, o: Order) -> None:
+            async with conn.transaction():
+                await pricing.price(conn, o.lines)  # one query for all lines
+                await stock.reserve(conn, o.lines)  # if it raises, nothing stays reserved
+                await insert_order(conn, o)
+                # search and images are other services: they hear about it afterwards
+                await outbox.add(conn, OrderPlaced(o.id, o.lines))
+      roles: { client: [2, 2], context: [3, 3], pricing: [4, 4], stock: [5, 5], strategy: [7, 8], search: [7, 8], images: [7, 8] }
+    again:
+      file: pricing/price.py
+      source: |
+        # pricing/price.py: gift wrap is one more field on the line
+        async def price(conn: AsyncConnection, lines: list[Line]) -> None:
+            unit = await unit_prices(conn, {line.sku for line in lines})
+            for line in lines:
+                line.cents = unit[line.sku] * line.qty
+                if line.gift_wrap:
+                    line.cents += WRAP_CENTS
+    cost:
+      before: { text: 3 services · 3 releases in order, value: 0.85 }
+      after: { text: 3 packages · 1 release, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Packages first
+      note: 'Nothing stops one Python package from reaching into another, so the seams inside a monolith need a linter to survive. A frequent good reason to split is that one part needs different dependencies or hardware, such as an image or machine-learning library that makes every worker start slowly and use more memory.'
+      seenIn: 'Django apps as modules of one project, with `import-linter` contracts between them. Celery workers on separate queues, which give image work its own processes without a separate service.'
+
+  typescript:
+    before:
+      file: orders/placeOrder.ts
+      source: |
+        // orders/placeOrder.ts: the orders service, calling the pricing and stock services
+        export async function placeOrder(svc: Services, db: OrderStore, o: Order): Promise<void> {
+          for (const line of o.lines) {
+            const cents = await svc.pricing.get(line.sku); // a network call per line
+            line.cents = cents * line.qty;
+            await svc.stock.reserve(o.id, line.sku, line.qty); // if it throws, earlier lines stay reserved
+          }
+          await db.insertOrder(o);
+        }
+      roles: { client: [2, 2], context: [1, 9], pricing: [4, 5], stock: [6, 6], search: [1, 9], images: [1, 9] }
+      change:
+        - { line: 4, replace: '    const cents = await svc.pricing.get(line.sku, line.giftWrap); // pricing must be released first' }
+        - { line: 6, replace: '    await svc.stock.reserve(o.id, line.sku, line.qty, line.giftWrap); // and stock, for the paper' }
+    after:
+      file: orders/placeOrder.ts
+      source: |
+        // orders/placeOrder.ts: pricing and stock are modules here, on the same database
+        export async function placeOrder(db: Pool, o: Order): Promise<void> {
+          await inTransaction(db, async (tx) => {
+            await pricing.price(tx, o.lines); // one query for all lines
+            await stock.reserve(tx, o.lines); // if it throws, nothing stays reserved
+            await insertOrder(tx, o);
+            // search and images are other services: they hear about it afterwards
+            await outbox.add(tx, { type: "OrderPlaced", id: o.id, lines: o.lines });
+          });
+        }
+      roles: { client: [2, 2], context: [3, 3], pricing: [4, 4], stock: [5, 5], strategy: [7, 8], search: [7, 8], images: [7, 8] }
+    again:
+      file: pricing/price.ts
+      source: |
+        // pricing/price.ts: gift wrap is one more field on the line
+        export async function price(tx: PoolClient, lines: Line[]): Promise<void> {
+          const unit = await unitPrices(tx, lines.map((l) => l.sku));
+          for (const line of lines) {
+            const cents = unit.get(line.sku);
+            if (cents === undefined) throw new UnknownSku(line.sku);
+            line.cents = cents * line.qty + (line.giftWrap ? WRAP_CENTS : 0);
+          }
+        }
+    cost:
+      before: { text: 3 services · 3 releases in order, value: 0.85 }
+      after: { text: 3 packages · 1 release, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Packages first
+      note: 'Node runs your JavaScript on one thread, so work that keeps the CPU busy delays every other request in the process. That makes image resizing a strong candidate for its own process, whatever the domain model says. Everything else can be a workspace package until a measurement says it should not.'
+      seenIn: 'NestJS modules and npm workspaces as seams inside one deployable. `worker_threads` or a queue consumer for CPU-heavy work, a smaller step than a new service.'
+
+  rust:
+    before:
+      file: orders/src/place.rs
+      source: |
+        // orders/src/place.rs: the orders service, calling the pricing and stock services
+        pub async fn place_order(svc: &Services, db: &OrderStore, mut o: Order) -> Result<(), PlaceError> {
+            for line in &mut o.lines {
+                let cents = svc.pricing.get(&line.sku).await?; // a network call per line
+                line.cents = cents * line.qty;
+                svc.stock.reserve(&o.id, &line.sku, line.qty).await?; // on Err, earlier lines stay reserved
+            }
+            db.insert_order(&o).await
+        }
+      roles: { client: [2, 2], context: [1, 9], pricing: [4, 5], stock: [6, 6], search: [1, 9], images: [1, 9] }
+      change:
+        - { line: 4, replace: '        let cents = svc.pricing.get(&line.sku, line.gift_wrap).await?; // pricing must be released first' }
+        - { line: 6, replace: '        svc.stock.reserve(&o.id, &line.sku, line.qty, line.gift_wrap).await?; // and stock, for the paper' }
+    after:
+      file: orders/src/place.rs
+      source: |
+        // orders/src/place.rs: pricing and stock are crates here, on the same database
+        pub async fn place_order(db: &PgPool, mut o: Order) -> Result<(), PlaceError> {
+            let mut tx = db.begin().await?;
+            pricing::price(&mut tx, &mut o.lines).await?; // one query for all lines
+            stock::reserve(&mut tx, &o.lines).await?; // on Err the transaction is dropped: nothing stays reserved
+            insert_order(&mut tx, &o).await?;
+            // search and images are other services: they hear about it afterwards
+            outbox::add(&mut tx, &OrderPlaced::from(&o)).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+      roles: { client: [2, 2], context: [3, 3], pricing: [4, 4], stock: [5, 5], strategy: [7, 8], search: [7, 8], images: [7, 8] }
+    again:
+      file: pricing/src/lib.rs
+      source: |
+        // pricing/src/lib.rs: gift wrap is one more field on the line
+        pub async fn price(tx: &mut PgConnection, lines: &mut [Line]) -> Result<(), PriceError> {
+            let unit = unit_prices(tx, lines).await?;
+            for line in lines {
+                let cents = *unit.get(&line.sku).ok_or_else(|| PriceError::UnknownSku(line.sku.clone()))?;
+                line.cents = cents * line.qty + if line.gift_wrap { WRAP_CENTS } else { 0 };
+            }
+            Ok(())
+        }
+    cost:
+      before: { text: 3 services · 3 releases in order, value: 0.85 }
+      after: { text: 3 packages · 1 release, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Crates first
+      note: 'A workspace crate is a strong seam. Its public items are its whole interface, and crates cannot depend on each other in a circle. Memory use is low enough that "it needs too much memory next to the rest" is a rarer reason to split than in other languages. CPU-heavy work and separate release rates remain.'
+      seenIn: 'Cargo workspaces with several binary crates that share library crates. `tokio::task::spawn_blocking` for CPU-heavy work such as resizing, before it gets a process of its own.'
+
+walk:
+  - text: Checkout sends one order with six lines. It makes one call, to one service.
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: Pricing is a package in the same process. It reads the prices of all six lines with one query.
+    nodes: [context, pricing]
+    edges: [context>pricing]
+    role: pricing
+  - text: Stock is reserved in the same transaction as the order. If the last line is sold out, the first five are released by the rollback.
+    nodes: [context, stock]
+    edges: [context>stock]
+    role: stock
+  - text: The commit saves the order and a note that it was placed. Checkout has its answer, and only one service had to be up.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: strategy
+  - text: Search hears about the order a moment later and updates its index. It runs on its own machines, and so does Images. If either crashes, orders still go through.
+    nodes: [strategy, search, images]
+    edges: [strategy>search]
+    role: search
+
+checks:
+  overview:
+    question: Which of these is a good reason to give a feature a service of its own?
+    options:
+      - text: It needs twelve times the processors of everything around it, and it changes every day.
+        correct: true
+        why: Right. Different scaling and a different rate of change are forces. A cut there removes a cost you are paying.
+      - text: It has its own table and its own noun in the domain.
+        why: That makes it a good module. It does not say that anything improves when a network goes in between.
+      - text: Its code has grown past a thousand lines.
+        why: Size is a reason to look inside and organise. A package does that without a network.
+  engineer:
+    question: Orders calls Stock once per order line and must never save an order without reserving the goods. The team wants Stock as its own service. What do you say?
+    options:
+      - text: Keep them together. They share a transaction and talk on every line, so the split costs both and needs a saga in return.
+        correct: true
+        why: Right. Two reasons to keep them together, and no reason to split was given. If one turns up, weigh it against the saga.
+      - text: Split them and use a distributed transaction, so that nothing is lost.
+        why: Two-phase commit keeps it atomic and ties both services together at every order. They then wait for each other and fail together.
+      - text: Split them, and add retries for the failures.
+        why: Retries help with lost calls. They do not release what was reserved for an order that was never saved.
+  deep:
+    question: Eight services are each released by their own team, yet most features need five of them released in a fixed order. What is wrong, and what do you look at first?
+    options:
+      - text: It is a distributed monolith. Look at which services change together in the history, and merge along those lines.
+        correct: true
+        why: Right. The change history shows where the real borders are. Services that always change together are one service with a network inside.
+      - text: The release tooling is too weak. Build a pipeline that releases the five in the right order.
+        why: That makes the coupling comfortable. The services still cannot change alone.
+      - text: The services are too big. Split them until each feature touches one.
+        why: Smaller pieces along the same lines spread a feature over more of them.
+
+reference:
+  roles:
+    - role: Reasons to split
+      example: Search needs 24 cores, Images crashes
+      job: Different scaling, change rate, failures, access rights, or a loose collection of unrelated functions.
+    - role: Reasons to keep together
+      example: Orders and Stock share a transaction
+      job: One transaction, chatty calls, shared business code, or tables that belong together.
+    - role: Module
+      example: pricing, stock
+      job: A part with its own code and interface inside one service. The usual answer when no force asks for a split.
+    - role: Service
+      example: search, images
+      job: A part that earns its network. It is released, scaled and broken on its own.
+  useWhen:
+    - Someone proposes a new service, or a merge of two.
+    - A feature needs releases of several services in a fixed order.
+    - One part of a system decides the size, the release dates or the outages of the rest.
+  avoidWhen:
+    - The product is new and its borders still move. Moving a function between modules takes minutes, and moving it between services takes weeks.
+    - The reason is that small services are considered better. Name the force, or leave it.
+  tradeoffs:
+    - Each split buys independence in one respect and pays with a network call, a new way to fail and one more thing to operate.
+    - Each merge buys a transaction and a simple call, and ties scaling, releases and failures together.
+    - The forces change. A cut that was wrong for one team can be right for five.
+  lookalikes:
+    - name: Bounded context
+      how: A border in the language of the business, where a word keeps one meaning. A good limit for how large a service should get. It says little about how small.
+    - name: Modular monolith
+      how: The same modules without the network. Often the right place to stop, and always a good place to start.
+    - name: Component principles
+      how: The same forces for packages. Read them first, since a package in the wrong place is much cheaper than a service in the wrong place.
+---
+
+## [concept] Forces decide the size
+
+**There are reasons to split a service and reasons to keep it whole, and they pull against each other. Split where parts scale, change or fail differently. Keep together what shares a transaction, talks all the time or changes together.**
+
+The easy way to find services is to list the nouns, such as order, product, price and stock, and make one of each. The result looks tidy. Then a customer places an order, and that one request needs all of them. They have to be up together, and soon they have to be released together. That is a <Term id="distributed-monolith">distributed monolith</Term>. It has the ties of a monolith and the failures of a network.
+
+<Depth level={2}>
+The book *Software Architecture: The Hard Parts* names the two sides. <Term id="granularity-disintegrator">Disintegrators</Term> argue for a split. They are scope, change rate, scaling, fault tolerance, security and extensibility. <Term id="granularity-integrator">Integrators</Term> argue against it. They are transactions, workflow, shared code and data relationships. For each proposed cut, write down both lists. A cut with nothing on the first list has no reason to exist.
+</Depth>
+
+<Depth level={3}>
+Michael Nygard calls services built around nouns <Term id="entity-service">entity services</Term>, and describes them as an antipattern. Most requests activate most of them, so the availability of the whole depends on each one. One alternative he gives is to cut along the life cycle of a thing, so a loan application moves from one service to the next as its state changes, and each service does its whole step.
+</Depth>
+
+## [problem] One service per noun
+
+An online shop moved from one application to services. Orders, prices, stock, product search and product images each became a service with its own database. Placing an order now walks over the lines and asks Pricing and Stock about each one, then saves the order.
+
+<Depth level={2}>
+Nobody made a careless choice. Each service is small and has a clear name. The trouble is in the loop. An order with six lines makes twelve calls, one after the other. If the sixth reservation fails, five lines stay reserved for an order that does not exist.
+</Depth>
+
+<Depth level={3}>
+The calls could be batched and the reservations given an expiry time. Both are reasonable, and both rebuild with extra code what a single query and a transaction did for free. When you write a second repair for the same border, question the border.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** customers can choose gift wrap for each line of an order.
+
+Gift wrap costs extra, so Pricing changes. It uses up wrapping paper, so Stock changes. It is part of the order, so Orders changes. That is one feature in three services, and Orders can only go out after the other two. Someone has to plan the order of the releases, and the order of the rollbacks as well.
+
+<Depth level={2}>
+Look at the next five requests and it is the same three services each time. The borders run across the changes. If a border were in the right place, most requests would stay on one side of it.
+</Depth>
+
+<Depth level={3}>
+Availability suffers in the same way. If each service is up 99.9% of the time, a request that needs four of them, one after another, succeeds at most 99.6% of the time. That is close to three hours of failed orders a month, where one service has 43 minutes. The arithmetic is in [availability math](/reliability/availability-math/).
+</Depth>
+
+## [morph] Merge three, keep two apart
+
+Drag the slider. Pricing and Stock move into the order service as packages, on the same database. Search and Images stay services. The nouns did not decide that. The forces did.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Take each part in turn. Stock shares a transaction with Orders, Pricing is asked on every line, and all three change together, so they stay in one service. Search needs 24 processor cores at peak and is released ten times a week. Images sometimes crashes on a bad file. Neither has any part in saving an order. Both leave.
+</Depth>
+
+<Depth level={3}>
+What about payments? The provider is outside any transaction of yours, so a charge is a separate step either way, and keeping it in the order service does not make it atomic. One call per order is cheap. A strong reason to split it is access. If only one service handles card data, fewer people and fewer systems fall under the rules for it. When the forces balance, take the option that is easier to undo. If the steps end up in different services, they need a [saga](/software-architecture/workflows-and-sagas/).
+</Depth>
+
+## [walk] Follow one order
+
+Six lines, one transaction and two services that hear about it later. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">The packages take a `*sql.Tx`, so their signatures show that they join the caller's transaction. That parameter is also what makes a later split visible, because no remote call can take it.</Lang>
+<Lang only="python">`async with conn.transaction()` covers all four calls on one psycopg connection. A module that opened its own connection would quietly leave the transaction, so pass the connection in.</Lang>
+<Lang only="typescript">Each module takes `tx`, the one client that holds the transaction. Handing it the pool would compile and would run outside the transaction.</Lang>
+<Lang only="rust">`&mut tx` lends the transaction to each crate in turn. The compiler makes sure that two of them cannot use it at the same moment.</Lang>
+</Depth>
+
+## [again] The same request, the second time
+
+Gift wrap is a field on the line. Orders saves it, Pricing adds the price, Stock counts the paper. These are still three packages, now in one change, one test run and one release. Search and Images do not take part.
+
+<Depth level={2}>
+The packages keep their borders, and this matters. If Orders reads Pricing's tables directly, the parts grow together and you have the tangled monolith that people split in the first place. A <Term id="modular-monolith">modular monolith</Term> with firm borders keeps the option to split open, at a low price.
+</Depth>
+
+<Depth level={3}>
+Merging services has a cost too. The data must move into one database, and callers must move to one API. Do it as you would do a split, one step at a time, with the old API answering from the new place until its last caller has moved.
+</Depth>
+
+## [play] Cut the shop
+
+Six features and six targets. Three targets reward splitting, and three reward keeping together. Try one service, then one per noun, then find your own cut. The best answers are in between, and one feature can go either way.
+
+## [lens] How each language draws the seam
+
+Every language here can hold a firm border inside one process. Use that first. The runtime then adds reasons of its own to split, such as a busy event loop in Node or heavy libraries in Python.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="software-architecture-service-granularity-and-decomposition" />
+
+### Taking a monolith apart in steps
+
+1. Find the parts. List the modules with their size, and look for the very large and the very small ones.
+2. Group them. Bring together the business code that is spread out or written twice, and give each group one entry point.
+3. Draw the dependencies between groups, and remove the cycles while a move is still a move of files. [Component principles](/software-architecture/component-principles/) shows how.
+4. Give each table to one group, and replace the queries that cross a border with calls. [Data ownership](/software-architecture/data-ownership/) covers this step.
+5. Pick one group that a force pushes out, and take it out alone. Send a little traffic to it first, and keep the way back open.
+6. Measure, then decide about the next one. Stopping after two is a good result.
