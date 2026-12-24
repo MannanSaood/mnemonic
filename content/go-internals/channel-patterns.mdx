@@ -1,0 +1,581 @@
+---
+title: Pipelines, fan-out and ownership
+track: go-internals
+group: Channels and goroutines
+order: 9
+summary: "Every goroutine in a pipeline needs a way to end. Closing tells receivers that nothing more comes. Cancelling tells senders that nobody is listening. A pipeline that can stop early needs both."
+intent: Build a pipeline whose goroutines all end, whether the reader takes every result or leaves after the first.
+changeRequest: Stop at the first corrupt object. A full pass over a bad backup wastes 40 minutes.
+languages: [go, python, typescript, rust]
+glossary: [go-pipeline-stage, go-fan-out-fan-in, go-channel-owner, sync-waitgroup, done-channel, goroutine-leak]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/channels-hchan, go-internals/context-cancellation]
+skills: [concurrency]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-channel-patterns
+  scenarios:
+    - try: "Make a prediction, then check the corrupt backup with the design as it is."
+      notice: "The reader leaves after object 3. The lister, all 3 workers and the closer stay behind: 5 goroutines."
+    - try: "Let each worker close the channel when it ends, and check the healthy backup."
+      notice: "It crashes. The first worker to run out of jobs closes a channel that the others still send on. With 1 worker the same design works."
+    - try: "Choose Nobody and Cancel, and run both backups."
+      notice: "The corrupt one ends cleanly. The healthy one hangs, because the reader waits for a close that never comes."
+    - try: "Find a design that passes both days with 3 workers."
+      notice: "Only one does: one goroutine closes after all the workers, and the reader cancels when it leaves."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: reader
+      kind: client
+      before: { x: 12, y: 109, w: 124, h: 52, title: Verify, sub: "returns early" }
+      after:  { x: 412, y: 109, w: 136, h: 52, title: reader, sub: may leave early }
+    - id: workers
+      kind: context
+      before: { x: 206, y: 22, w: 342, h: 226, title: pipeline, sub: "you think: it stops with Verify" }
+      after:  { x: 206, y: 109, w: 136, h: 52, title: workers, sub: check and send }
+    - id: lister
+      kind: concrete
+      appears: after
+      before: { x: 12, y: 109, w: 124, h: 52, title: "" }
+      after:  { x: 12, y: 109, w: 124, h: 52, title: lister, sub: { go: closes jobs, python: fills jobs, typescript: shared iterator, rust: shared counter } }
+    - id: closer
+      kind: concrete
+      appears: after
+      before: { x: 309, y: 12, w: 136, h: 52, title: "" }
+      after:  { x: 309, y: 12, w: 136, h: 52, title: { go: closer, python: count, typescript: "Promise.all", rust: last Sender }, sub: { go: after all sends, python: one per key, typescript: all workers done, rust: dropped } }
+    - id: cancel
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 206, w: 136, h: 52, title: "" }
+      after:  { x: 206, y: 206, w: 136, h: 52, title: { go: cancel, python: cancel, typescript: abort, rust: drop rx }, sub: nobody listens }
+  edges:
+    - { from: lister, to: workers }
+    - { from: workers, to: reader }
+    - { from: workers, to: closer }
+    - { from: closer, to: reader }
+    - { from: reader, to: cancel }
+    - { from: cancel, to: workers }
+    - { from: cancel, to: lister }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: verify.go
+      source: |
+        // verify.go
+        func Verify(store Store, keys []string) error {
+            jobs := make(chan string)
+            go func() {
+                defer close(jobs)
+                for _, k := range keys {
+                    jobs <- k
+                }
+            }()
+            results := make(chan Check)
+            var wg sync.WaitGroup
+            for range 8 {
+                wg.Go(func() {
+                    for k := range jobs {
+                        results <- check(store, k)
+                    }
+                })
+            }
+            go func() { wg.Wait(); close(results) }()
+            var bad []error
+            for r := range results {
+                if r.Err != nil {
+                    bad = append(bad, r.Err)
+                }
+            }
+            return errors.Join(bad...)
+        }
+      roles: { reader: [20, 25], workers: [3, 19] }
+      change:
+        - { line: 7, replace: "            jobs <- k // stuck: no worker comes back for more" }
+        - { line: 15, replace: "                results <- check(store, k) // stuck: the reader has gone" }
+        - { line: 23, replace: "            return r.Err // stop at the first corrupt object" }
+    after:
+      file: verify.go
+      source: |
+        // verify.go
+        func Verify(ctx context.Context, store Store, keys []string) error {
+            ctx, cancel := context.WithCancel(ctx)
+            defer cancel() // however we leave, everyone hears it
+
+            jobs := make(chan string)
+            go func() {
+                defer close(jobs) // the only sender closes
+                for _, k := range keys {
+                    select {
+                    case jobs <- k:
+                    case <-ctx.Done():
+                        return
+                    }
+                }
+            }()
+
+            results := make(chan Check)
+            var wg sync.WaitGroup
+            for range 8 {
+                wg.Go(func() {
+                    for k := range jobs {
+                        select {
+                        case results <- check(ctx, store, k):
+                        case <-ctx.Done():
+                            return
+                        }
+                    }
+                })
+            }
+            go func() { wg.Wait(); close(results) }() // 8 senders, so close after the last
+
+            for r := range results {
+                if r.Err != nil {
+                    return r.Err // stop at the first corrupt object
+                }
+            }
+            return ctx.Err()
+        }
+      roles: { reader: [32, 37], workers: [18, 29], lister: [6, 16], closer: [30, 30], cancel: [3, 4], fan: [20, 29], done: [30, 30], leave: [33, 35], stop: [4, 4], exit: [10, 14] }
+    again:
+      file: verify_test.go
+      source: |
+        func TestVerifyStopsEarly(t *testing.T) {
+            defer goleak.VerifyNone(t) // fails if a goroutine is left behind
+            err := Verify(t.Context(), storeWithBadObject(3), keys(1000))
+            if err == nil {
+                t.Fatal("want an error for the corrupt object")
+            }
+        }
+    cost:
+      before: { text: "10 goroutines stuck per corrupt backup", value: 0.8 }
+      after: { text: "0 left behind", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Part of the job
+      note: 'Channels make the shape easy and leave the ending to you. Write the ending first: who closes each channel, and what each sender does when nobody receives. For a group of tasks that only needs the first error, `errgroup` with `SetLimit` is shorter than a pipeline.'
+      seenIn: '`golang.org/x/sync/errgroup`, the pipelines article on the Go blog, and `filepath.WalkDir`, which takes a callback and so avoids the problem.'
+
+  python:
+    before:
+      file: verify.py
+      source: |
+        # verify.py
+        async def verify(store: Store, keys: list[str]) -> list[Check]:
+            jobs: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
+            results: asyncio.Queue[Check] = asyncio.Queue(maxsize=8)
+
+            async def lister() -> None:
+                for key in keys:
+                    await jobs.put(key)
+
+            async def worker() -> None:
+                while True:
+                    await results.put(await check(store, await jobs.get()))
+
+            tasks = [asyncio.create_task(lister()), *(asyncio.create_task(worker()) for _ in range(8))]
+            bad = []
+            for _ in keys:
+                result = await results.get()
+                if result.error:
+                    bad.append(result)
+            for task in tasks:
+                task.cancel()
+            return bad
+      roles: { reader: [15, 22], workers: [3, 14] }
+      change:
+        - { line: 12, replace: "            await results.put(await check(store, await jobs.get()))  # stuck once results is full" }
+        - { line: 19, replace: "            return [result]  # skips the cancel loop below" }
+    after:
+      file: verify.py
+      source: |
+        # verify.py
+        async def verify(store: Store, keys: list[str]) -> Check | None:
+            jobs: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
+            results: asyncio.Queue[Check] = asyncio.Queue(maxsize=8)
+
+            async def lister() -> None:
+                for key in keys:
+                    await jobs.put(key)
+
+            async def worker() -> None:
+                while True:
+                    await results.put(await check(store, await jobs.get()))
+
+            tasks = [asyncio.create_task(lister()), *(asyncio.create_task(worker()) for _ in range(8))]
+            try:
+                for _ in keys:  # one result per key, so no close is needed
+                    result = await results.get()
+                    if result.error:
+                        return result
+                return None
+            finally:  # however we leave
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+      roles: { reader: [15, 20], workers: [10, 12], lister: [6, 8], closer: [16, 16], cancel: [21, 24], fan: [14, 14], done: [16, 16], leave: [18, 19], stop: [21, 23], exit: [24, 24] }
+    again:
+      file: test_verify.py
+      source: |
+        async def test_verify_stops_early():
+            before = asyncio.all_tasks()
+            assert (await verify(store_with_bad_object(3), keys(1000))).error
+            assert asyncio.all_tasks() == before  # nothing left running
+    cost:
+      before: { text: "9 tasks left per corrupt backup", value: 0.75 }
+      after: { text: "0 left behind", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: With asyncio
+      note: 'A task can be cancelled from outside, at its next `await`, so the workers need no code of their own for it. Somebody still has to call `cancel` on every path. `asyncio.TaskGroup` waits for its tasks, so a worker that loops for ever must be cancelled inside the group. Python 3.13 added `Queue.shutdown`, which plays the part of close.'
+      seenIn: '`asyncio.Queue`, `asyncio.TaskGroup`, and `concurrent.futures.ThreadPoolExecutor` with `shutdown(cancel_futures=True)`.'
+
+  typescript:
+    before:
+      file: verify.ts
+      source: |
+        // verify.ts
+        export async function verify(store: Store, keys: string[]): Promise<Check[]> {
+          const bad: Check[] = [];
+          const jobs = keys.values(); // one iterator, shared by all workers
+
+          async function worker(): Promise<void> {
+            for (const key of jobs) {
+              const result = await check(store, key);
+              if (result.error) bad.push(result);
+            }
+          }
+
+          await Promise.all(Array.from({ length: 8 }, worker));
+          return bad;
+        }
+      roles: { reader: [13, 14], workers: [4, 11] }
+      change:
+        - { line: 7, replace: "    for (const key of jobs) { // the other 7 go on to the last key" }
+        - { line: 9, replace: "      if (result.error) throw result.error; // stop at the first corrupt object" }
+    after:
+      file: verify.ts
+      source: |
+        // verify.ts
+        export async function verify(store: Store, keys: string[]): Promise<void> {
+          const stop = new AbortController();
+          const jobs = keys.values(); // one iterator, shared by all workers
+
+          async function worker(): Promise<void> {
+            for (const key of jobs) {
+              stop.signal.throwIfAborted();
+              const result = await check(store, key, stop.signal);
+              if (result.error) throw result.error; // stop at the first corrupt object
+            }
+          }
+
+          try {
+            await Promise.all(Array.from({ length: 8 }, worker));
+          } finally {
+            stop.abort(); // however we leave, the other workers hear it
+          }
+        }
+      roles: { reader: [14, 15], workers: [6, 12], lister: [4, 4], closer: [15, 15], cancel: [16, 18], fan: [15, 15], done: [15, 15], leave: [10, 10], stop: [17, 17], exit: [8, 9] }
+    again:
+      file: verify.test.ts
+      source: |
+        test("stops after the first corrupt object", async () => {
+          const store = storeWithBadObject(3);
+          await assert.rejects(verify(store, keys(1000)));
+          assert.ok(store.reads < 20); // not 1000
+        });
+    cost:
+      before: { text: "7 workers read the rest of the backup", value: 0.8 }
+      after: { text: "all 8 stop", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Different symptom
+      note: 'Nothing gets stuck here, because no worker waits for a reader. The failure is the opposite: `Promise.all` rejects at the first error and stops nothing, so the other workers go on. `AbortSignal` is the cancel. For stages that hand items on, async generators end cleanly, since leaving a `for await` loop runs their `finally`.'
+      seenIn: '`AbortController`, `stream.pipeline` from `node:stream/promises`, and async generators.'
+
+  rust:
+    before:
+      file: verify.rs
+      source: |
+        // verify.rs
+        pub fn verify(store: &Store, keys: &[String]) -> Result<(), Vec<Corrupt>> {
+            let next = AtomicUsize::new(0); // workers take the next index
+            let (tx, rx) = mpsc::sync_channel(0);
+            thread::scope(|s| {
+                for _ in 0..8 {
+                    let (tx, next) = (tx.clone(), &next);
+                    s.spawn(move || {
+                        while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let _ = tx.send(check(store, key));
+                        }
+                    });
+                }
+                drop(tx); // now the workers hold the only senders
+                let bad: Vec<Corrupt> = rx.into_iter().filter_map(Result::err).collect();
+                if bad.is_empty() { Ok(()) } else { Err(bad) }
+            })
+        }
+      roles: { reader: [15, 16], workers: [3, 14] }
+      change:
+        - { line: 10, replace: "                    let _ = tx.send(check(store, key)); // the error says nobody listens" }
+        - { line: 15, replace: "        let bad: Vec<Corrupt> = rx.into_iter().filter_map(Result::err).take(1).collect();" }
+    after:
+      file: verify.rs
+      source: |
+        // verify.rs
+        pub fn verify(store: &Store, keys: &[String]) -> Result<(), Corrupt> {
+            let next = AtomicUsize::new(0); // workers take the next index
+            let (tx, rx) = mpsc::sync_channel(0);
+            thread::scope(|s| {
+                for _ in 0..8 {
+                    let (tx, next) = (tx.clone(), &next);
+                    s.spawn(move || {
+                        while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if tx.send(check(store, key)).is_err() {
+                                break; // the receiver is gone
+                            }
+                        }
+                    });
+                }
+                drop(tx); // the channel closes when the last worker ends
+                for result in rx {
+                    result?; // stop at the first corrupt object; rx is dropped here
+                }
+                Ok(())
+            })
+        }
+      roles: { reader: [17, 20], workers: [6, 15], lister: [3, 3], closer: [16, 16], cancel: [18, 18], fan: [6, 15], done: [16, 16], leave: [18, 18], stop: [18, 18], exit: [10, 12] }
+    again:
+      file: verify.rs, tests
+      source: |
+        #[test]
+        fn stops_early() {
+            let store = store_with_bad_object(3);
+            assert!(verify(&store, &keys(1000)).is_err());
+            assert!(store.reads() < 20); // not 1000
+        }
+    cost:
+      before: { text: "8 threads read the rest of the backup", value: 0.8 }
+      after: { text: "all 8 stop", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Half is built in
+      note: 'Ownership does the closing. The channel closes when the last `Sender` is dropped, and dropping the `Receiver` makes every `send` return an error, waiting ones included. So there is no double close and no stuck sender. You still have to act on that error, and `thread::scope` waits for every worker before it returns.'
+      seenIn: '`std::sync::mpsc`, `std::thread::scope`, and the `rayon` crate, whose parallel iterators stop early for you in `find_any`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: "Fan-out: 8 workers receive from one jobs channel, and each job goes to one of them. Fan-in: all 8 send to one results channel. Both channels are unbuffered, so every send waits for a receiver.", python: "Fan-out: 8 workers take keys from one queue. Fan-in: all 8 put into one results queue. Both queues hold 8 items, and a put on a full queue waits.", typescript: "Fan-out: 8 workers draw from one shared iterator, so each key goes to one of them. Fan-in: Promise.all collects the 8 promises.", rust: "Fan-out: 8 threads share a counter, so each index goes to one of them. Fan-in: each thread owns a clone of the sender. The channel has no buffer, so a send waits for the receiver." }
+    nodes: [lister, workers, reader]
+    edges: [lister>workers, workers>reader]
+    role: fan
+  - text: { go: "On a healthy backup the end travels downstream. The lister closes jobs, each worker's range ends, and the closer closes results after the last one. The reader's range ends too.", python: "On a healthy backup the reader knows the end by counting. There is one result per key, so after the last one it leaves the loop.", typescript: "On a healthy backup the iterator runs out, each worker returns, and Promise.all resolves when the last one has.", rust: "On a healthy backup the counter passes the end, each worker returns and drops its sender. When the last sender is gone, the reader's loop ends." }
+    nodes: [workers, closer, reader]
+    edges: [workers>closer, closer>reader]
+    role: done
+  - text: "On a corrupt backup the reader leaves in the middle. At that moment workers are checking objects or waiting to hand over a result."
+    nodes: [reader]
+    edges: []
+    role: leave
+  - text: { go: "The deferred cancel closes the context's Done channel. One close wakes every goroutine that is waiting on it.", python: "The finally block cancels every task. Each gets a CancelledError at the await where it is waiting.", typescript: "The finally block aborts the signal. A running check that was given the signal rejects.", rust: "Returning drops the receiver. A worker that is waiting in send gets an error, and so does every later send." }
+    nodes: [reader, cancel]
+    edges: [reader>cancel]
+    role: stop
+  - text: { go: "Lister and workers take the Done case and return. The closer sees the last worker end, closes results and ends as well. Nobody is left.", python: "gather waits until all tasks have ended, so verify returns with nothing left running.", typescript: "Each worker ends at its running check or at the next key.", rust: "Each worker leaves its loop, and thread::scope returns once all of them have." }
+    nodes: [cancel, lister, workers]
+    edges: [cancel>lister, cancel>workers]
+    role: exit
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "Four workers send to one results channel. Who should close it?"
+    options:
+      - text: One goroutine that waits for all four workers to end.
+        correct: true
+        why: Right. Closing says that no more sends will come. Only something that knows all senders are done can say it, and it must be said once.
+      - text: Each worker, when it has no more work.
+        why: The first to end would close it under the other three. Their next send panics, and so does a second close.
+      - text: The reader, when it has seen enough.
+        why: A worker may be sending at that moment, and a send on a closed channel panics. The reader should cancel, and let the senders stop.
+  engineer:
+    question: "A pipeline has a lister, 6 workers, a closer and unbuffered channels, and no cancellation. Its reader returns after the first error. What is left, for a long list?"
+    options:
+      - text: 8 goroutines. The workers wait to send, the lister waits for a worker, and the closer waits for the workers.
+        correct: true
+        why: Right. One missing reader stops every stage above it. Each corrupt backup adds another 8.
+      - text: 6 goroutines, the workers. The lister ends when they stop reading.
+        why: A sender is not told that its receivers have stopped. The lister waits in its send for ever.
+      - text: None. The channels are collected once Verify returns, and that ends the goroutines.
+        why: The blocked goroutines still refer to the channels, and Go does not end a goroutine because it is blocked.
+  deep:
+    question: "You give results a buffer as long as the key list, and drop the cancellation. The reader still leaves early. What happens?"
+    options:
+      - text: Nothing leaks, but the workers check every remaining object for nobody.
+        correct: true
+        why: Right. Every send finds a free slot, so all goroutines end. The 40 minutes of work are still spent, and the buffer has to be as large as the input.
+      - text: The workers still leak, because the reader is gone.
+        why: A send into a free buffer slot does not wait for a receiver. They finish.
+      - text: The first send after the reader leaves panics.
+        why: A send panics on a closed channel only. A channel with no reader stays open.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Stage
+      example: "lister, workers"
+      job: Receives from the channel above, does one thing, and sends to the channel below.
+    - role: Owner
+      example: "the lister for jobs, the closer for results"
+      job: The one place that closes a channel, after the last send.
+    - role: Reader
+      example: Verify's last loop
+      job: Takes results. If it can leave early, it must say so.
+    - role: Cancel signal
+      example: "ctx, with defer cancel()"
+      job: Tells every sender upstream to stop waiting and return.
+  useWhen:
+    - Work passes through steps of different cost, and you want them to overlap.
+    - One slow step can run in parallel, and the order of results does not matter.
+    - The input is too large to hold in memory, so each step should hold only a few items.
+  avoidWhen:
+    - You run a fixed set of tasks and need only their errors. `errgroup` does that.
+    - Each step is a few nanoseconds of work. The channel operations would cost more than the work.
+    - Results must come out in input order. Then write each result into its own slot of a slice.
+  tradeoffs:
+    - Fan-out speeds up the slow step and loses the order of the items.
+    - More workers help until the lister, the reader or the store is the limit.
+    - A buffer smooths out uneven steps. It does not raise the speed of the slowest one, and it is no substitute for a cancel.
+  lookalikes:
+    - name: Worker pool
+      how: Long-lived workers shared by many callers. A pipeline belongs to one call and ends with it.
+    - name: Mutex around shared state
+      how: Several goroutines change one value in place. A pipeline passes each value to one owner at a time.
+    - name: errgroup
+      how: Starts tasks, waits for them, keeps the first error, and can cancel the rest. It has no channels between steps.
+---
+
+## [concept] Two endings, two directions
+
+**A pipeline is a chain of goroutines joined by channels. Each of them must have a way to end: because there is nothing more to receive, or because nobody wants what it sends.**
+
+The first message travels downstream, from sender to receiver, and in Go it is `close`. The second travels upstream, from the reader to everyone before it, and it is a cancelled context.
+
+<Depth level={2}>
+A <Term id="go-pipeline-stage">stage</Term> owns the channel that it sends on. The <Term id="go-channel-owner">owner</Term> closes it after the last send, and nobody else may. When a slow stage is split over several workers, that is <Term id="go-fan-out-fan-in">fan-out and fan-in</Term>, and the channel has several senders. Then one more goroutine waits for all of them and closes.
+</Depth>
+
+<Depth level={3}>
+`close` works in one direction only. A receiver sees it as "no more values". A sender sees it as a panic. That is why a reader cannot use it to say stop. [Inside a channel](/go-internals/channels-hchan/) shows what `close` does to the waiting goroutines.
+</Depth>
+
+## [problem] Verify a backup, eight at a time
+
+After each backup a job reads every object back and compares checksums. A lister sends the object names, 8 workers read and check, and the last loop collects the failures.
+
+The ending is right. The lister closes `jobs`. A small goroutine waits for the workers and closes `results`. Everything has ended when `Verify` returns.
+
+<Depth level={2}>
+It is right under one condition: the last loop takes every result. No line of code says so. Whoever changes the loop has no hint that eight workers depend on it.
+</Depth>
+
+<Depth level={3}>
+In the healthy case each channel operation has a partner. The number of sends on `results` equals the number of receives, because the loop runs until the close.
+</Depth>
+
+## [pain] An early return in the last loop
+
+**Change request:** stop at the first corrupt object.
+
+The change is one line in the last loop, and the review is short. The tests pass, since a corrupt test backup gives an error at once.
+
+<Lang only="go">In production every corrupt backup now leaves 10 goroutines behind: the lister, 8 workers and the closer.</Lang>
+<Lang only="python">In production every corrupt backup now leaves the 8 workers and the lister behind, because the return skips the loop that cancels them.</Lang>
+<Lang only="typescript">The caller gets the error at once. Behind its back the other 7 workers read the rest of the backup.</Lang>
+<Lang only="rust">The error is found early and reported late. `thread::scope` waits for the workers, and they go on to check the rest of the backup.</Lang>
+
+<Depth level={2}>
+<Lang only="go">Each worker is waiting to send a result. As no worker takes another job, the lister waits too. What they hold stays in memory: the key list, and any buffers of the check. [Goroutine leaks](/go-internals/goroutine-leaks/) covers how to find them once it has happened.</Lang>
+<Lang only="python">The workers fill the results queue and then wait in `put`. asyncio keeps only weak references to tasks, so a stuck task may be destroyed later with a warning, at a moment you do not choose.</Lang>
+<Lang only="typescript">`Promise.all` settles at the first rejection. It has no power over the other promises, and it swallows their later errors.</Lang>
+<Lang only="rust">Once the receiver is dropped, each `send` returns an error at once. `let _ =` throws that error away, so the workers never learn that nobody listens.</Lang>
+</Depth>
+
+<Depth level={3}>
+Two quick fixes suggest themselves, and both fail. Let the reader close `results`, and a worker that is about to send panics. Let the reader drain `results` before it returns, and it waits the 40 minutes that the change was meant to save.
+</Depth>
+
+## [morph] Give the reader a voice
+
+Drag the slider. The pipeline that you expected to stop with its reader comes apart into its goroutines, and the two endings appear. The close comes from above. The cancel comes from below.
+
+<Depth level={2}>
+<Lang only="go">`defer cancel()` covers every way out of `Verify`: the early return, the normal end, and a panic. Each send becomes a `select` with `ctx.Done()`. A plain receive needs no select here, since the lister always closes `jobs`.</Lang>
+<Lang only="python">`try` and `finally` cover every way out, including the cancellation of `verify` itself. Waiting with `gather` afterwards means that no task is still cleaning up when the function returns.</Lang>
+<Lang only="typescript">`finally` covers every way out. Passing the signal into `check` also stops the read that is under way.</Lang>
+<Lang only="rust">The only change in the workers is to look at the result of `send`. The receiver is dropped when the loop is left, and that is the cancel.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">In `case results <- check(ctx, store, k)`, Go evaluates `check` before the `select` starts to wait. So a cancel during the check is noticed inside `check`, by the `ctx` it was given, and not by the `select`. If `check` ignored `ctx`, each worker would finish its current object first.</Lang>
+<Lang only="python">Cancellation reaches a task at an `await`. A checksum computed in Python code between two awaits delays it. Move long computations to a thread or process.</Lang>
+<Lang only="typescript">An array's iterator has no `return` method, so a worker that throws out of its loop leaves the iterator open for the others. With a generator, the first throw would end the iteration for all of them.</Lang>
+<Lang only="rust">A worker in the middle of `check` finishes that object before it sees the error. To stop sooner, share an `AtomicBool` and test it inside the check.</Lang>
+</Depth>
+
+## [walk] Follow both endings
+
+The same pipeline on a healthy day and on a bad one. Step through how each goroutine learns that it is over.
+
+## [again] Object 3 is corrupt, again
+
+The reader returns the error. The cancel reaches everyone upstream, and the pipeline is gone a moment later. No object is read after the ones that were already in progress.
+
+<Depth level={2}>
+Test the early exit as its own case. A test that only looks at the returned error passes with the leak as well. Count what is left running, or count the reads.
+</Depth>
+
+<Depth level={3}>
+`Verify` does not wait for its goroutines here. They end shortly after it returns. If the caller closes the store right away, wait for them first, for example by cancelling and then calling `wg.Wait()` before the return.
+</Depth>
+
+## [play] Decide who ends what
+
+The same backup check with fewer workers. You choose who closes the results channel and how the reader leaves. Run each design on a corrupt backup and on a healthy one, and find the one that survives both.
+
+## [lens] What each language does for you
+
+Go gives you the two signals and leaves their use to you. Python can cancel a task from outside. Node stops nothing unless you pass a signal. Rust turns a dropped end of the channel into an error at the other.
+
+<Depth level={2}>
+The review question is the same in all four: if this loop returns now, what is still running, and how does it find out?
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-channel-patterns" />
+
+### Who closes, who cancels
+
+| Situation | Do this |
+|---|---|
+| One sender | The sender closes, with `defer close(ch)` |
+| Several senders | One goroutine closes after `wg.Wait()` |
+| The receiver wants to stop | It cancels a context. It does not close |
+| A sender whose receiver may leave | `select` with `ctx.Done()` on every send |
+| A receiver whose sender may stop without closing | `select` with `ctx.Done()` on the receive as well |
+| Nobody ranges over the channel | No close is needed. An unused channel is collected without it |
