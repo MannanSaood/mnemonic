@@ -1,0 +1,663 @@
+---
+title: Lock-free stack and the ABA problem
+track: concurrency
+group: Synchronisation
+order: 17
+summary: "Compare-and-swap checks that a value is the same, not that nothing happened. A node that was taken and put back fools it and corrupts the stack. A version tag or safe reclamation prevents that."
+intent: Read a lock-free pop and see which values it relies on, find the schedule in which a reused node fools the compare-and-swap, and choose a repair that fits the language.
+changeRequest: Upload buffers now go back to the pool after every chunk, and each host runs twice as many workers. Every few days a customer's file contains a piece of somebody else's.
+languages: [go, python, typescript, rust]
+glossary: [aba-problem, treiber-stack, version-tag, safe-memory-reclamation, free-list-of-slots, compare-and-swap, cas-retry-loop, use-after-free]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/cas-and-consensus]
+skills: [lock-free, data-structures]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-lock-free-stack-and-aba
+  scenarios:
+    - try: "Predict, then step A twice, press Finish B, and step A once more."
+      notice: "A's swap succeeds, because the head is slot 0 again. It makes slot 1 the head, and B is still writing to slot 1."
+    - try: "Now press Finish C."
+      notice: "C takes slot 1 from the top of the stack. B and C write to the same buffer, and no operation reported an error."
+    - try: "Start again with slot + version and play the same steps."
+      notice: "The head is slot 0 again, but its version went from 0 to 3. A's swap fails, A reads everything afresh and takes slot 0 safely."
+    - try: "Press Try every order for all three versions."
+      notice: "Without a repair, 18 of 3,945 orders of A and B break the pool. Few enough to pass every test, and none at all with either repair."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: a
+      kind: client
+      before: { x: 12, y: 30, w: 130, h: 52, title: worker A, sub: stalled in a take }
+      after:  { x: 12, y: 30, w: 130, h: 52, title: worker A, sub: stalled in a take }
+    - id: b
+      kind: client
+      before: { x: 12, y: 188, w: 130, h: 52, title: worker B, sub: takes and returns }
+      after:  { x: 12, y: 188, w: 130, h: 52, title: worker B, sub: takes and returns }
+    - id: stack
+      kind: context
+      before: { x: 216, y: 26, w: 332, h: 218, title: free slots, sub: "you think: same head, same stack" }
+      after:  { x: 424, y: 109, w: 124, h: 52, title: free slots, sub: linked by next }
+    - id: head
+      kind: strategy
+      appears: after
+      before: { x: 218, y: 109, w: 130, h: 52, title: "" }
+      after:  { x: 218, y: 109, w: 130, h: 52, title: { go: head + version, python: lock, typescript: head + version, rust: head + version }, sub: shows any change }
+  edges:
+    - { from: a, to: head, label: swap }
+    - { from: b, to: head, label: swap }
+    - { from: head, to: stack, label: top }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: slots.go
+      source: |
+        // slots.go: a pool of upload buffers. The free slots form a stack.
+        const none = math.MaxUint32
+
+        type Slots struct {
+            head atomic.Uint32
+            next []atomic.Uint32 // next[i] is the free slot below i
+        }
+
+        // Take removes the top slot, or returns none if all are in use.
+        func (s *Slots) Take() uint32 {
+            for {
+                h := s.head.Load()
+                if h == none {
+                    return none
+                }
+                n := s.next[h].Load()
+                if s.head.CompareAndSwap(h, n) {
+                    return h
+                }
+            }
+        }
+
+        // Give puts slot i back on top.
+        func (s *Slots) Give(i uint32) {
+            for {
+                h := s.head.Load()
+                s.next[i].Store(h)
+                if s.head.CompareAndSwap(h, i) {
+                    return
+                }
+            }
+        }
+      roles: { a: [9, 21], b: [23, 32], stack: [4, 7] }
+      change:
+        - { line: 16, replace: "        n := s.next[h].Load() // may be out of date before the next line runs" }
+        - { line: 17, replace: "        if s.head.CompareAndSwap(h, n) { // true if h left and came back" }
+    after:
+      file: slots.go
+      source: |
+        // slots.go: a pool of upload buffers. The free slots form a stack.
+        const none = math.MaxUint32
+
+        type Slots struct {
+            head atomic.Uint64   // version in the high half, slot in the low half
+            next []atomic.Uint32 // next[i] is the free slot below i
+        }
+
+        // after returns the head that follows old, with the next version and the given slot.
+        func after(old uint64, slot uint32) uint64 { return (old>>32+1)<<32 | uint64(slot) }
+
+        // Take removes the top slot, or returns none if all are in use.
+        func (s *Slots) Take() uint32 {
+            for {
+                old := s.head.Load()
+                h := uint32(old)
+                if h == none {
+                    return none
+                }
+                n := s.next[h].Load()
+                if s.head.CompareAndSwap(old, after(old, n)) {
+                    return h
+                }
+            }
+        }
+
+        // Give puts slot i back on top.
+        func (s *Slots) Give(i uint32) {
+            for {
+                old := s.head.Load()
+                s.next[i].Store(uint32(old))
+                if s.head.CompareAndSwap(old, after(old, i)) {
+                    return
+                }
+            }
+        }
+      roles: { a: [12, 25], b: [27, 36], stack: [4, 7], head: [5, 10], read: [15, 20], give: [29, 31], swap: [21, 21], retry: [14, 15] }
+    again:
+      file: or let the garbage collector do it
+      source: |
+        // The other repair: a new node for every Give, and never reuse one.
+        type node struct {
+            slot uint32
+            next *node
+        }
+
+        type Slots struct{ head atomic.Pointer[node] }
+
+        func (s *Slots) Take() (slot uint32, ok bool) {
+            for {
+                h := s.head.Load()
+                if h == nil {
+                    return 0, false
+                }
+                if s.head.CompareAndSwap(h, h.next) { // h cannot be reused while we hold it
+                    return h.slot, true
+                }
+            }
+        }
+
+        func (s *Slots) Give(slot uint32) {
+            n := &node{slot: slot}
+            for {
+                n.next = s.head.Load()
+                if s.head.CompareAndSwap(n.next, n) {
+                    return
+                }
+            }
+        }
+    cost:
+      before: { text: "2 customers in one buffer · every few days · no error", value: 0.9 }
+      after: { text: "0 shared buffers · a stale swap costs one retry", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'With pointers to fresh nodes, the garbage collector rules the trap out: a node that a goroutine still holds cannot be handed out again. It comes back when you recycle things yourself, with slot numbers as here or with nodes from your own free list. A buffered channel of slot numbers is the simple pool, and usually fast enough.'
+      seenIn: '`atomic.Pointer[T]` and `atomic.Uint64` are the tools. For a pool, start with a buffered channel, or with `sync.Pool` if the objects may be dropped.'
+
+  python:
+    before:
+      file: slots.py
+      source: |
+        # slots.py: a pool of upload buffers. The free slots form a stack.
+        class Slots:
+            def __init__(self, count: int) -> None:
+                self._lock = threading.Lock()
+                self._head: int | None = 0
+                self._next: list[int | None] = [*range(1, count), None]  # the slot below
+
+            def take(self) -> int | None:
+                while True:
+                    head = self._head
+                    if head is None:
+                        return None
+                    below = self._next[head]
+                    with self._lock:  # keep the locked part tiny
+                        if self._head == head:
+                            self._head = below
+                            return head
+
+            def give(self, slot: int) -> None:
+                with self._lock:
+                    self._next[slot] = self._head
+                    self._head = slot
+      roles: { a: [8, 17], b: [19, 22], stack: [2, 6] }
+      change:
+        - { line: 13, replace: "            below = self._next[head]  # may be out of date when we get the lock" }
+        - { line: 15, replace: "                if self._head == head:  # true if head left and came back" }
+    after:
+      file: slots.py
+      source: |
+        # slots.py: a pool of upload buffers. The free slots form a stack.
+        class Slots:
+            def __init__(self, count: int) -> None:
+                self._lock = threading.Lock()  # guards the two fields below
+                self._head: int | None = 0
+                self._next: list[int | None] = [*range(1, count), None]  # the slot below
+
+            def take(self) -> int | None:
+                with self._lock:
+                    head = self._head
+                    if head is not None:
+                        self._head = self._next[head]  # read and write as one step
+                    return head
+
+            def give(self, slot: int) -> None:
+                with self._lock:
+                    self._next[slot] = self._head
+                    self._head = slot
+      roles: { a: [8, 13], b: [15, 18], stack: [2, 6], head: [4, 4], read: [10, 11], give: [16, 18], swap: [12, 12], retry: [9, 9] }
+    again:
+      file: or use the ready-made pool
+      source: |
+        # The version to ship: the standard library has a thread-safe stack.
+        free: queue.LifoQueue[int] = queue.LifoQueue()
+        for slot in range(4):
+            free.put(slot)
+
+        def store(chunk: bytes) -> None:
+            slot = free.get()  # waits if all slots are in use
+            try:
+                upload(slot, chunk)
+            finally:
+                free.put(slot)
+    cost:
+      before: { text: "2 customers in one buffer · every few days · no error", value: 0.9 }
+      after: { text: "0 shared buffers · one short lock", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'There is no compare-and-swap on ordinary variables, so nobody writes a real lock-free stack in Python. The same mistake still happens with a lock: read outside it, then check inside it that one value is unchanged. Put the reads inside too, or compare a version.'
+      seenIn: '`queue.LifoQueue` and `queue.SimpleQueue` are thread-safe pools. Outside the process, a `version` column in a database row catches the same trap.'
+
+  typescript:
+    before:
+      file: slots.ts
+      source: |
+        // slots.ts: a pool of upload buffers shared by worker threads. The free slots form a stack.
+        export const NONE = 0xffffffff;
+
+        export class Slots {
+          // Both arrays are views on a SharedArrayBuffer. next[i] is the free slot below i.
+          constructor(private head: Uint32Array, private next: Uint32Array) {}
+
+          take(): number {
+            for (;;) {
+              const h = Atomics.load(this.head, 0);
+              if (h === NONE) return NONE;
+              const n = Atomics.load(this.next, h);
+              if (Atomics.compareExchange(this.head, 0, h, n) === h) return h;
+            }
+          }
+
+          give(i: number): void {
+            for (;;) {
+              const h = Atomics.load(this.head, 0);
+              Atomics.store(this.next, i, h);
+              if (Atomics.compareExchange(this.head, 0, h, i) === h) return;
+            }
+          }
+        }
+      roles: { a: [8, 15], b: [17, 23], stack: [4, 6] }
+      change:
+        - { line: 12, replace: "      const n = Atomics.load(this.next, h); // may be out of date before the next line runs" }
+        - { line: 13, replace: "      if (Atomics.compareExchange(this.head, 0, h, n) === h) return h; // h may have left and come back" }
+    after:
+      file: slots.ts
+      source: |
+        // slots.ts: a pool of upload buffers shared by worker threads. The free slots form a stack.
+        export const NONE = 0xffffffff;
+
+        const slotOf = (head: bigint) => Number(head & 0xffffffffn);
+        const after = (old: bigint, slot: number) => (((old >> 32n) + 1n) << 32n) | BigInt(slot);
+
+        export class Slots {
+          // head[0] holds a version in its high half and a slot in its low half.
+          constructor(private head: BigUint64Array, private next: Uint32Array) {}
+
+          take(): number {
+            for (;;) {
+              const old = Atomics.load(this.head, 0);
+              const h = slotOf(old);
+              if (h === NONE) return NONE;
+              const n = Atomics.load(this.next, h);
+              if (Atomics.compareExchange(this.head, 0, old, after(old, n)) === old) return h;
+            }
+          }
+
+          give(i: number): void {
+            for (;;) {
+              const old = Atomics.load(this.head, 0);
+              Atomics.store(this.next, i, slotOf(old));
+              if (Atomics.compareExchange(this.head, 0, old, after(old, i)) === old) return;
+            }
+          }
+        }
+      roles: { a: [11, 19], b: [21, 27], stack: [7, 9], head: [4, 9], read: [13, 16], give: [23, 25], swap: [17, 17], retry: [12, 13] }
+    again:
+      file: or drop the linked list
+      source: |
+        // The other repair: one flag per slot, and no links that can go out of date.
+        export function take(used: Int32Array): number {
+          for (let i = 0; i < used.length; i++) {
+            if (Atomics.compareExchange(used, i, 0, 1) === 0) return i; // 0 means free, always
+          }
+          return -1;
+        }
+
+        export function give(used: Int32Array, i: number): void {
+          Atomics.store(used, i, 0);
+        }
+    cost:
+      before: { text: "2 customers in one buffer · every few days · no error", value: 0.9 }
+      after: { text: "0 shared buffers · a stale swap costs one retry", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Only code that shares a `SharedArrayBuffer` between workers can meet this. Objects cannot be shared, so links are always numbers in an array, and no garbage collector protects a number. `Atomics` works on `BigUint64Array`, which leaves room for a version beside the slot.'
+      seenIn: '`Atomics.compareExchange` over a `SharedArrayBuffer`. On the web, an `ETag` with `If-Match` is a version tag for a document.'
+
+  rust:
+    before:
+      file: slots.rs
+      source: |
+        // slots.rs: a pool of upload buffers. The free slots form a stack.
+        const NONE: u32 = u32::MAX;
+
+        pub struct Slots {
+            head: AtomicU32,
+            next: Box<[AtomicU32]>, // next[i] is the free slot below i
+        }
+
+        impl Slots {
+            pub fn take(&self) -> Option<u32> {
+                loop {
+                    let h = self.head.load(Acquire);
+                    if h == NONE {
+                        return None;
+                    }
+                    let n = self.next[h as usize].load(Relaxed);
+                    if self.head.compare_exchange(h, n, AcqRel, Relaxed).is_ok() {
+                        return Some(h);
+                    }
+                }
+            }
+
+            pub fn give(&self, i: u32) {
+                loop {
+                    let h = self.head.load(Relaxed);
+                    self.next[i as usize].store(h, Relaxed);
+                    if self.head.compare_exchange(h, i, AcqRel, Relaxed).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+      roles: { a: [10, 21], b: [23, 31], stack: [4, 7] }
+      change:
+        - { line: 16, replace: "            let n = self.next[h as usize].load(Relaxed); // may be out of date by the next line" }
+        - { line: 17, replace: "            if self.head.compare_exchange(h, n, AcqRel, Relaxed).is_ok() { // or h came back" }
+    after:
+      file: slots.rs
+      source: |
+        // slots.rs: a pool of upload buffers. The free slots form a stack.
+        const NONE: u32 = u32::MAX;
+
+        pub struct Slots {
+            head: AtomicU64, // version in the high half, slot in the low half
+            next: Box<[AtomicU32]>, // next[i] is the free slot below i
+        }
+
+        /// The head that follows `old`, with the next version and the given slot.
+        fn after(old: u64, slot: u32) -> u64 {
+            (old >> 32).wrapping_add(1) << 32 | u64::from(slot)
+        }
+
+        impl Slots {
+            pub fn take(&self) -> Option<u32> {
+                loop {
+                    let old = self.head.load(Acquire);
+                    let h = old as u32;
+                    if h == NONE {
+                        return None;
+                    }
+                    let n = self.next[h as usize].load(Relaxed);
+                    if self.head.compare_exchange(old, after(old, n), AcqRel, Relaxed).is_ok() {
+                        return Some(h);
+                    }
+                }
+            }
+
+            pub fn give(&self, i: u32) {
+                loop {
+                    let old = self.head.load(Relaxed);
+                    self.next[i as usize].store(old as u32, Relaxed);
+                    if self.head.compare_exchange(old, after(old, i), AcqRel, Relaxed).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+      roles: { a: [15, 27], b: [29, 37], stack: [4, 7], head: [5, 12], read: [17, 22], give: [31, 33], swap: [23, 23], retry: [16, 17] }
+    again:
+      file: or use a tested crate
+      source: |
+        // The version to ship: a bounded queue that many threads can push to and pop from.
+        use crossbeam_queue::ArrayQueue;
+
+        pub fn pool(slots: u32) -> ArrayQueue<u32> {
+            let free = ArrayQueue::new(slots as usize);
+            for i in 0..slots {
+                let _ = free.push(i); // cannot be full: there is room for every slot
+            }
+            free
+        }
+
+        // Take a slot with free.pop(), and give it back with free.push(slot).
+    cost:
+      before: { text: "2 customers in one buffer · it compiled in safe Rust", value: 0.9 }
+      after: { text: "0 shared buffers · a stale swap costs one retry", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The slot version needs no `unsafe`, and the compiler accepts the bug. Two threads both own slot 1 by number, and the borrow checker does not follow numbers. With real pointers it is worse: reading `next` from a node that another thread has freed is undefined behaviour.'
+      seenIn: 'The documentation of `compare_exchange` warns about the ABA problem. The `crossbeam-epoch` crate delays destruction until no thread can still see a node.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: 'Worker A begins a take. It reads the head, slot 0 at version 0, and the slot below it, 1. Then it stalls.', python: 'Worker A begins a take. It wants the head, slot 0, and the slot below it, 1. It reads both while it holds the lock.', typescript: 'Worker A begins a take. It reads the head, slot 0 at version 0, and the slot below it, 1. Then it stalls.', rust: 'Worker A begins a take. It reads the head, slot 0 at version 0, and the slot below it, 1. Then it stalls.' }
+    nodes: [a, head, stack]
+    edges: [a>head, head>stack]
+    role: read
+  - text: { go: 'Worker B takes slots 0 and 1 and gives 0 back. The head is slot 0 again, and what lies below it is now 2. Three changes brought the version to 3.', python: 'Worker B wants to take slots 0 and 1 and give 0 back. It has to wait for the lock, so nothing changes under A.', typescript: 'Worker B takes slots 0 and 1 and gives 0 back. The head is slot 0 again, and what lies below it is now 2. Three changes brought the version to 3.', rust: 'Worker B takes slots 0 and 1 and gives 0 back. The head is slot 0 again, and what lies below it is now 2. Three changes brought the version to 3.' }
+    nodes: [b, head, stack]
+    edges: [b>head, head>stack]
+    role: give
+  - text: { go: 'A wakes up and tries its swap. The slot matches and the version does not, so the swap fails. Nothing is damaged.', python: 'A moves the head to slot 1 and releases the lock. The value it read is still true, because nobody could change it.', typescript: 'A wakes up and tries its swap. The slot matches and the version does not, so the swap fails. Nothing is damaged.', rust: 'A wakes up and tries its swap. The slot matches and the version does not, so the swap fails. Nothing is damaged.' }
+    nodes: [a, head]
+    edges: [a>head]
+    role: swap
+  - text: { go: 'A starts again with fresh values, slot 0 at version 3 with 2 below it. Now the swap is right.', python: 'B gets the lock and starts from the head as it is now. Every take reads fresh values.', typescript: 'A starts again with fresh values, slot 0 at version 3 with 2 below it. Now the swap is right.', rust: 'A starts again with fresh values, slot 0 at version 3 with 2 below it. Now the swap is right.' }
+    nodes: [a, head, stack]
+    edges: [a>head, head>stack]
+    role: retry
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A thread's compare-and-swap succeeds. What does that prove?
+    options:
+      - text: The variable held the expected value at that moment.
+        correct: true
+        why: Right, and no more than that. It may have changed and changed back since the thread first read it.
+      - text: Nobody has changed the variable since the thread read it.
+        why: This is the tempting mistake. The operation compares values and has no memory of the past.
+      - text: Nothing else in the data structure has changed.
+        why: It looks at one variable only. The next pointers can all be different.
+  engineer:
+    question: Which of these can suffer from the ABA problem?
+    options:
+      - text: A free list of slot numbers in Go, with compare-and-swap on the head.
+        correct: true
+        why: Right. The garbage collector protects objects that you still point to. It knows nothing about slot number 0, which you hand out again yourself.
+      - text: A counter that is raised in a compare-and-swap loop.
+        why: If the count went up and back down to the same number, adding one to it is still correct. Only the value matters here.
+      - text: A Go stack that allocates a new node for every push and never reuses one.
+        why: While a goroutine holds a pointer to the old node, no new node can have the same address.
+  deep:
+    question: "Nodes are allocated and freed by hand, and the head has a version tag. A thread reads the head, stalls, and another thread pops and frees that node. What is still wrong?"
+    options:
+      - text: The stalled thread will read next from freed memory before its swap can fail.
+        correct: true
+        why: Right. The tag protects the swap, not the read before it. Hazard pointers or epochs keep the node alive, and so does a pool that never returns its memory.
+      - text: Nothing. The tag makes the swap fail, and that covers everything.
+        why: The swap does fail. The read of next comes earlier, though, and the memory may be gone or belong to something else.
+      - text: The tag is lost when the node is freed.
+        why: The tag sits beside the head and not in the node, so it survives.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Head
+      example: { go: "atomic.Uint64", python: "self._head", typescript: "BigUint64Array, index 0", rust: AtomicU64 }
+      job: The one word that every push and pop swaps.
+    - role: Next
+      example: { go: "next[h]", python: "self._next[head]", typescript: "next[h]", rust: "next[h]" }
+      job: The slot below. It is only true for as long as the head has not changed.
+    - role: Version
+      example: { go: "old >> 32", python: the lock instead, typescript: "old >> 32n", rust: "old >> 32" }
+      job: Goes up with every change, so that a slot which came back looks different.
+    - role: Reclamation
+      example: "garbage collector, hazard pointers, epochs"
+      job: Keeps a node out of circulation while somebody may still remember it.
+  useWhen:
+    - Many threads take and return small resources, and measurements show that a lock is the bottleneck.
+    - "A thread must never wait for another one that is stalled, for example in a signal handler or an audio callback."
+    - You use a tested library that has already solved reuse.
+  avoidWhen:
+    - A mutex around two lines is fast enough. It usually is, and it cannot have this bug.
+    - Your language has a ready-made pool or queue.
+    - You cannot say when a node may be reused. Then a lock-free structure is not finished.
+  tradeoffs:
+    - A version tag needs room beside the value, or a double-width compare-and-swap. It can wrap round after very many changes.
+    - Reclamation schemes keep nodes longer than needed and add work to every access.
+    - The single head is still one spot that every thread wants. No locks does not mean no queueing.
+  lookalikes:
+    - name: Lost update
+      how: Two writes and one vanishes, because nobody compared. Here the thread did compare, and the comparison was too weak.
+    - name: Optimistic locking with a version column
+      how: The same repair. Compare a version that only goes up, not the content of the row.
+    - name: Use after free
+      how: The memory is gone when you read it. Slot reuse can cause the ABA problem without any freed memory.
+---
+
+## [concept] Same value, different story
+
+**Compare-and-swap checks that a value is the same. It does not check that nothing happened. If a node leaves a stack and comes back, the head looks unchanged, and a thread that slept in between installs a link that is out of date.**
+
+This is the <Term id="aba-problem">ABA problem</Term>: the value was A, then B, then A again. It needs reuse. Either make every change visible with a <Term id="version-tag">version</Term>, or do not reuse a node while somebody may still remember it.
+
+<Depth level={2}>
+The structure is a <Term id="treiber-stack">Treiber stack</Term>. One shared word names the top node, and each node names the one below. Push and pop change the head in a [retry loop](/concurrency/cas-and-consensus/).
+
+A pop relies on two values: the head h, and the next of h. It checks only the first. That is enough while a node that is still the head cannot have a different next. Reuse breaks this assumption.
+</Depth>
+
+<Depth level={3}>
+Only pop is in danger. A push reads the head, writes it into its own node and swaps. If the head left and came back in between, the link that the push wrote is still correct, since it names the current top.
+
+In general, ABA matters when the swap stands for more than the value it compares. A counter has no such hidden meaning. A pointer does, because it stands for everything behind it.
+</Depth>
+
+## [problem] A free list without locks
+
+An upload service has a fixed set of buffers. Each worker takes one, fills it, sends it to storage and gives it back. The free buffers form a stack: `head` names the first, and `next` links the rest.
+
+Profiles once showed workers waiting for the pool's lock, so somebody shortened the critical section to a single compare. Tests pass, and the pool is fast.
+
+<Depth level={2}>
+Look at what a take needs: the head, the slot below it, and a swap from one to the other. Between the second and the third step the worker can stall for any length of time, for example when the kernel gives its core to another thread.
+</Depth>
+
+<Depth level={3}>
+The nodes are slot numbers in an array and not pointers. That is common for buffer pools, for memory shared between processes, and for workers in JavaScript. It also means that this bug needs no `free`, no unsafe code and no manual memory management. Handing the same number out again is enough.
+</Depth>
+
+## [pain] A piece of somebody else's file
+
+**What happened:** buffers now go back after every chunk, and there are twice as many workers. Every few days a stored file contains a piece from another customer. No error, no crash.
+
+The marked lines show the gap. A worker read that 1 is below 0, and slept. Meanwhile slots 0 and 1 were taken and 0 came back. The swap found 0 at the head, as expected, and made 1 the head. But 1 is in use, and the next worker gets it too.
+
+<Depth level={2}>
+Reuse makes it likely. The pool is a stack, so the slot that was just returned is the first to be handed out, and the same numbers appear at the head all the time. More workers than cores add longer stalls in the middle of a take.
+
+The damage appears far from the cause. The swap that corrupted the pool returned a perfectly good slot. Two later, innocent takes share a buffer. A checksum computed over the buffer catches it only if it is taken before the other worker writes.
+</Depth>
+
+<Depth level={3}>
+In the playground, 18 of 3,945 orders of two workers break the pool. A test that runs a few threads for a few seconds will most likely pass. A race detector sees only atomic accesses inside the pool, so it finds nothing wrong there. It can report the two writes to one buffer, but only in a run in which the pool has already broken.
+
+What finds it is an invariant that is checked at the right place. Mark a slot as taken when it leaves the pool, and fail loudly when a slot leaves that is already marked.
+</Depth>
+
+## [morph] Make every change visible
+
+Drag the slider. The head gets a second half that only counts up. A slot that comes back does so with a higher number beside it.
+
+A swap now compares slot and version together. If anything happened since the read, it fails, and the take starts again.
+
+<Depth level={2}>
+<Lang only="python">Without a compare-and-swap in the language, the clean repair is to put the reads inside the lock. The check of the old value then disappears, because nothing can change. If the lock must stay short, raise a version at every change and compare that.</Lang>
+The other family of repairs is <Term id="safe-memory-reclamation">safe reclamation</Term>. It leaves the swap alone and controls reuse: a node returns to circulation only when no thread can still hold it. A garbage collector does that for every object. Without one, threads announce what they are looking at (hazard pointers) or which period they are working in (epochs).
+</Depth>
+
+<Depth level={3}>
+Both halves must change in one atomic step, so they share a word. Two 32-bit halves in 64 bits work on every common server CPU. For real 64-bit pointers there are two ways: `CMPXCHG16B` on x86-64 swaps 16 bytes at once, or the version goes into unused bits of the pointer.
+
+A version can wrap. At 10 million changes a second, 32 bits last about 7 minutes. The bug returns only if a thread sleeps through an exact multiple of 2³² changes and then finds the same slot on top. Most systems accept that. More bits make it rarer still.
+
+Some CPUs offer load-linked and store-conditional instead. There the store fails if anything wrote to the location since the load, whatever the value is, so ABA cannot happen between the two. A compare-and-swap built on top of them compares values again, and the trap is back.
+
+A version does not make freed memory safe to read. In this pool the `next` array lives for ever, so a late read is harmless. If nodes are really freed, you need reclamation as well.
+</Depth>
+
+## [walk] Follow the slot that came back
+
+One stalled worker, one busy worker, four slots. Step through the schedule that used to break the pool.
+
+<Depth level={3}>
+<Lang only="go">`after` takes the old head as a whole and returns a new one, so a version can never be paired with the wrong slot. The shift drops the overflow when the version wraps.</Lang>
+<Lang only="python">`give` was already correct in the first version, because it did its read and its write under the lock. Only `take` read outside it.</Lang>
+<Lang only="typescript">A `BigUint64Array` keeps only the low 64 bits, so a version that grows past 32 bits wraps to zero without extra code.</Lang>
+<Lang only="rust">The `next` cells can be `Relaxed`. A give publishes them with the release half of its swap on the head, and a take reads the head with `Acquire`. A stale `next` cannot survive, since the swap then fails on the version.</Lang>
+</Depth>
+
+## [again] The same stall, again
+
+A worker stalls in the middle of a take while others empty and refill the pool. Its swap fails, it reads again, and it gets a slot that is really free. The cost is one more round.
+
+The added code avoids the trap in another way.
+<Lang only="go">Every give allocates a new node, and the garbage collector keeps the old one apart for as long as somebody holds it.</Lang><Lang only="python">The standard library has a stack that is already thread-safe.</Lang><Lang only="typescript">With one flag per slot there are no links. A flag that went from free to used to free is free, so comparing the value is enough.</Lang><Lang only="rust">A tested crate has solved reuse for you.</Lang>
+
+<Depth level={2}>
+Prefer this kind of answer. A pool with a mutex or a library queue is a few lines, and its correctness does not depend on a schedule that nobody can reproduce. Write the lock-free version only when a profile shows that the pool is the bottleneck.
+</Depth>
+
+<Depth level={3}>
+Under heavy load the head itself is the limit, because every thread swaps the same word. One known remedy is elimination. A push and a pop that both fail can meet at a second place and exchange the item there. A push followed at once by a pop leaves the stack as it was, so the pair can skip the head.
+</Depth>
+
+## [play] Put the slot back at the wrong moment
+
+You schedule three workers. Predict what A's swap does after B has been busy, then play that schedule.
+
+Repeat it with a version and with safe reclamation. Finish by trying every order.
+
+## [lens] Who protects you from reuse
+
+A garbage collector protects references to objects, so Go code with fresh nodes is safe. Nothing protects a slot number, in any language. Rust makes freeing explicit, and leaves the question of when to you or to a crate.
+
+<Depth level={2}>
+The habit to take away works outside memory too. If you check that something is unchanged, compare a version that only goes up. A row whose status went from open to closed and back to open has the same status and a different history.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-lock-free-stack-and-aba" />
+
+### Three ways to make reuse safe
+
+| Repair | How | Price |
+|---|---|---|
+| Version tag | Compare the value and a counter in one swap | Room for the counter. It does not protect reads of freed memory |
+| Safe reclamation | Delay the reuse until nobody can hold the node | Memory is kept longer, and each access does extra work |
+| No links | One flag or cell per slot | A scan to find a free one |
