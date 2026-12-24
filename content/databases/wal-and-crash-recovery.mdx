@@ -1,0 +1,623 @@
+---
+title: "Write-ahead log and recovery"
+track: databases
+group: Transactions
+order: 24
+summary: "A change is written to the log, and forced to disk there, before the page it changes may reach the disk. After a crash the database reads the log, repeats what was committed and takes back the rest. The moment of the crash does not matter."
+intent: "Understand how a database survives a crash at any moment, so you can judge its settings, its restart time, and any storage code you write yourself."
+changeRequest: "Run the balance service inside payment terminals that lose power without warning."
+languages: [go, python, typescript, rust]
+glossary: [write-ahead-log, write-ahead-rule, redo-recovery, undo-recovery, db-checkpoint, torn-page, crash-recovery, commit-point, lsn, fsync, group-commit]
+
+prerequisites: [databases/buffer-pool, databases/transactions-and-acid]
+skills: [transactions, storage-engines]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-wal-and-crash-recovery
+  scenarios:
+    - try: "Predict, press Set up the question, pull the plug, and press the recover button twice."
+      notice: "On disk, the data had T2's change and none of T1's. After recovery it is the other way round, because the log had T1's commit and T2's old value."
+    - try: "Start over. Run the steps one at a time, write any pages you like, and crash wherever you want."
+      notice: "The total is 1,000 after every recovery. Writing a page early only makes more to undo, and writing it late only makes more to redo."
+    - try: "Choose Just write the page. Run two steps, write Cara, pull the plug and recover."
+      notice: "$50 is gone for good. The page was on disk and its log record was not, so nothing knew that it had to be undone."
+    - try: "Press Try every possible crash."
+      notice: "With the log first, all 39 end in the committed state. With the page first, 15 do not."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: transfer, sub: $100 }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: transfer, sub: $100 }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: ledger, sub: writes the data in place }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: ledger, sub: balances in memory }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 24, w: 118, h: 50, title: "" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: log, sub: "append, fsync" }
+    - id: pages
+      kind: concrete
+      before: { x: 236, y: 110, w: 268, h: 60, title: data file, sub: two balances to change }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: data file, sub: written any time }
+    - id: recovery
+      kind: concrete
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: recovery, sub: after a crash }
+  edges:
+    - { from: client, to: context, label: asks }
+    - { from: context, to: strategy, label: first }
+    - { from: context, to: pages, label: later }
+    - { from: strategy, to: recovery }
+    - { from: recovery, to: pages }
+
+code:
+  go:
+    before:
+      file: ledger.go
+      source: |
+        // ledger.go: one 8-byte balance per account, changed in place
+        func (l *Ledger) Transfer(from, to, cents int64) error {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            a, b := l.bal[from]-cents, l.bal[to]+cents
+            if a < 0 {
+                return ErrInsufficientFunds
+            }
+            err := errors.Join(l.put(from, a), l.put(to, b))
+            if err == nil {
+                err = l.data.Sync() // on disk before we say it is done
+            }
+            if err != nil {
+                return err
+            }
+            l.bal[from], l.bal[to] = a, b
+            return nil
+        }
+
+        func (l *Ledger) put(id, cents int64) error {
+            var buf [8]byte
+            binary.LittleEndian.PutUint64(buf[:], uint64(cents))
+            _, err := l.data.WriteAt(buf[:], id*8)
+            return err
+        }
+      roles: { client: [2, 2], context: [2, 18], pages: [20, 25] }
+      change:
+        - { after: 9, add: ["    // power cut before Sync returns: one balance, both or neither may be on disk"] }
+    after:
+      file: ledger.go
+      source: |
+        // ledger.go: the log first, the balances whenever it suits
+        func (l *Ledger) Transfer(from, to, cents int64) error {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            a, b := l.bal[from]-cents, l.bal[to]+cents
+            if a < 0 {
+                return ErrInsufficientFunds
+            }
+            err := l.logChange(from, a, to, b) // committed when this returns
+            if err == nil {
+                err = errors.Join(l.put(from, a), l.put(to, b)) // no Sync: the log has it
+            }
+            if err != nil {
+                log.Fatalf("ledger: %v", err) // state unknown: restart and recover
+            }
+            l.bal[from], l.bal[to] = a, b
+            return nil
+        }
+
+        func (l *Ledger) logChange(vals ...int64) error {
+            rec := make([]byte, 0, recSize) // 4 values and a checksum: 36 bytes
+            for _, v := range vals {
+                rec = binary.LittleEndian.AppendUint64(rec, uint64(v))
+            }
+            rec = binary.LittleEndian.AppendUint32(rec, crc32.ChecksumIEEE(rec))
+            if _, err := l.wal.Write(rec); err != nil { // opened with O_APPEND
+                return err
+            }
+            return l.wal.Sync()
+        }
+
+        func (l *Ledger) recover() error { // runs at every start
+            in, rec := bufio.NewReader(l.wal), make([]byte, recSize)
+            for {
+                _, err := io.ReadFull(in, rec)
+                if err == io.EOF || err == io.ErrUnexpectedEOF {
+                    break // the end, or a record cut off by the crash
+                }
+                if err != nil {
+                    return err
+                }
+                if crc32.ChecksumIEEE(rec[:32]) != binary.LittleEndian.Uint32(rec[32:]) {
+                    break // damaged by the crash, so never committed
+                }
+                v := func(i int) int64 { return int64(binary.LittleEndian.Uint64(rec[i*8:])) }
+                if err := errors.Join(l.put(v(0), v(1)), l.put(v(2), v(3))); err != nil {
+                    return err
+                }
+            }
+            if err := l.data.Sync(); err != nil {
+                return err
+            }
+            return l.wal.Truncate(0) // safe now: the data file has everything
+        }
+      roles: { client: [2, 2], context: [2, 18], strategy: [20, 30], append: [9, 9], sync: [29, 29], apply: [11, 11], pages: [11, 11], recovery: [32, 54], replay: [34, 49] }
+    again:
+      file: checkpoint.go
+      source: |
+        // checkpoint.go: called at the end of Transfer, with the lock held
+        func (l *Ledger) checkpoint() error {
+            info, err := l.wal.Stat()
+            if err != nil || info.Size() < 4<<20 { // about 116,000 transfers
+                return err
+            }
+            if err := l.data.Sync(); err != nil { // first the data ...
+                return err
+            }
+            return l.wal.Truncate(0) // ... and only then forget the log
+        }
+    cost:
+      before: { text: "a crash can leave half a transfer", value: 0.9 }
+      after: { text: "any crash recovers to a committed state", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Know it, rarely write it"
+      note: "`(*os.File).Sync` flushes the file with `fsync`, and `Write` alone does not. `recover` stops at an end of file and returns any other read error, because treating a failed read as the end would throw committed records away. For real use, embed a store such as bbolt or SQLite."
+      seenIn: "`os.File.Sync`, `hash/crc32`, etcd's `wal` package, and Pebble's log."
+
+  python:
+    before:
+      file: ledger.py
+      source: |
+        # ledger.py: one 8-byte balance per account, changed in place
+        def transfer(self, src: int, dst: int, cents: int) -> None:
+            with self.lock:
+                a, b = self.bal[src] - cents, self.bal[dst] + cents
+                if a < 0:
+                    raise InsufficientFunds(src)
+                self._put(src, a)
+                self._put(dst, b)
+                os.fsync(self.data)  # on disk before we say it is done
+                self.bal[src], self.bal[dst] = a, b
+
+        def _put(self, account: int, cents: int) -> None:
+            os.pwrite(self.data, struct.pack("<q", cents), account * 8)
+      roles: { client: [2, 2], context: [2, 10], pages: [12, 13] }
+      change:
+        - { after: 8, add: ["        # power cut before fsync returns: one balance, both or neither may be on disk"] }
+    after:
+      file: ledger.py
+      source: |
+        # ledger.py: the log first, the balances whenever it suits
+        REC = struct.Struct("<qqqq")  # account, its new balance, account, its new balance
+        CRC = struct.Struct("<I")
+
+        def transfer(self, src: int, dst: int, cents: int) -> None:
+            with self.lock:
+                a, b = self.bal[src] - cents, self.bal[dst] + cents
+                if a < 0:
+                    raise InsufficientFunds(src)
+                try:
+                    self._log(src, a, dst, b)  # committed when this returns
+                    self._put(src, a)  # no fsync: the log has it
+                    self._put(dst, b)
+                except OSError:
+                    os.abort()  # state unknown: restart and recover
+                self.bal[src], self.bal[dst] = a, b
+
+        def _log(self, *vals: int) -> None:
+            rec = REC.pack(*vals)
+            self.wal.write(rec + CRC.pack(zlib.crc32(rec)))  # opened with mode "a+b"
+            self.wal.flush()
+            os.fsync(self.wal.fileno())
+
+        def recover(self) -> None:  # runs at every start
+            size = REC.size + CRC.size
+            self.wal.seek(0)
+            while len(buf := self.wal.read(size)) == size:
+                rec, crc = buf[: REC.size], buf[REC.size :]
+                if CRC.pack(zlib.crc32(rec)) != crc:
+                    break  # damaged by the crash, so never committed
+                src, a, dst, b = REC.unpack(rec)
+                self._put(src, a)
+                self._put(dst, b)
+            os.fsync(self.data)
+            self.wal.truncate(0)  # safe now: the data file has everything
+      roles: { client: [5, 5], context: [5, 16], strategy: [18, 22], append: [11, 11], sync: [21, 22], apply: [12, 13], pages: [12, 13], recovery: [24, 35], replay: [27, 33] }
+    again:
+      file: checkpoint.py
+      source: |
+        # checkpoint.py: called at the end of transfer, with the lock held
+        def checkpoint(self) -> None:
+            if os.fstat(self.wal.fileno()).st_size < 4 * 1024 * 1024:  # about 116,000 transfers
+                return
+            os.fsync(self.data)  # first the data ...
+            self.wal.truncate(0)  # ... and only then forget the log
+    cost:
+      before: { text: "a crash can leave half a transfer", value: 0.9 }
+      after: { text: "any crash recovers to a committed state", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Know it, rarely write it"
+      note: "A buffered file needs two steps: `flush()` moves bytes from Python to the kernel, and `os.fsync()` moves them to the disk. Calling only the second one syncs a file that does not have your record yet. `sqlite3` is in the standard library and does all of this for you, so use it before you write a ledger of your own."
+      seenIn: "`os.fsync`, `os.pwrite` (Unix), `zlib.crc32`, and `sqlite3` with `PRAGMA journal_mode=WAL`."
+
+  typescript:
+    before:
+      file: ledger.ts
+      source: |
+        // ledger.ts: one 8-byte balance per account, changed in place
+        transfer(from: number, to: number, cents: bigint): void {
+          const a = this.bal.get(from)! - cents;
+          const b = this.bal.get(to)! + cents;
+          if (a < 0n) throw new InsufficientFunds(from);
+          this.put(from, a);
+          this.put(to, b);
+          fsyncSync(this.data); // on disk before we say it is done
+          this.bal.set(from, a).set(to, b);
+        }
+
+        private put(account: number, cents: bigint): void {
+          const buf = Buffer.alloc(8);
+          buf.writeBigInt64LE(cents);
+          writeSync(this.data, buf, 0, 8, account * 8);
+        }
+      roles: { client: [2, 2], context: [2, 10], pages: [12, 16] }
+      change:
+        - { after: 7, add: ["  // power cut before fsync returns: one balance, both or neither may be on disk"] }
+    after:
+      file: ledger.ts
+      source: |
+        // ledger.ts: the log first, the balances whenever it suits
+        transfer(from: number, to: number, cents: bigint): void {
+          const a = this.bal.get(from)! - cents;
+          const b = this.bal.get(to)! + cents;
+          if (a < 0n) throw new InsufficientFunds(from);
+          try {
+            this.log(from, a, to, b); // committed when this returns
+            this.put(from, a); // no fsync: the log has it
+            this.put(to, b);
+          } catch {
+            process.abort(); // state unknown: restart and recover
+          }
+          this.bal.set(from, a).set(to, b);
+        }
+
+        private log(from: number, a: bigint, to: number, b: bigint): void {
+          const rec = Buffer.alloc(REC_SIZE); // 4 values and a checksum: 36 bytes
+          [BigInt(from), a, BigInt(to), b].forEach((v, i) => rec.writeBigInt64LE(v, i * 8));
+          rec.writeUInt32LE(crc32(rec.subarray(0, 32)), 32); // crc32 from node:zlib
+          if (writeSync(this.wal, rec) !== REC_SIZE) throw new Error("short write"); // opened with "a+"
+          fsyncSync(this.wal);
+        }
+
+        recover(): void { // runs at every start
+          const rec = Buffer.alloc(REC_SIZE);
+          for (let pos = 0; readSync(this.wal, rec, 0, REC_SIZE, pos) === REC_SIZE; pos += REC_SIZE) {
+            if (crc32(rec.subarray(0, 32)) !== rec.readUInt32LE(32)) break; // damaged, so never committed
+            this.put(Number(rec.readBigInt64LE(0)), rec.readBigInt64LE(8));
+            this.put(Number(rec.readBigInt64LE(16)), rec.readBigInt64LE(24));
+          }
+          fsyncSync(this.data);
+          ftruncateSync(this.wal, 0); // safe now: the data file has everything
+        }
+      roles: { client: [2, 2], context: [2, 14], strategy: [16, 22], append: [7, 7], sync: [21, 21], apply: [8, 9], pages: [8, 9], recovery: [24, 33], replay: [26, 30] }
+    again:
+      file: checkpoint.ts
+      source: |
+        // checkpoint.ts: called at the end of transfer
+        private checkpoint(): void {
+          if (fstatSync(this.wal).size < 4 * 1024 * 1024) return; // about 116,000 transfers
+          fsyncSync(this.data); // first the data ...
+          ftruncateSync(this.wal, 0); // ... and only then forget the log
+        }
+    cost:
+      before: { text: "a crash can leave half a transfer", value: 0.9 }
+      after: { text: "any crash recovers to a committed state", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Know it, rarely write it"
+      note: "The synchronous calls block the event loop, and here that is useful: no other transfer can start between the check and the write. With the promise API you would need a queue, because another request can run at each `await`. A terminal with one user can afford the wait of an fsync. A busy server cannot, and should leave the writing to a database."
+      seenIn: "`fs.fsyncSync`, `FileHandle.sync()`, `zlib.crc32`, and `better-sqlite3`, which is synchronous for a similar reason."
+
+  rust:
+    before:
+      file: ledger.rs
+      source: |
+        // ledger.rs: one 8-byte balance per account, changed in place
+        pub fn transfer(&self, from: i64, to: i64, cents: i64) -> Result<(), TransferError> {
+            let mut bal = self.bal.lock().unwrap();
+            let (a, b) = (bal[&from] - cents, bal[&to] + cents);
+            if a < 0 {
+                return Err(TransferError::InsufficientFunds);
+            }
+            self.put(from, a)?;
+            self.put(to, b)?;
+            self.data.sync_data()?; // on disk before we say it is done
+            bal.insert(from, a);
+            bal.insert(to, b);
+            Ok(())
+        }
+
+        fn put(&self, account: i64, cents: i64) -> io::Result<()> {
+            self.data.write_all_at(&cents.to_le_bytes(), account as u64 * 8)
+        }
+      roles: { client: [2, 2], context: [2, 14], pages: [16, 18] }
+      change:
+        - { after: 9, add: ["    // power cut before the sync returns: one balance, both or neither may be on disk"] }
+    after:
+      file: ledger.rs
+      source: |
+        // ledger.rs: the log first, the balances whenever it suits
+        pub fn transfer(&self, from: i64, to: i64, cents: i64) -> Result<(), TransferError> {
+            let mut bal = self.bal.lock().unwrap();
+            let (a, b) = (bal[&from] - cents, bal[&to] + cents);
+            if a < 0 {
+                return Err(TransferError::InsufficientFunds);
+            }
+            self.log([from, a, to, b]) // committed when this returns
+                .and_then(|()| self.put(from, a)) // no sync: the log has it
+                .and_then(|()| self.put(to, b))
+                .unwrap_or_else(|_| std::process::abort()); // state unknown: restart and recover
+            bal.insert(from, a);
+            bal.insert(to, b);
+            Ok(())
+        }
+
+        fn log(&self, vals: [i64; 4]) -> io::Result<()> {
+            let mut rec: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            rec.extend(crc32fast::hash(&rec).to_le_bytes());
+            (&self.wal).write_all(&rec)?; // opened with append(true)
+            self.wal.sync_data()
+        }
+
+        pub fn recover(&self) -> io::Result<()> { // runs at every start
+            let mut log = BufReader::new(&self.wal);
+            let mut rec = [0u8; REC_SIZE]; // 4 values and a checksum: 36 bytes
+            loop {
+                match log.read_exact(&mut rec) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break, // the end, or cut off
+                    Err(e) => return Err(e),
+                }
+                if crc32fast::hash(&rec[..32]).to_le_bytes() != rec[32..] {
+                    break; // damaged by the crash, so never committed
+                }
+                let v = |i: usize| i64::from_le_bytes(rec[i * 8..][..8].try_into().unwrap());
+                self.put(v(0), v(1))?;
+                self.put(v(2), v(3))?;
+            }
+            self.data.sync_data()?;
+            self.wal.set_len(0) // safe now: the data file has everything
+        }
+      roles: { client: [2, 2], context: [2, 15], strategy: [17, 22], append: [8, 8], sync: [21, 21], apply: [9, 10], pages: [9, 10], recovery: [24, 42], replay: [27, 39] }
+    again:
+      file: checkpoint.rs
+      source: |
+        // checkpoint.rs: called at the end of transfer, with the lock held
+        fn checkpoint(&self) -> io::Result<()> {
+            if self.wal.metadata()?.len() < 4 * 1024 * 1024 { // about 116,000 transfers
+                return Ok(());
+            }
+            self.data.sync_data()?; // first the data ...
+            self.wal.set_len(0) // ... and only then forget the log
+        }
+    cost:
+      before: { text: "a crash can leave half a transfer", value: 0.9 }
+      after: { text: "any crash recovers to a committed state", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Know it, rarely write it"
+      note: "`File` has no buffer of its own, so `write_all` hands the bytes to the kernel, and `sync_data` (`fdatasync` on Linux) or `sync_all` forces them to disk. Dropping a `File` closes it and ignores errors, and it does not sync. `write_all_at` comes from the Unix extension trait `std::os::unix::fs::FileExt`."
+      seenIn: "`File::sync_data`, `FileExt::write_all_at`, the `crc32fast` crate, and embedded stores such as `redb` and `rusqlite`."
+
+walk:
+  - text: "The transfer checks the balance in memory and works out both new balances. It puts them in one log record with a checksum."
+    nodes: [client, context]
+    edges: [client>context]
+    role: append
+  - text: "The record is added to the end of the log, and fsync waits until it is on disk. That is the commit. A crash before this moment leaves no valid record, and the transfer never happened."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: sync
+  - text: "Now the balances are written to the data file, with no waiting. The kernel may put them on disk in any order, one long before the other. The log already covers both."
+    nodes: [context, pages]
+    edges: [context>pages]
+    role: apply
+  - text: "After a crash, recovery reads the log from the start and writes every balance again. It does not ask which ones had made it. Writing the same value twice does no harm."
+    nodes: [strategy, recovery, pages]
+    edges: [strategy>recovery, recovery>pages]
+    role: replay
+
+checks:
+  overview:
+    question: "The server loses power just after COMMIT returned. The log was flushed, and the changed data pages were still only in memory. What happens to the transaction?"
+    options:
+      - text: "It is kept. On restart the database reads its changes from the log and applies them to the pages"
+        correct: true
+        why: "Right. The commit counted once its log records were on disk. The pages can be rebuilt from them."
+      - text: "It is lost, because the data files never received it"
+        why: "The data files are behind the log most of the time. That is normal, and recovery closes the gap."
+      - text: "Half of it may be kept, depending on which pages were written"
+        why: "Recovery repeats every logged change that a page is missing, so the state of the pages at the crash does not decide the result."
+  engineer:
+    question: "Someone wants shorter restarts after a crash and proposes a checkpoint every 30 seconds in place of every 5 minutes. What is the price?"
+    options:
+      - text: "More writing in normal operation: pages are flushed more often, and in PostgreSQL more full page images go to the log"
+        correct: true
+        why: "Right. Recovery has less log to read, and you pay for that all day. The first change to a page after each checkpoint logs the whole page."
+      - text: "More transactions lost in a crash"
+        why: "Checkpoints do not affect durability. A commit is safe once its log records are flushed, wherever the last checkpoint was."
+      - text: "Nothing, because a checkpoint only writes a marker to the log"
+        why: "The marker is the small part. Before it counts, all changes up to that point have to be in the data files."
+  deep:
+    question: "A database allows a page with uncommitted changes to be written to disk. Why must the log record of such a change be on disk before the page?"
+    options:
+      - text: "Without it, recovery has no way to know that the page holds a change that must be undone, or what the old value was"
+        correct: true
+        why: "Right. The page alone looks like valid data. In PostgreSQL the row carries its transaction id, so it needs no undo, and the rule still holds because replay relies on it."
+      - text: "Without it, recovery would redo the change twice"
+        why: "Redoing twice is prevented by the log position stored in each page. The danger here is a change that recovery does not know about."
+      - text: "It is only an optimisation, since sequential writes are faster"
+        why: "Log writes are cheap because they are sequential, but the order is about correctness. Swap it, and some crashes cannot be repaired."
+
+reference:
+  roles:
+    - role: Log
+      example: "pg_wal, InnoDB's redo log, our wal file"
+      job: "Holds every change in order. It is the first thing written and the first thing read after a crash."
+    - role: Data pages
+      example: the table files, our data file
+      job: "Hold the current state, usually a little behind the log on disk."
+    - role: Checkpoint
+      example: "checkpoint_timeout, 5 minutes by default"
+      job: "Brings the data files up to a point in the log, so that older log is no longer needed."
+    - role: Recovery
+      example: start-up after a crash
+      job: "Redoes what the pages are missing from the last checkpoint on, and takes back or ignores what never committed."
+  useWhen:
+    - "One change touches several places on disk and must be whole after a crash."
+    - "You need durable writes and cannot wait for every page. A sequential log makes one flush enough."
+    - "You want replicas or point-in-time recovery. Both work by replaying the log."
+  avoidWhen:
+    - "The state is one small file that you rewrite whole. Write a new file, fsync it and rename it."
+    - "The data can be rebuilt from somewhere else, as in a cache."
+    - "You are about to write one for production. SQLite is probably the better answer."
+  tradeoffs:
+    - "Every change is written at least twice, once to the log and later to its page. In return, a commit waits for one short sequential write."
+    - "More time between checkpoints means less writing and a longer recovery."
+    - "Not waiting for the log flush makes commits fast and can lose the latest ones. Turning fsync off altogether can corrupt the database."
+    - "The promise is only as good as the drive. A disk that reports a flush it has not done breaks all of this."
+  lookalikes:
+    - name: "Application log"
+      how: "Text for people. A write-ahead log is binary, read by the database itself, and needed for the data to be right."
+    - name: "Journaling file system"
+      how: "Uses the same idea for its own metadata. In common modes it does not make your two writes to a file atomic."
+    - name: "Event sourcing"
+      how: "Keeps the log as the source of truth for ever. A database discards its log after a checkpoint, because the pages then hold everything."
+---
+
+## [concept] Write-ahead log and recovery
+
+**A database writes what it is about to change to a log, and forces the log to disk, before any changed page may reach the disk. After a crash it reads the log and brings the pages to exactly the committed state.**
+
+This lets the pages be written late, early and in any order. The commit waits for one short write at the end of the log. <Term id="crash-recovery">Recovery</Term> does the rest: it repeats committed changes that the pages are missing and removes changes that were never committed.
+
+<Depth level={2}>
+The <Term id="write-ahead-rule">write-ahead rule</Term> is the one ordering that matters. If a page can reach the disk before its log record, there are crashes that no recovery can repair, because the page then holds a change that nothing else knows about. Everything else about page writes is free, and a database uses that freedom to keep hot pages in memory and write them in batches.
+</Depth>
+
+<Depth level={3}>
+Two freedoms have names. "Steal" means that a page may be written while it holds uncommitted changes, so memory can be reused during a large transaction. "No-force" means that a commit does not have to write its pages. Steal makes <Term id="undo-recovery">undo</Term> necessary, and no-force makes <Term id="redo-recovery">redo</Term> necessary. Most disk-based engines choose both, for speed.
+</Depth>
+
+## [problem] Two balances, changed in place
+
+A service keeps prepaid balances in a file, 8 bytes per account. A transfer computes both new balances, writes them, calls fsync, and only then reports success. The author knew that a write is not on disk until fsync returns.
+
+It passes every test, including one that kills the process in the middle of a transfer and restarts it.
+
+<Depth level={2}>
+Killing the process proves little here. Bytes that were handed to the kernel survive the death of the process, so at worst the kill lands between two writes a few microseconds apart. A power cut also takes the kernel's memory, and that is a different test.
+</Depth>
+
+<Depth level={3}>
+fsync gives a guarantee about the moment it returns: everything written before is on disk. It says nothing about the time before that. The kernel may write dirty pages whenever it likes, in any order, so one of the two balances can reach the disk long before fsync is even called.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** run the balance service inside payment terminals that lose power without warning.
+
+The terminals stand on market stalls and are switched off at the socket. After a month, two of them hold totals that do not add up. In each, one side of a transfer is on disk and the other is not. There is no error in any log, and nothing in the file shows which transfer it was.
+
+<Depth level={2}>
+Calling fsync after each write does not help. It fixes the order of the two writes, and a power cut between them still leaves half a transfer. Two places on a disk cannot be changed in one step. Something else has to decide whether the transfer happened, and it has to be a single write.
+</Depth>
+
+<Depth level={3}>
+Even one write may be cut in half. A disk writes sectors, traditionally 512 bytes, while a database page is 8 or 16 KB, so a power cut can leave a <Term id="torn-page">torn page</Term> with new sectors at the front and old ones behind. PostgreSQL logs a full copy of a page on its first change after a checkpoint and restores that copy. InnoDB writes pages to a separate doublewrite area first and takes the good copy from there.
+</Depth>
+
+## [morph] Write down the change before making it
+
+Drag the slider. A log appears next to the data file, and a recovery step that connects them.
+
+A transfer is now one record with both new balances and a checksum. Once that record is on disk, the transfer has happened, whatever the data file says. The balances are written afterwards, without waiting.
+
+<Depth level={2}>
+The number of fsyncs is the same, one per transfer, so the safe version costs no more waiting than the broken one. A server with many clients does better still. All sessions share one log, and one flush can cover every commit that is waiting, which is <Term id="group-commit">group commit</Term>.
+</Depth>
+
+<Depth level={3}>
+Our log holds new values only, so it can redo and it cannot undo. That is enough because nothing reaches the data file before it is committed. A database cannot promise that for a transaction that changes more pages than fit in memory. It logs enough to go in both directions, or, like PostgreSQL, it writes new row versions and leaves the old ones in place.
+</Depth>
+
+## [walk] Follow one transfer, then a crash
+
+One record, one flush, two lazy writes, and the replay. Use the numbered buttons. At each step, ask what a power cut would leave behind.
+
+<Depth level={2}>
+The checksum answers a question that every log has: where does it end? The crash may have cut the last record short. Recovery stops at the first record that is incomplete or fails its check. That transfer had never been confirmed, so dropping it is correct.
+</Depth>
+
+<Depth level={3}>
+Our replay writes absolute values, so running it twice is harmless. Databases log smaller changes, such as "insert this row in this page", which must not be applied twice. So each page stores the <Term id="lsn">LSN</Term> of the last change it contains, and redo skips records that are not newer than the page. The same number enforces the write-ahead rule: before PostgreSQL writes a page, it flushes the log up to that page's LSN.
+</Depth>
+
+## [again] The same crash, after a year of transfers
+
+The terminals now recover correctly, but the log only shrinks at a restart. One that has run for a year has millions of records, and reading them all again takes too long. So the ledger makes a <Term id="db-checkpoint">checkpoint</Term>. When the log reaches 4 MB, it syncs the data file and then empties the log. A restart never has more than 4 MB to read.
+
+The order matters here too. Empty the log first, and a power cut in between can lose transfers that were already confirmed.
+
+<Depth level={2}>
+PostgreSQL starts a checkpoint every 5 minutes, or earlier when `max_wal_size` (1 GB by default) is about to be exceeded. It spreads the writing over most of the interval so that queries do not feel it. If the server log says that checkpoints are too frequent, raise `max_wal_size`. After that, a crash has more log to replay.
+</Depth>
+
+<Depth level={3}>
+Our checkpoint stops all transfers while it syncs. A database cannot, so it takes note of the log position at the start and flushes pages while new changes keep arriving. Recovery then begins at the noted position, which PostgreSQL calls the redo record. Some pages will already contain changes from after it, and the LSN check skips those.
+</Depth>
+
+## [play] Pull the plug
+
+Two transactions, six log records, three pages. You decide which step runs, which page goes to disk and when the power fails. Then you run recovery and check the total.
+
+Start with the question at the top, and set up its situation with one button. Afterwards, turn off the write-ahead rule and find a crash that cannot be repaired.
+
+## [lens] What each language does with your bytes
+
+The log needs three things from a language: append bytes, force them to disk, and detect damage. All four have them. They differ in what sits between your write and the kernel, which decides what you must call before fsync.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+All four versions stop the process when the log cannot be written, and that is deliberate. After a failed write or fsync you do not know what is on disk, and carrying on would put new records behind a damaged one, where recovery never reaches them. PostgreSQL does the same: a failed fsync of its log is a PANIC, and the server restarts and recovers.
+</Depth>
+
+<Depth level={3}>
+The code assumes Linux or another POSIX system. A new log file also needs an fsync of its directory, or a crash can remove the file itself. fsync does not help against a drive that confirms a flush while the data is still in its volatile cache. Drives with power-loss protection close that gap, and `pg_test_fsync` helps you spot the others: a drive that reports far more flushes per second than its hardware could do is probably not flushing.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-wal-and-crash-recovery" />
+
+### How real engines recover
+
+The playground shows the classic scheme, known as ARIES. It has three passes. Analysis reads the log from the last checkpoint and finds out which transactions were unfinished. Redo repeats every missing change, including those of unfinished transactions. Undo then takes the unfinished ones back, newest change first, and logs each step, so a second crash during recovery does no damage.
+
+InnoDB works along these lines. It applies its redo log before it accepts connections, and rolls back unfinished transactions in the background with its undo logs. PostgreSQL has no undo pass. The rows of an unfinished transaction stay in the pages, every reader ignores them, and vacuum removes them later. SQLite in WAL mode turns it round: new page versions go only to the WAL file, and a checkpoint copies them to the database.
