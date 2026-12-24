@@ -1,0 +1,559 @@
+---
+title: "Transactions and ACID"
+track: databases
+group: Transactions
+order: 20
+summary: "Crash a money transfer at any step. As one transaction it is either all there or not there at all, and once COMMIT has returned it stays. ACID stops there: a retry after a lost answer can still pay twice, and a wrong amount is saved as faithfully as a right one."
+intent: "Know what each letter of ACID promises and where the promise ends, so you can tell which failures the database handles and which ones your code must."
+changeRequest: "Move the payments service to cheaper machines that can be stopped at any moment."
+languages: [go, python, typescript, rust]
+glossary: [db-transaction, acid-properties, autocommit-mode, commit-point, savepoint, idempotency-key, group-commit, synchronous-commit, isolation-level]
+
+prerequisites: [databases/what-a-database-does]
+skills: [transactions]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-transactions-and-acid
+  scenarios:
+    - try: "Predict, then cut the power after the debit."
+      notice: "With three commits, $100 is missing and a record says the transfer happened. In the transaction nothing happened at all."
+    - try: "Cut the power at the other four points and watch the map under each design."
+      notice: "Three commits leave wrong books at two of the five points. One transaction leaves them at none."
+    - try: "Cut after COMMIT returns, then press Retry as a new transfer. Cut there again and retry with the same id."
+      notice: "The transfer had committed and only the answer was lost, so a new id moves the money twice. The same id changes nothing."
+    - try: "Switch off waiting for the disk, or switch on the $90 bug, and cut after the client hears done."
+      notice: "Without the wait, a transfer reported as done disappears whole. With the bug, the transaction keeps books that are $10 short."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 110, w: 110, h: 50, title: payments, sub: transfer $100 }
+      after:  { x: 12, y: 110, w: 110, h: 50, title: payments, sub: transfer $100 }
+    - id: context
+      kind: context
+      before: { x: 204, y: 18, w: 342, h: 236, title: PostgreSQL, sub: each statement alone }
+      after:  { x: 204, y: 18, w: 342, h: 236, title: PostgreSQL, sub: one unit of work }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 220, y: 104, w: 112, h: 62, title: "" }
+      after:  { x: 220, y: 104, w: 112, h: 62, title: transaction, sub: all or nothing }
+    - id: tables
+      kind: concrete
+      before: { x: 224, y: 76, w: 302, h: 60, title: accounts · transfers, sub: 3 statements }
+      after:  { x: 416, y: 62, w: 114, h: 62, title: tables, sub: 3 changes }
+    - id: log
+      kind: concrete
+      before: { x: 224, y: 166, w: 302, h: 60, title: log, sub: 3 commit records }
+      after:  { x: 416, y: 164, w: 114, h: 62, title: log, sub: 1 commit record }
+  edges:
+    - { from: client, to: strategy, label: BEGIN }
+    - { from: strategy, to: tables, label: rows }
+    - { from: strategy, to: log, label: commit }
+
+code:
+  go:
+    before:
+      file: transfer.go
+      source: |
+        // transfer.go: record the transfer, take the money, give the money
+        func Send(ctx context.Context, db *pgxpool.Pool, t Transfer) error {
+            if _, err := db.Exec(ctx,
+                `INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)`,
+                t.ID, t.From, t.To, t.Cents); err != nil {
+                return err
+            }
+            tag, err := db.Exec(ctx,
+                `UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1`, t.Cents, t.From)
+            if err != nil {
+                return err
+            }
+            if tag.RowsAffected() == 0 {
+                return ErrInsufficientFunds
+            }
+            _, err = db.Exec(ctx, `UPDATE accounts SET cents = cents + $1 WHERE id = $2`, t.Cents, t.To)
+            return err
+        }
+      roles: { client: [2, 2], context: [3, 17], tables: [3, 17], log: [3, 17] }
+      change:
+        - { after: 15, add: ["    // the machine can stop here: the debit is committed, the credit is not"] }
+    after:
+      file: transfer.go
+      source: |
+        // transfer.go: the same three statements, one commit
+        func Send(ctx context.Context, db *pgxpool.Pool, t Transfer) error {
+            return pgx.BeginTxFunc(ctx, db, pgx.TxOptions{}, func(tx pgx.Tx) error {
+                tag, err := tx.Exec(ctx,
+                    `INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (id) DO NOTHING`, t.ID, t.From, t.To, t.Cents)
+                if err != nil {
+                    return err
+                }
+                if tag.RowsAffected() == 0 {
+                    return nil // an earlier attempt already committed this transfer
+                }
+                tag, err = tx.Exec(ctx,
+                    `UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1`, t.Cents, t.From)
+                if err != nil {
+                    return err
+                }
+                if tag.RowsAffected() == 0 {
+                    return ErrInsufficientFunds // rolls back the record too
+                }
+                _, err = tx.Exec(ctx, `UPDATE accounts SET cents = cents + $1 WHERE id = $2`, t.Cents, t.To)
+                return err
+            }) // COMMIT returns once its record is on disk
+        }
+      roles: { client: [2, 2], context: [3, 3], begin: [3, 3], record: [4, 12], money: [13, 22], tables: [4, 22], log: [23, 23], commit: [23, 23], strategy: [3, 23] }
+    again:
+      file: handler.go
+      source: |
+        // handler.go: a lost answer is retried with the same transfer id
+        func sendWithRetry(ctx context.Context, db *pgxpool.Pool, t Transfer) error {
+            var err error
+            for attempt := range 4 {
+                err = Send(ctx, db, t) // t.ID was chosen by the client, once
+                if err == nil || errors.Is(err, ErrInsufficientFunds) {
+                    return err
+                }
+                select {
+                case <-ctx.Done():
+                    return ctx.Err()
+                case <-time.After(100 * time.Millisecond << attempt):
+                }
+            }
+            return err
+        }
+    cost:
+      before: { text: "money missing if it stops between two statements", value: 0.9 }
+      after: { text: "0 half-done transfers · a retry changes nothing", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: "Any multi-step write"
+      note: "`pgx.BeginTxFunc` commits when your function returns nil and rolls back when it returns an error. With `database/sql` you write it yourself: `tx, err := db.BeginTx(ctx, nil)`, then `defer tx.Rollback()`, then return the error of `tx.Commit()`. The deferred rollback does nothing after a commit. The usual mistake is calling `db.Exec` inside the function, where it should be `tx.Exec`: it runs on another connection and commits by itself."
+      seenIn: "`pgx.BeginTxFunc`, `sql.DB.BeginTx`, `sql.Tx`. In bbolt, `db.Update(func(tx *bolt.Tx) error)` has the same shape."
+
+  python:
+    before:
+      file: transfer.py
+      source: |
+        # transfer.py: record the transfer, take the money, give the money
+        def send(conn: psycopg.Connection, t: Transfer) -> None:  # conn was opened with autocommit=True
+            conn.execute(
+                "INSERT INTO transfers (id, from_id, to_id, cents) VALUES (%s, %s, %s, %s)",
+                (t.id, t.from_id, t.to_id, t.cents),
+            )
+            cur = conn.execute(
+                "UPDATE accounts SET cents = cents - %s WHERE id = %s AND cents >= %s",
+                (t.cents, t.from_id, t.cents),
+            )
+            if cur.rowcount == 0:
+                raise InsufficientFunds(t.from_id)
+            conn.execute(
+                "UPDATE accounts SET cents = cents + %s WHERE id = %s",
+                (t.cents, t.to_id),
+            )
+      roles: { client: [2, 2], context: [3, 16], tables: [3, 16], log: [3, 16] }
+      change:
+        - { after: 12, add: ["    # the machine can stop here: the debit is committed, the credit is not"] }
+    after:
+      file: transfer.py
+      source: |
+        # transfer.py: the same three statements, one commit
+        def send(conn: psycopg.Connection, t: Transfer) -> None:
+            with conn.transaction():  # COMMIT on a clean exit returns once its record is on disk
+                cur = conn.execute(
+                    "INSERT INTO transfers (id, from_id, to_id, cents) VALUES (%s, %s, %s, %s)"
+                    " ON CONFLICT (id) DO NOTHING",
+                    (t.id, t.from_id, t.to_id, t.cents),
+                )
+                if cur.rowcount == 0:
+                    return  # an earlier attempt already committed this transfer
+                cur = conn.execute(
+                    "UPDATE accounts SET cents = cents - %s WHERE id = %s AND cents >= %s",
+                    (t.cents, t.from_id, t.cents),
+                )
+                if cur.rowcount == 0:
+                    raise InsufficientFunds(t.from_id)  # rolls back the record too
+                conn.execute(
+                    "UPDATE accounts SET cents = cents + %s WHERE id = %s",
+                    (t.cents, t.to_id),
+                )
+      roles: { client: [2, 2], context: [3, 3], begin: [3, 3], log: [3, 3], commit: [3, 3], record: [4, 10], money: [11, 20], tables: [4, 20], strategy: [3, 20] }
+    again:
+      file: handler.py
+      source: |
+        # handler.py: a lost answer is retried with the same transfer id
+        def send_with_retry(pool: ConnectionPool, t: Transfer) -> None:
+            for attempt in range(4):
+                try:
+                    with pool.connection() as conn:
+                        return send(conn, t)  # t.id was chosen by the client, once
+                except psycopg.OperationalError:  # connection lost: committed or not, we cannot tell
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.1 * 2**attempt)
+    cost:
+      before: { text: "money missing if it stops between two statements", value: 0.9 }
+      after: { text: "0 half-done transfers · a retry changes nothing", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: "Any multi-step write"
+      note: "psycopg opens a transaction at the first statement unless the connection is in autocommit mode, so forgetting `conn.commit()` loses the work, and `autocommit=True` gives you the bug in this lesson. `with conn.transaction():` works in both modes. If a transaction is already open on the connection, the block becomes a savepoint inside it, and nothing is permanent until the outer transaction commits."
+      seenIn: "`psycopg.Connection.transaction`, SQLAlchemy's `Session.begin()`, Django's `transaction.atomic()`, and `with conn:` in the standard library's `sqlite3`."
+
+  typescript:
+    before:
+      file: transfer.ts
+      source: |
+        // transfer.ts: record the transfer, take the money, give the money
+        export async function send(pool: Pool, t: Transfer): Promise<void> {
+          await pool.query(
+            "INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)",
+            [t.id, t.from, t.to, t.cents],
+          );
+          const debit = await pool.query(
+            "UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1",
+            [t.cents, t.from],
+          );
+          if (debit.rowCount === 0) throw new InsufficientFunds(t.from);
+          await pool.query("UPDATE accounts SET cents = cents + $1 WHERE id = $2", [t.cents, t.to]);
+        }
+      roles: { client: [2, 2], context: [3, 12], tables: [3, 12], log: [3, 12] }
+      change:
+        - { after: 11, add: ["  // the machine can stop here: the debit is committed, the credit is not"] }
+    after:
+      file: transfer.ts
+      source: |
+        // transfer.ts: the same three statements, one commit
+        export async function send(pool: Pool, t: Transfer): Promise<void> {
+          const db = await pool.connect(); // one connection for the whole transaction
+          try {
+            await db.query("BEGIN");
+            const record = await db.query(
+              `INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)
+               ON CONFLICT (id) DO NOTHING`,
+              [t.id, t.from, t.to, t.cents],
+            );
+            if (record.rowCount === 1) { // 0 means an earlier attempt already committed this transfer
+              const debit = await db.query(
+                "UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1",
+                [t.cents, t.from],
+              );
+              if (debit.rowCount === 0) throw new InsufficientFunds(t.from);
+              await db.query("UPDATE accounts SET cents = cents + $1 WHERE id = $2", [t.cents, t.to]);
+            }
+            await db.query("COMMIT"); // resolves once its record is on disk
+            db.release();
+          } catch (err) {
+            db.release(true); // close the connection: the server rolls back whatever was open
+            throw err;
+          }
+        }
+      roles: { client: [2, 2], context: [3, 3], begin: [5, 5], record: [6, 10], money: [11, 18], tables: [6, 18], log: [19, 19], commit: [19, 19], strategy: [5, 19] }
+    again:
+      file: handler.ts
+      source: |
+        // handler.ts: a lost answer is retried with the same transfer id
+        export async function sendWithRetry(pool: Pool, t: Transfer): Promise<void> {
+          for (let attempt = 0; ; attempt++) {
+            try {
+              return await send(pool, t); // t.id was chosen by the client, once
+            } catch (err) {
+              if (err instanceof InsufficientFunds || attempt === 3) throw err;
+              await setTimeout(100 * 2 ** attempt); // from node:timers/promises
+            }
+          }
+        }
+    cost:
+      before: { text: "money missing if it stops between two statements", value: 0.9 }
+      after: { text: "0 half-done transfers · a retry changes nothing", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: "Any multi-step write"
+      note: "node-postgres has no transaction object. You send `BEGIN` and `COMMIT` as queries on one client from `pool.connect()`. `pool.query` may pick a different connection each time, so a `BEGIN` sent through the pool does not cover the next query. Our error path closes the connection, which is simple and safe even when the network failed; sending `ROLLBACK` first lets the pool keep a healthy connection."
+      seenIn: "`pg`'s `pool.connect()`, Prisma's `$transaction`, Kysely's `db.transaction().execute(fn)`, and `db.transaction(fn)` in `better-sqlite3`."
+
+  rust:
+    before:
+      file: transfer.rs
+      source: |
+        // transfer.rs: record the transfer, take the money, give the money
+        pub async fn send(db: &PgPool, t: &Transfer) -> Result<(), SendError> {
+            sqlx::query("INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)")
+                .bind(t.id).bind(t.from).bind(t.to).bind(t.cents)
+                .execute(db).await?;
+            let debit = sqlx::query("UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1")
+                .bind(t.cents).bind(t.from)
+                .execute(db).await?;
+            if debit.rows_affected() == 0 {
+                return Err(SendError::InsufficientFunds);
+            }
+            sqlx::query("UPDATE accounts SET cents = cents + $1 WHERE id = $2")
+                .bind(t.cents).bind(t.to)
+                .execute(db).await?;
+            Ok(())
+        }
+      roles: { client: [2, 2], context: [3, 14], tables: [3, 14], log: [3, 14] }
+      change:
+        - { after: 11, add: ["    // the machine can stop here: the debit is committed, the credit is not"] }
+    after:
+      file: transfer.rs
+      source: |
+        // transfer.rs: the same three statements, one commit
+        pub async fn send(db: &PgPool, t: &Transfer) -> Result<(), SendError> {
+            let mut tx = db.begin().await?; // dropped without commit() means ROLLBACK
+            let record = sqlx::query(
+                "INSERT INTO transfers (id, from_id, to_id, cents) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(t.id).bind(t.from).bind(t.to).bind(t.cents)
+            .execute(&mut *tx).await?;
+            if record.rows_affected() == 0 {
+                return Ok(()); // an earlier attempt already committed this transfer
+            }
+            let debit = sqlx::query("UPDATE accounts SET cents = cents - $1 WHERE id = $2 AND cents >= $1")
+                .bind(t.cents).bind(t.from)
+                .execute(&mut *tx).await?;
+            if debit.rows_affected() == 0 {
+                return Err(SendError::InsufficientFunds); // rolls back the record too
+            }
+            sqlx::query("UPDATE accounts SET cents = cents + $1 WHERE id = $2")
+                .bind(t.cents).bind(t.to)
+                .execute(&mut *tx).await?;
+            tx.commit().await?; // returns once its record is on disk
+            Ok(())
+        }
+      roles: { client: [2, 2], context: [3, 3], begin: [3, 3], record: [4, 12], money: [13, 21], tables: [4, 21], log: [22, 22], commit: [22, 22], strategy: [3, 22] }
+    again:
+      file: handler.rs
+      source: |
+        // handler.rs: a lost answer is retried with the same transfer id
+        pub async fn send_with_retry(db: &PgPool, t: &Transfer) -> Result<(), SendError> {
+            let mut wait = Duration::from_millis(100);
+            for _ in 0..3 {
+                match send(db, t).await { // t.id was chosen by the client, once
+                    Ok(()) => return Ok(()),
+                    Err(SendError::InsufficientFunds) => return Err(SendError::InsufficientFunds),
+                    Err(SendError::Database(_)) => tokio::time::sleep(wait).await,
+                }
+                wait *= 2;
+            }
+            send(db, t).await
+        }
+    cost:
+      before: { text: "money missing if it stops between two statements", value: 0.9 }
+      after: { text: "0 half-done transfers · a retry changes nothing", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: "Any multi-step write"
+      note: "`db.begin()` returns a `Transaction` that rolls back when it is dropped, so every `?` and early return is safe by default. The commit has to be written, and forgetting it means nothing is saved. `commit()` takes the transaction by value, so using it afterwards does not compile. Passing `db` where you meant `&mut *tx` still compiles, and that statement then commits by itself."
+      seenIn: "`sqlx::Transaction`, `rusqlite::Connection::transaction`, and Diesel's `conn.transaction(|conn| ...)`, which commits on `Ok` and rolls back on `Err`."
+
+walk:
+  - text: "BEGIN opens a transaction on one connection. From here until COMMIT, no other session sees any of the changes, and none of them counts yet."
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: begin
+  - text: "The transfer record goes in first, under an id the client chose. If a row with that id is already there, an earlier attempt has committed, and there is nothing left to do."
+    nodes: [strategy, tables]
+    edges: [strategy>tables]
+    role: record
+  - text: "The debit checks the balance and takes the money in one statement, and then the credit runs. If the balance is too low, the error rolls back the record as well. A power cut anywhere in here has the same effect."
+    nodes: [strategy, tables]
+    edges: [strategy>tables]
+    role: money
+  - text: "COMMIT writes a commit record to the log and waits until it is on disk. That instant is the commit point. Before it, a crash leaves nothing. After it, a crash loses nothing, even if the answer never reaches the client."
+    nodes: [strategy, log]
+    edges: [strategy>log]
+    role: commit
+
+checks:
+  overview:
+    question: "A transfer runs in one transaction. The power goes after the debit and before the credit. What does the database hold after it restarts?"
+    options:
+      - text: "The balances from before the transfer, because the transaction never committed"
+        correct: true
+        why: "Right. There is no commit record in the log, so none of its changes count."
+      - text: "The debit without the credit, because that statement had finished"
+        why: "It had finished inside a transaction, which is not the same as committed. That would be the result without BEGIN."
+      - text: "The whole transfer, because the database completes it on restart"
+        why: "The database cannot know which statements were still to come. It can only keep what was committed."
+  engineer:
+    question: "Your service sends COMMIT and the connection drops before an answer arrives. What should it assume?"
+    options:
+      - text: "The transaction may or may not have committed, so any retry must be harmless if it did, for example through a unique transfer id"
+        correct: true
+        why: "Right. The commit may have finished just before the connection broke. A unique id chosen before the first attempt lets the database recognise the second one."
+      - text: "It rolled back, because a commit only counts when the client receives the answer"
+        why: "The commit point is when the record is on the server's disk. The answer comes later and can be lost."
+      - text: "It committed, because durability guarantees it"
+        why: "Durability covers transactions that reached the commit point. The connection may have dropped before the server even received COMMIT."
+  deep:
+    question: "In PostgreSQL, the second of three statements in a transaction fails. The code logs the error, carries on and sends COMMIT. What happens?"
+    options:
+      - text: "Nothing is saved. The failed statement put the transaction in an aborted state, and COMMIT then ends it as a rollback"
+        correct: true
+        why: "Right. After an error, statements are rejected until the transaction ends or rolls back to a savepoint. COMMIT on such a transaction acts as ROLLBACK, which some drivers report as an error and others only show in the command result."
+      - text: "The first and third statements are saved, because only the second one failed"
+        why: "That would break atomicity. The third statement is rejected as well, since the transaction is already aborted."
+      - text: "The server refuses the COMMIT and keeps the transaction open"
+        why: "The transaction does end. It ends as a rollback."
+
+reference:
+  roles:
+    - role: Atomicity
+      example: debit, credit and record together
+      job: "Promises all of the transaction or none of it, after an error or a crash. It covers this database only, not emails sent or other services called."
+    - role: Consistency
+      example: "CHECK (cents >= 0), a foreign key on to_id"
+      job: "Promises that declared constraints hold at commit. Any rule you did not declare is up to your code."
+    - role: Isolation
+      example: Read Committed by default in PostgreSQL
+      job: "Limits what concurrent transactions see of each other, to the level you choose. The default level is not full isolation."
+    - role: Durability
+      example: the commit record on disk
+      job: "Promises that a transaction reported as committed survives a crash. It does not promise a copy on another machine."
+  useWhen:
+    - "Two or more writes must agree, such as a balance and its history."
+    - "You record that something happened and the effect of it in the same database."
+    - "A failure halfway through would need someone to repair data by hand."
+  avoidWhen:
+    - "There is one statement. It is already atomic by itself."
+    - "The steps include a call to another service. A transaction cannot undo it, and it keeps locks and a connection while you wait. Use an outbox or a saga."
+    - "A batch job touches millions of rows. Commit in chunks that can be resumed, so one failure does not undo hours of work."
+  tradeoffs:
+    - "An open transaction holds a connection and its row locks. Keep it short."
+    - "Each commit waits for a log flush. One transaction for three statements waits once instead of three times."
+    - "Not waiting for the flush (synchronous_commit = off) makes commits faster, and a crash can lose the most recent ones."
+    - "A retry is only safe if you design for it. The database gives you the unique constraint, and you supply the id."
+  lookalikes:
+    - name: "Consistency in CAP"
+      how: "The same word for a different idea. In CAP it means that replicas act like a single up-to-date copy. In ACID it means that the data obeys its rules."
+    - name: "Isolation level"
+      how: "Decides what concurrent transactions can see. A transaction can be fully atomic and durable and still suffer a lost update at a weak level."
+    - name: "Saga"
+      how: "Splits work over several databases into steps with an undo action for each. Other users can see the steps in between."
+---
+
+## [concept] Transactions and ACID
+
+**A transaction groups several changes so that the database keeps all of them or none of them, whatever goes wrong before the commit, and keeps them for good after it.**
+
+<Term id="acid-properties">ACID</Term> names four promises. Atomicity is all or nothing. Consistency means the rules you declared still hold. Isolation keeps concurrent transactions apart. Durability means a finished commit survives a crash. Each promise has an edge, and most bugs live just past it: ACID will not make a retry safe, and it will not notice a wrong amount.
+
+<Depth level={2}>
+Two of the letters are about crashes, and this lesson tests them by cutting the power at every step of a transfer. Isolation is about other sessions running at the same time and has its own lesson. Consistency is the odd one out. The database enforces constraints such as `CHECK`, `UNIQUE` and foreign keys. Everything else you believe about your data, such as the total staying the same during a transfer, holds only if your statements are right.
+</Depth>
+
+<Depth level={3}>
+The <Term id="commit-point">commit point</Term> is one physical event: the commit record reaching durable storage. Everything before it can be forgotten, and everything after it can be rebuilt from the log. That is how several changes on several pages become one step: the outcome depends on a single record, and that record is either valid on disk or not.
+</Depth>
+
+## [problem] A transfer in three statements
+
+A payments service moves money between accounts. It inserts a row in `transfers`, takes the amount from one account if the balance allows it, and adds it to the other. It checks every error. It has been correct in every test and for months in production.
+
+Read it once. Nothing looks missing.
+
+<Depth level={2}>
+No line says when the work is saved. Without `BEGIN`, PostgreSQL runs each statement as its own transaction, which is <Term id="autocommit-mode">autocommit</Term>. So there are three commits, and between them there are two moments when the database holds a state that nobody designed.
+</Depth>
+
+<Depth level={3}>
+In the Go, TypeScript and Rust versions, each call may also run on a different pooled connection. That is harmless for independent statements. It matters as soon as someone adds `BEGIN` through the pool: the `BEGIN` goes to one connection and the next statement to another.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** move the payments service to cheaper machines that can be stopped at any moment.
+
+The code stays the same, and the gaps between its statements start to matter. A machine that stops after the debit leaves Ana $100 poorer and Ben with nothing. The error handling does not help, because no error is returned. The process is gone.
+
+The transfer record makes it worse. It says the transfer exists, so support sees a payment that looks fine.
+
+<Depth level={2}>
+Putting the statements in another order only changes the damage. With the credit first, a crash creates money. With the record last, money moves without a trace. An undo step in the error path does not run when the process dies, and it can fail as well. The window may be only 4 milliseconds, but at 500 transfers a second there are about two inside it whenever the machine stops.
+</Depth>
+
+<Depth level={3}>
+Each of those three commits kept its promise. Every statement was atomic, and every one was durable. The database was told that these were three separate facts and stored them as such. The bug is the missing statement that they belong together.
+</Depth>
+
+## [morph] One BEGIN, one COMMIT
+
+Drag the slider. The three statements stay, and a transaction now wraps them. Three commit records become one.
+
+There is one more change. The insert says `ON CONFLICT (id) DO NOTHING`, and the code stops if the row was already there. That line is for the failure a transaction cannot fix.
+
+<Depth level={2}>
+If COMMIT finishes and the answer is lost, the service cannot tell what happened. It has to retry, and the retry must do nothing when the first attempt succeeded. The transfer id is an <Term id="idempotency-key">idempotency key</Term>. The client picks it once, and the unique constraint makes the second attempt a no-op. It works because the record and the money commit together, so the record is there exactly when the money has moved.
+</Depth>
+
+<Depth level={3}>
+Two attempts can also overlap, when a client times out while the first one is still running. The second `INSERT` then finds a conflicting row that is not committed yet, and it waits for that transaction to end. If the first commits, the second sees the conflict and stops. If the first rolls back, the second goes ahead. PostgreSQL can also tell you the fate of a specific transaction: save `pg_current_xact_id()` during it and ask `pg_xact_status()` later.
+</Depth>
+
+## [walk] Follow one transfer to its commit
+
+BEGIN, the record, the money, and the commit point. Use the numbered buttons, and at each one ask what a power cut would leave.
+
+<Depth level={2}>
+A <Term id="savepoint">savepoint</Term> marks a place inside the transaction that you can return to. It lets you try a statement that may fail, such as an insert that could hit a unique constraint, and carry on after rolling back to it. Work done before the savepoint is kept, and nothing is permanent until the outer COMMIT.
+</Depth>
+
+<Depth level={3}>
+Waiting for the disk is the slow part of a commit. When several sessions commit together, one flush can cover all of their records, which is called <Term id="group-commit">group commit</Term>. With <Term id="synchronous-commit">synchronous_commit</Term> off, COMMIT returns before the flush, and a crash can lose commits from the last moments: at most three times `wal_writer_delay`, according to the documentation. The transactions that are lost are the latest ones, and each is lost whole.
+</Depth>
+
+## [again] The same machines, the same crash
+
+The machine stops after the debit. The database sees the connection end with no COMMIT and rolls the transaction back. Ana has her $100, and there is no record of a transfer that did not happen.
+
+If the machine stops after the commit, the transfer is there. The client retries with the same id in both cases, and the result is one transfer.
+
+<Depth level={2}>
+The retry loop does not need to know which case it is in. It gives up on a real answer such as insufficient funds and repeats on anything else. A production version is stricter and repeats only on lost connections and on errors that mean try again, such as a deadlock or a serialization failure. Two transfers in opposite directions between the same accounts can deadlock, and always locking the lower account id first avoids that.
+</Depth>
+
+<Depth level={3}>
+Durability covers this server's storage. If the disk itself is lost, or a failover promotes a replica that had not received the last records, a committed transaction can be gone. With `synchronous_standby_names` set and `synchronous_commit` on, PostgreSQL also waits until a standby has written the commit record to durable storage. That protects against losing the primary, and every commit pays for a network round trip.
+</Depth>
+
+## [play] Cut the power yourself
+
+One transfer of $100, written both ways. Choose the step after which the power goes, and read the accounts after the restart.
+
+Then try to break the version with the transaction. The retry buttons and the two switches show where ACID stops.
+
+## [lens] How each language marks a transaction
+
+The SQL is the same. The languages differ in how easy it is to forget the end. Go and Python run your code inside a function or a block and finish the transaction for you. Rust rolls back when the value is dropped. With node-postgres you write all three commands yourself.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Every version has the same quiet mistake: one statement inside the block is sent to the pool instead of to the transaction. It runs on another connection, commits by itself and stays when the rest rolls back. It can also wait for a lock that your own transaction holds. Give helper functions the transaction as a parameter, and do not let them reach for a global pool.
+</Depth>
+
+<Depth level={3}>
+Always check the result of the commit itself. A constraint declared `DEFERRABLE INITIALLY DEFERRED` is checked at COMMIT, so a transaction whose statements all succeeded can still fail there. At the serializable level, a conflict with another transaction can surface at COMMIT too. Code that ignores the commit's error reports success for work that was rolled back.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-transactions-and-acid" />
+
+### Who guards which rule
+
+Say each rule about your data out loud and decide who enforces it. A balance never goes below zero: a `CHECK` constraint. A transfer names two real accounts: foreign keys. A transfer happens once: a unique id. In PostgreSQL a `CHECK` sees only its own row, so it cannot say that the credits of a transfer equal its debits. That rule lives in your code, and a scheduled query that compares the total of `transfers` with the balances will tell you when the code is wrong.
