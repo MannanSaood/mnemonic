@@ -1,0 +1,588 @@
+---
+title: "The optimiser and statistics"
+track: databases
+group: Queries
+order: 18
+summary: "The planner picks the plan that is cheapest for the number of rows it expects. If old statistics or related columns make it expect 1 row where there are 100,000, it picks a nested loop and pays for it 100,000 times. Repair the estimate, and the plan repairs itself."
+intent: "Find out why a query suddenly runs with a bad plan, and fix the row estimate that caused it."
+changeRequest: "Send the payout report right after the nightly import instead of in the morning."
+languages: [go, python, typescript, rust]
+glossary: [row-estimate, predicate-selectivity, planner-statistics, extended-statistics, nested-loop-join, hash-join, query-plan, explain-analyze]
+
+prerequisites: [databases/query-operators-and-joins]
+skills: [query-performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-optimizer-and-statistics
+  scenarios:
+    - try: "Predict, then run the three reports."
+      notice: "Two of them were planned for 1 and 1,000 rows and got 100,000. Each made 400,000 page visits where 25,000 would do."
+    - try: "Press ANALYZE payments and run again."
+      notice: "The import is planned correctly now. Yen in Japan is still wrong, because each column on its own was measured correctly all along."
+    - try: "Press CREATE STATISTICS, look at the estimate, then ANALYZE once more."
+      notice: "The new statistics are empty until ANALYZE fills them. Then the estimate jumps to 100,000 and all three plans are the best ones."
+    - try: "Reset, turn nested loops off, and run."
+      notice: "The two bad reports get their hash join. The report for one customer now reads 25,000 pages instead of 200, and the estimates are as wrong as before."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: report, sub: after the import }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: report, sub: after ANALYZE }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: planner, sub: "expects 1 payment today" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: planner, sub: compares costs }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: statistics, sub: "today: 100,000" }
+    - id: loop
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "nested loop", sub: "chosen, runs 100,000 lookups" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: nested loop, sub: for few rows }
+    - id: hash
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "hash join", sub: "looked too expensive for 1 row" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: hash join, sub: chosen }
+  edges:
+    - { from: client, to: context, label: query }
+    - { from: context, to: strategy, label: read }
+    - { from: context, to: hash }
+
+code:
+  go:
+    before:
+      file: payouts.go
+      source: |
+        // payouts.go: load the day's payments at midnight, report what each customer gets
+        const reportAt = "0 6 * * *" // the database is analyzed at 05:00
+
+        func (j *Job) Import(ctx context.Context, src pgx.CopyFromSource) error {
+            _, err := j.db.CopyFrom(ctx, pgx.Identifier{"payments"}, paymentColumns, src)
+            return err
+        }
+
+        func (j *Job) Report(ctx context.Context, day time.Time) ([]Payout, error) {
+            rows, err := j.db.Query(ctx, `
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.settled_on = $1
+                GROUP BY c.id`, day)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Payout])
+        }
+      roles: { hash: [4, 7], client: [9, 9], context: [10, 14], loop: [12, 12] }
+      change:
+        - { line: 2, replace: "const reportAt = \"10 0 * * *\" // right after the import" }
+    after:
+      file: payouts.go
+      source: |
+        // payouts.go: load the day's payments, tell the planner, then report
+        const reportAt = "10 0 * * *" // right after the import
+
+        func (j *Job) Import(ctx context.Context, src pgx.CopyFromSource) error {
+            if _, err := j.db.CopyFrom(ctx, pgx.Identifier{"payments"}, paymentColumns, src); err != nil {
+                return err
+            }
+            _, err := j.db.Exec(ctx, "ANALYZE payments")
+            return err
+        }
+
+        func (j *Job) Report(ctx context.Context, day time.Time) ([]Payout, error) {
+            rows, err := j.db.Query(ctx, `
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.settled_on = $1
+                GROUP BY c.id`, day)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Payout])
+        }
+
+        // migration: country and currency go together, so measure them together
+        // CREATE STATISTICS payments_region (dependencies) ON country, currency FROM payments;
+      roles: { strategy: [8, 8], refresh: [8, 8], client: [12, 12], context: [13, 17], join: [15, 15], loop: [15, 15], hash: [15, 15], estimate: [16, 16] }
+    again:
+      file: region.go
+      source: |
+        // region.go: a second report, on two columns that go together
+        func (j *Job) Region(ctx context.Context, country, currency string) ([]Payout, error) {
+            rows, err := j.db.Query(ctx, `
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.country = $1 AND p.currency = $2
+                GROUP BY c.id`, country, currency)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Payout])
+        }
+    cost:
+      before: { text: "planned for 1 row, 400,000 page visits", value: 0.95 }
+      after: { text: "planned for 100,000 rows, 25,000 page visits", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "After every large change of data"
+      note: "`CopyFrom` loads rows and says nothing to the planner, so the ANALYZE belongs in the same function. `sum` over a `bigint` column returns `numeric` in PostgreSQL. The cast to `bigint` lets pgx scan it into an `int64`."
+      seenIn: "`pgxpool.Pool.CopyFrom`, `pgx.CollectRows`, and migration tools such as goose and golang-migrate, where CREATE STATISTICS belongs."
+
+  python:
+    before:
+      file: payouts.py
+      source: |
+        # payouts.py: load the day's payments at midnight, report what each customer gets
+        REPORT_AT = "0 6 * * *"  # the database is analyzed at 05:00
+
+        def import_day(conn: psycopg.Connection, payments: Iterable[Payment]) -> None:
+            with conn.transaction(), conn.cursor() as cur:
+                with cur.copy(COPY_PAYMENTS) as copy:
+                    for p in payments:
+                        copy.write_row(astuple(p))
+
+        def report(conn: psycopg.Connection, day: date) -> list[Payout]:
+            cur = conn.cursor(row_factory=class_row(Payout))
+            return cur.execute(
+                """
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.settled_on = %s
+                GROUP BY c.id
+                """,
+                (day,),
+            ).fetchall()
+      roles: { hash: [4, 8], client: [10, 10], context: [12, 20], loop: [15, 15] }
+      change:
+        - { line: 2, replace: "REPORT_AT = \"10 0 * * *\"  # right after the import" }
+    after:
+      file: payouts.py
+      source: |
+        # payouts.py: load the day's payments, tell the planner, then report
+        REPORT_AT = "10 0 * * *"  # right after the import
+
+        def import_day(conn: psycopg.Connection, payments: Iterable[Payment]) -> None:
+            with conn.transaction(), conn.cursor() as cur:
+                with cur.copy(COPY_PAYMENTS) as copy:
+                    for p in payments:
+                        copy.write_row(astuple(p))
+                cur.execute("ANALYZE payments")
+
+        def report(conn: psycopg.Connection, day: date) -> list[Payout]:
+            cur = conn.cursor(row_factory=class_row(Payout))
+            return cur.execute(
+                """
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.settled_on = %s
+                GROUP BY c.id
+                """,
+                (day,),
+            ).fetchall()
+
+        # migration: country and currency go together, so measure them together
+        # CREATE STATISTICS payments_region (dependencies) ON country, currency FROM payments;
+      roles: { strategy: [9, 9], refresh: [9, 9], client: [11, 11], context: [13, 21], join: [16, 16], loop: [16, 16], hash: [16, 16], estimate: [17, 17] }
+    again:
+      file: region.py
+      source: |
+        # region.py: a second report, on two columns that go together
+        def region(conn: psycopg.Connection, country: str, currency: str) -> list[Payout]:
+            cur = conn.cursor(row_factory=class_row(Payout))
+            return cur.execute(
+                """
+                SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                FROM payments p JOIN customers c ON c.id = p.customer_id
+                WHERE p.country = %s AND p.currency = %s
+                GROUP BY c.id
+                """,
+                (country, currency),
+            ).fetchall()
+    cost:
+      before: { text: "planned for 1 row, 400,000 page visits", value: 0.95 }
+      after: { text: "planned for 100,000 rows, 25,000 page visits", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "After every large change of data"
+      note: "ANALYZE may run inside the transaction that loaded the rows, and it sees them. Loading and measuring then become visible to others at the same moment. Data tools have the same need: after a large `DataFrame.to_sql`, run ANALYZE before anyone queries the table."
+      seenIn: "`psycopg.Cursor.copy`, and Alembic's `op.execute`, which can hold a CREATE STATISTICS."
+
+  typescript:
+    before:
+      file: payouts.ts
+      source: |
+        // payouts.ts: load the day's payments at midnight, report what each customer gets
+        export const reportAt = "0 6 * * *"; // the database is analyzed at 05:00
+
+        export async function importDay(client: PoolClient, file: Readable): Promise<void> {
+          await pipeline(file, client.query(copyFrom(COPY_PAYMENTS)));
+        }
+
+        export async function report(pool: Pool, day: string): Promise<Payout[]> {
+          const { rows } = await pool.query<Payout>(
+            `SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+             FROM payments p JOIN customers c ON c.id = p.customer_id
+             WHERE p.settled_on = $1
+             GROUP BY c.id`,
+            [day],
+          );
+          return rows;
+        }
+      roles: { hash: [4, 6], client: [8, 8], context: [9, 15], loop: [11, 11] }
+      change:
+        - { line: 2, replace: "export const reportAt = \"10 0 * * *\"; // right after the import" }
+    after:
+      file: payouts.ts
+      source: |
+        // payouts.ts: load the day's payments, tell the planner, then report
+        export const reportAt = "10 0 * * *"; // right after the import
+
+        export async function importDay(client: PoolClient, file: Readable): Promise<void> {
+          await pipeline(file, client.query(copyFrom(COPY_PAYMENTS)));
+          await client.query("ANALYZE payments");
+        }
+
+        export async function report(pool: Pool, day: string): Promise<Payout[]> {
+          const { rows } = await pool.query<Payout>(
+            `SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+             FROM payments p JOIN customers c ON c.id = p.customer_id
+             WHERE p.settled_on = $1
+             GROUP BY c.id`,
+            [day],
+          );
+          return rows;
+        }
+
+        // migration: country and currency go together, so measure them together
+        // CREATE STATISTICS payments_region (dependencies) ON country, currency FROM payments;
+      roles: { strategy: [6, 6], refresh: [6, 6], client: [9, 9], context: [10, 16], join: [12, 12], loop: [12, 12], hash: [12, 12], estimate: [13, 13] }
+    again:
+      file: region.ts
+      source: |
+        // region.ts: a second report, on two columns that go together
+        export async function region(pool: Pool, country: string, currency: string): Promise<Payout[]> {
+          const { rows } = await pool.query<Payout>(
+            `SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+             FROM payments p JOIN customers c ON c.id = p.customer_id
+             WHERE p.country = $1 AND p.currency = $2
+             GROUP BY c.id`,
+            [country, currency],
+          );
+          return rows;
+        }
+    cost:
+      before: { text: "planned for 1 row, 400,000 page visits", value: 0.95 }
+      after: { text: "planned for 100,000 rows, 25,000 page visits", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "After every large change of data"
+      note: "An ORM hides the join and the plan, and it cannot hide the estimate. When a generated query is slow, log its SQL, run it with EXPLAIN ANALYZE and compare the row counts. The day is passed as a string, because node-postgres turns a `Date` into a timestamp in local time, which can be the wrong day."
+      seenIn: "`from` in `pg-copy-streams`, and raw SQL migrations in Prisma and Drizzle, where CREATE STATISTICS belongs."
+
+  rust:
+    before:
+      file: payouts.rs
+      source: |
+        // payouts.rs: load the day's payments at midnight, report what each customer gets
+        pub const REPORT_AT: &str = "0 6 * * *"; // the database is analyzed at 05:00
+
+        pub async fn import_day(db: &PgPool, csv: tokio::fs::File) -> sqlx::Result<()> {
+            let mut copy = db.copy_in_raw(COPY_PAYMENTS).await?;
+            copy.read_from(csv).await?;
+            copy.finish().await?;
+            Ok(())
+        }
+
+        pub async fn report(db: &PgPool, day: NaiveDate) -> sqlx::Result<Vec<Payout>> {
+            sqlx::query_as(
+                "SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                 FROM payments p JOIN customers c ON c.id = p.customer_id
+                 WHERE p.settled_on = $1
+                 GROUP BY c.id",
+            )
+            .bind(day).fetch_all(db).await
+        }
+      roles: { hash: [4, 9], client: [11, 11], context: [12, 18], loop: [14, 14] }
+      change:
+        - { line: 2, replace: "pub const REPORT_AT: &str = \"10 0 * * *\"; // right after the import" }
+    after:
+      file: payouts.rs
+      source: |
+        // payouts.rs: load the day's payments, tell the planner, then report
+        pub const REPORT_AT: &str = "10 0 * * *"; // right after the import
+
+        pub async fn import_day(db: &PgPool, csv: tokio::fs::File) -> sqlx::Result<()> {
+            let mut copy = db.copy_in_raw(COPY_PAYMENTS).await?;
+            copy.read_from(csv).await?;
+            copy.finish().await?;
+            sqlx::query("ANALYZE payments").execute(db).await?;
+            Ok(())
+        }
+
+        pub async fn report(db: &PgPool, day: NaiveDate) -> sqlx::Result<Vec<Payout>> {
+            sqlx::query_as(
+                "SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                 FROM payments p JOIN customers c ON c.id = p.customer_id
+                 WHERE p.settled_on = $1
+                 GROUP BY c.id",
+            )
+            .bind(day).fetch_all(db).await
+        }
+
+        // migration: country and currency go together, so measure them together
+        // CREATE STATISTICS payments_region (dependencies) ON country, currency FROM payments;
+      roles: { strategy: [8, 8], refresh: [8, 8], client: [12, 12], context: [13, 19], join: [15, 15], loop: [15, 15], hash: [15, 15], estimate: [16, 16] }
+    again:
+      file: region.rs
+      source: |
+        // region.rs: a second report, on two columns that go together
+        pub async fn region(db: &PgPool, country: &str, currency: &str) -> sqlx::Result<Vec<Payout>> {
+            sqlx::query_as(
+                "SELECT c.id, c.name, sum(p.amount_cents)::bigint AS cents
+                 FROM payments p JOIN customers c ON c.id = p.customer_id
+                 WHERE p.country = $1 AND p.currency = $2
+                 GROUP BY c.id",
+            )
+            .bind(country).bind(currency).fetch_all(db).await
+        }
+    cost:
+      before: { text: "planned for 1 row, 400,000 page visits", value: 0.95 }
+      after: { text: "planned for 100,000 rows, 25,000 page visits", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "After every large change of data"
+      note: "`finish` completes the COPY, and only then are the rows there to be measured. `sqlx::query!` checks types and column names at compile time. It cannot check whether a plan is good, because that depends on the data in production."
+      seenIn: "`PgPoolCopyExt::copy_in_raw`, `PgCopyIn::read_from`, and SQL files run by `sqlx migrate`."
+
+walk:
+  - text: "The import has added 100,000 rows. ANALYZE takes a sample of the table and records that today's date makes up about 1% of it."
+    nodes: [strategy]
+    edges: []
+    role: refresh
+  - text: "The report asks for today's payments. The planner looks today up in the statistics: 1% of 10,000,000 rows, so it expects about 100,000."
+    nodes: [client, context, strategy]
+    edges: [client>context, context>strategy]
+    role: estimate
+  - text: "It prices both joins for that many rows. A nested loop would need 100,000 lookups in customers. A hash join reads customers once."
+    nodes: [context, loop, hash]
+    edges: []
+    role: join
+  - text: "The hash join is cheaper, so it runs. For a report about one customer with 50 payments, the same comparison picks the nested loop."
+    nodes: [context, hash]
+    edges: [context>hash]
+    role: hash
+
+checks:
+  overview:
+    question: "The same report takes 3 seconds in the morning and several minutes right after a big import. The SQL has not changed. What is the best first suspect?"
+    options:
+      - text: "The planner still has the statistics from before the import, and expects far fewer rows"
+        correct: true
+        why: "Right. It picked a plan for a handful of rows. By morning the statistics had been refreshed."
+      - text: "The import has damaged the indexes"
+        why: "Indexes are kept up to date with every inserted row, or the import would fail."
+      - text: "The table has become too large for the report"
+        why: "It is just as large in the morning, when the report is fast."
+  engineer:
+    question: "A filter on city and postcode expects 3 rows and finds 40,000. You run ANALYZE, and the estimate stays at 3. What now?"
+    options:
+      - text: "Create extended statistics on the two columns, and run ANALYZE again"
+        correct: true
+        why: "Right. Each column was measured correctly. What was missing is that the postcode decides the city, and only statistics on both columns together can say so."
+      - text: "Raise the statistics target of both columns to 10,000"
+        why: "That gives more detail about each column by itself. The planner would still multiply the two selectivities."
+      - text: "Set enable_nestloop to off for the whole server"
+        why: "It hides this symptom and takes the right plan away from every query with few rows. The estimate stays wrong."
+  deep:
+    question: "Three joins in a row each underestimate their result by a factor of 10. Why is the plan as a whole at much greater risk than one factor of 10 suggests?"
+    options:
+      - text: "Each join's estimate is built on the one below, so the errors multiply to a factor of about 1,000 at the top"
+        correct: true
+        why: "Right. The join order and all methods above were chosen for a thousandth of the rows. Look for the lowest node in the plan where the numbers part, and repair that one."
+      - text: "The planner notices the difference while the query runs and starts again"
+        why: "PostgreSQL does not change the plan of a running query. It carries out the plan it has."
+      - text: "It is not: the planner keeps the largest error and ignores the others"
+        why: "The planner does not know that there is an error. It passes the wrong number up as an input to the next estimate."
+
+reference:
+  roles:
+    - role: Statistics
+      example: the view pg_stats
+      job: "Summarise each column from a sample. ANALYZE writes them, and nothing else keeps them current."
+    - role: Estimator
+      example: "selectivity x rows"
+      job: "Turns the conditions of a query into an expected number of rows for each step."
+    - role: Cost model
+      example: "seq_page_cost, random_page_cost"
+      job: "Turns rows and pages into a price for each way to run a step."
+    - role: Plan search
+      example: "join order and join method"
+      job: "Compares the prices of many combinations and keeps the cheapest."
+  useWhen:
+    - "After a bulk load, a backfill or a mass delete: run ANALYZE on that table before the next important query."
+    - "A plan shows expected and real rows a factor of 10 or more apart: start at the lowest such node."
+    - "Filters often combine columns that belong together, such as city and postcode or brand and model: create extended statistics."
+  avoidWhen:
+    - "The estimates are right and the query is still slow. Then look for a missing index or too much work in the query."
+    - "The table changes a little all day. Autovacuum analyses it for you."
+    - "You want statistics on every pair of columns, in case it helps. Each object costs time in ANALYZE and in planning. Create them for pairs you filter on and know to be related."
+  tradeoffs:
+    - "ANALYZE reads a sample, so it is quick on a large table and its numbers are approximate."
+    - "More detail per column gives better estimates, and slows down ANALYZE and planning."
+    - "A plan can change after any ANALYZE. That is the purpose, and it can surprise you."
+    - "Forcing a plan makes it predictable and stops it from adapting when the data changes."
+  lookalikes:
+    - name: "Missing index"
+      how: "The estimate is right, and every available plan is expensive. ANALYZE changes nothing, a new index does."
+    - name: "Generic plan of a prepared statement"
+      how: "The statistics are right, but the plan was made without knowing the parameter's value. It shows up when one value is much more common than the others."
+    - name: "Table bloat"
+      how: "The number of rows is right, and they are spread over many half-empty pages. Every plan reads more than it should."
+---
+
+## [concept] The optimiser and statistics
+
+**The planner does not know how many rows your query will find. It estimates, prices every plan for that number, and takes the cheapest. A bad plan is usually a good plan for the wrong number.**
+
+SQL says what you want and leaves the how to the database. The number that decides is the <Term id="row-estimate">row estimate</Term>. For 50 rows, look up each one's partner in an index. For 100,000 rows, read the other table once and match in memory. Either choice is right for its number and terrible for the other.
+
+<Depth level={2}>
+These are the two joins to know. A <Term id="nested-loop-join">nested loop join</Term> costs a little per row and nothing to start. A <Term id="hash-join">hash join</Term> has to read one side completely first, and then each row is almost free. Somewhere the two costs cross. A wrong estimate matters only if it puts the query on the wrong side of that point. That is why an error of a factor of 3 often goes unnoticed, and one of 1,000 rarely does.
+</Depth>
+
+<Depth level={3}>
+The planner compares costs in its own unit, where one page read in sequence costs 1. By default, a random page costs 4 and handling a row costs 0.01. Then it searches. For a few tables, PostgreSQL considers the join orders exhaustively and builds the best plan for each set of tables from the best plans of smaller sets. The number of orders grows so fast that from 12 tables on it switches to a genetic search, which looks at a part of them. None of this helps if the row counts that go in are wrong.
+</Depth>
+
+## [problem] A report that runs in the morning
+
+A payment service loads the settled payments of the day at midnight, about 100,000 rows. The table `payments` keeps 90 days, about 10 million rows. At 05:00 a maintenance job runs ANALYZE on the whole database. At 06:00 a report joins the day's payments to `customers` and adds up what each one gets. It takes three seconds.
+
+The query is plain and has the right indexes. Nobody has looked at its plan for a year.
+
+<Depth level={2}>
+ANALYZE reads a random sample of the table and stores a summary per column. These are the <Term id="planner-statistics">planner statistics</Term>: how many distinct values there are, which are the most common and how common, and a histogram of the others. For the column `settled_on` the list of common values holds all 90 days, each at about 1%. You can read all this in the view `pg_stats`.
+</Depth>
+
+<Depth level={3}>
+The sample is 300 rows for each unit of the statistics target. With the default target of 100 that is 30,000 rows, whether the table has a million rows or a billion. The target also limits the list of common values and the number of histogram steps to 100. Raise it for a single column with `ALTER TABLE ... ALTER COLUMN ... SET STATISTICS` when its values are unevenly spread and the estimates show it.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** send the payout report right after the nightly import instead of in the morning.
+
+It changes one line, the schedule. The first night, the report runs for several minutes and times out. In the morning someone runs the same query by hand, and it takes three seconds.
+
+At ten past midnight, the statistics are still those of yesterday. They list 90 days, and today is not one of them. The planner expects 1 payment and chooses a nested loop: one lookup in `customers` for one payment. It gets 100,000 payments and makes 100,000 lookups.
+
+<Depth level={2}>
+Autovacuum does not save you here. It runs ANALYZE when the rows changed since the last time exceed 50 plus 10% of the table. That is more than a million rows for this table, and the import adds 100,000. The daily import is always too small to count and always the thing you query. For tables without a usable index, an estimate of 1 is worse still. Scanning a list of 5,000 fees once costs nothing. Scanning it 100,000 times means looking at 500 million rows.
+</Depth>
+
+<Depth level={3}>
+Why 1 and not 0? PostgreSQL adds up the frequencies of the known common values and gives what is left to all other values. Here the 90 days add up to 100%, so nothing is left, and an estimate is never lower than one row. With 400 days in the table the list would hold only a part of them, and an unknown day would get an average share. The same query would be fine. This is why such a problem can stay away for years and then appear when someone shortens the retention.
+</Depth>
+
+## [morph] Give the planner the right number
+
+Drag the slider. The query stays the same. The statistics get a place in the picture, and the chosen join changes.
+
+The import now ends with `ANALYZE payments`. It takes a short time even on a large table, because it reads a sample. The planner then finds today on the list, expects about 100,000 rows, and picks the hash join.
+
+<Depth level={2}>
+The migration at the end of the file is for the second cause. The planner treats conditions as independent and multiplies their <Term id="predicate-selectivity">selectivities</Term>. If 1% of payments are from Japan and 1% are in yen, it expects 1% of 1%, which is 1,000 rows. In truth the yen payments are the Japanese ones, and there are 100,000. No ANALYZE can repair that, since each column by itself is described correctly. <Term id="extended-statistics">Extended statistics</Term> on both columns can.
+</Depth>
+
+<Depth level={3}>
+The kind `dependencies` stores how far one column determines another, from 0 to 1. At 1, the second condition no longer reduces the estimate. It works for equality with constants and for `IN` lists, and not for ranges or `LIKE`. It also assumes that the conditions fit together: for payments from Japan in Swiss francs it would expect far too many. The kind `mcv` stores common combinations, takes more space, and knows which pairs do not occur. `ndistinct` corrects the number of groups in a `GROUP BY` over several columns.
+</Depth>
+
+## [walk] Follow one estimate
+
+From the sample to the expected rows, from the rows to the price, from the price to the plan. Use the numbered buttons.
+
+<Depth level={2}>
+To check it in your database, run the query with <Term id="explain-analyze">EXPLAIN ANALYZE</Term> and read the plan from the bottom. The first number of rows on each line is the estimate, the second is what happened. Find the lowest line where they are far apart. Everything above it was decided with a wrong input, so it makes no sense to argue with the join at the top.
+</Depth>
+
+<Depth level={3}>
+Remember that the real rows are given per loop. An inner scan with `rows=1 loops=100000` returned 100,000 rows in total. If a condition compares a function of a column, such as `lower(email)`, the planner has no statistics for the result and uses a default guess. An index on that expression, or a statistics object on it, makes ANALYZE collect them.
+</Depth>
+
+## [again] A second report, on two columns
+
+Now the finance team wants a report per region: payments from one country in one currency. It filters on the two related columns, and the statistics object for them has been there since the migration. The planner expects 100,000 rows, picks the hash join, and the report is fast on the first night.
+
+<Depth level={2}>
+A statistics object is empty when you create it, and the next ANALYZE fills it. Put both into the migration. Tables that are partitioned need care as well. Autovacuum analyses each partition and never the parent, so run `ANALYZE` on the parent yourself after a large load.
+</Depth>
+
+<Depth level={3}>
+You will meet the advice to force the plan. `SET LOCAL enable_nestloop = off` makes nested loops look very expensive for one transaction, which is useful for a test: if the query becomes fast, the estimate was the problem. As a permanent setting it takes the best plan away from every small query. PostgreSQL has long had no hints in its SQL. Version 19 adds the module `pg_plan_advice`, which can fix parts of a plan, and its own documentation warns that a fixed plan cannot follow the data.
+</Depth>
+
+## [play] Repair three estimates
+
+Three reports join payments to customers. For each one you see the number of rows that the planner expects, on a scale with the point where the hash join becomes cheaper. Run them, and the real number appears next to it.
+
+You have two repairs and one blunt tool. Find out which one helps which report.
+
+## [lens] Where the ANALYZE goes in each language
+
+The driver has no part in the estimate. What differs is the bulk load: each language has its own way to use COPY, and the ANALYZE belongs right behind it, in the same function. Then nobody can load without measuring.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+ANALYZE needs the right to do so. The owner of the table has it, and since PostgreSQL 17 it can be granted to others as `MAINTAIN`. If the role lacks it, PostgreSQL prints a warning and skips the table, and the command still succeeds. Look at `last_analyze` in `pg_stat_user_tables` once after the first deploy.
+</Depth>
+
+<Depth level={3}>
+Make bad estimates visible before users notice them. The module `auto_explain` can log the plans of slow statements with real row counts. A small job can then search for nodes where expected and real rows differ by a factor of 100. In tests, do not check the exact plan, because it depends on the amount of data. Check it against a copy with production-like volume, or not at all.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-optimizer-and-statistics" />
+
+### The report before and after ANALYZE
+
+Shortened to the join and the row counts:
+
+```text
+before ANALYZE
+  Nested Loop            (rows=1)       (actual rows=100000)
+    -> scan payments     (rows=1)       (actual rows=100000)
+    -> Index Scan        (rows=1)       (actual rows=1 loops=100000)
+         on customers
+
+after ANALYZE
+  Hash Join              (rows=100000)  (actual rows=100000)
+    -> scan payments     (rows=100000)  (actual rows=100000)
+    -> Hash
+         -> Seq Scan     (rows=1000000) (actual rows=1000000)
+              on customers
+```
+
+To see which tables wait for fresh statistics, ask how many rows have changed since the last ANALYZE:
+
+```sql
+SELECT relname, n_mod_since_analyze, n_live_tup, last_analyze, last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_mod_since_analyze DESC
+LIMIT 10;
+```
