@@ -1,0 +1,516 @@
+---
+title: Stack or heap
+track: go-internals
+group: Memory
+order: 17
+summary: "The compiler decides where a value lives, and the & sign does not. A value goes to the heap when something may outlive the call, or when its size is unknown or too big for the stack."
+intent: Tell which lines of a hot function allocate, check it with the compiler, and remove only the allocations that cost something.
+changeRequest: Sampling hides the rare errors. Log every request, not 1 in 100.
+languages: [go, python, typescript, rust]
+glossary: [escape-analysis, go-boxing-alloc, go-inlining, go-escape-param-leak, gogc]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/stack-growth]
+skills: [memory-management, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-escape-analysis
+  scenarios:
+    - try: "Make a prediction, then build the function as it is."
+      notice: "The compiler says &Record{...} does not escape. The record is in the stack frame and the call allocates nothing."
+    - try: "Set line 6 to return a pointer and build. Then create the record without the & and build again."
+      notice: "Both versions put 48 bytes on the heap. What counts is who holds the pointer afterwards, not how the record was made."
+    - try: "Get the whole record back to the caller with 0 allocations."
+      notice: "Return the record itself. The caller gets a 40-byte copy, and the heap gets nothing."
+    - try: "Go back to returning the status, and try the buffer sizes size and 100_000."
+      notice: "Nothing keeps the buffer, yet both land on the heap. For size, the message still says does not escape. At 20,000 requests a second the big one makes 2.1 GB of garbage a second."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: code
+      kind: client
+      before: { x: 12, y: 107, w: 132, h: 52, title: Log, sub: "takes &Entry" }
+      after:  { x: 12, y: 107, w: 132, h: 52, title: Log, sub: once per request }
+    - id: compiler
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 107, w: 136, h: 52, title: "" }
+      after:  { x: 204, y: 107, w: 136, h: 52, title: compiler, sub: { go: "who can outlive it?", python: "no such step", typescript: "JIT, when hot", rust: "you decide" } }
+    - id: heap
+      kind: context
+      before: { x: 214, y: 22, w: 334, h: 226, title: heap, sub: "you think: the & puts it here" }
+      after:  { x: 404, y: 107, w: 144, h: 52, title: heap, sub: { go: "boxes, the line", python: "every object", typescript: "most objects", rust: "Box, String, Vec" } }
+    - id: stack
+      kind: concrete
+      appears: after
+      before: { x: 404, y: 24, w: 144, h: 52, title: "" }
+      after:  { x: 404, y: 24, w: 144, h: 52, title: stack, sub: { go: "the Entry", python: "references only", typescript: "calls, some values", rust: "the Entry" } }
+    - id: gc
+      kind: concrete
+      appears: after
+      before: { x: 404, y: 194, w: 144, h: 52, title: "" }
+      after:  { x: 404, y: 194, w: 144, h: 52, title: { go: "GC", python: "refcounts", typescript: "GC", rust: "drop" }, sub: frees it later }
+  edges:
+    - { from: code, to: compiler }
+    - { from: compiler, to: stack }
+    - { from: compiler, to: heap }
+    - { from: heap, to: gc }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: access.go
+      source: |
+        // access.go
+        type Entry struct {
+            Method, Path string
+            Status       int
+            Took         time.Duration
+        }
+
+        func newEntry(r *http.Request, status int, took time.Duration) *Entry {
+            return &Entry{r.Method, r.URL.Path, status, took} // a pointer, to save a copy
+        }
+
+        func (l *Logger) Log(r *http.Request, status int, took time.Duration) {
+            if rand.IntN(100) != 0 { // log 1 request in 100
+                return
+            }
+            e := newEntry(r, status, took)
+            line := fmt.Sprintf("%s %s %d %d\n", e.Method, e.Path, e.Status, e.Took.Microseconds())
+            l.w.Write([]byte(line)) // l.w is an io.Writer
+        }
+      roles: { code: [12, 19], heap: [8, 10] }
+      change:
+        - { line: 13, replace: "    if !l.enabled { // log every request" }
+        - { line: 17, replace: '    line := fmt.Sprintf("%s %s %d %d\n", e.Method, e.Path, e.Status, e.Took.Microseconds()) // 5 allocations' }
+        - { line: 18, replace: "    l.w.Write([]byte(line)) // 1 more" }
+    after:
+      file: access.go
+      source: |
+        // access.go
+        type Entry struct {
+            Method, Path string
+            Status       int
+            Took         time.Duration
+        }
+
+        func newEntry(r *http.Request, status int, took time.Duration) *Entry {
+            return &Entry{r.Method, r.URL.Path, status, took} // unchanged, and still on the stack
+        }
+
+        func (l *Logger) Log(r *http.Request, status int, took time.Duration) {
+            e := newEntry(r, status, took)
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            b := l.w.AvailableBuffer() // l.w is a *bufio.Writer: use its own free space
+            b = append(b, e.Method...)
+            b = append(b, ' ')
+            b = append(b, e.Path...)
+            b = append(b, ' ')
+            b = strconv.AppendInt(b, int64(e.Status), 10)
+            b = append(b, ' ')
+            b = strconv.AppendInt(b, e.Took.Microseconds(), 10)
+            l.w.Write(append(b, '\n'))
+        }
+      roles: { code: [12, 25], compiler: [8, 10], heap: [16, 16], stack: [13, 13], gc: [16, 24], inline: [13, 13], stay: [8, 10], box: [21, 23], line: [16, 24], clean: [16, 16] }
+    again:
+      file: every request logged
+      source: |
+        // go test -bench Log -benchmem
+        // before: 112 B/op   6 allocs/op
+        // after:    0 B/op   0 allocs/op
+    cost:
+      before: { text: "6 heap allocations per request", value: 0.75 }
+      after: { text: "0 heap allocations per request", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: On hot paths
+      note: 'You never choose the stack or the heap in Go source. `new(T)` and `&T{}` may stay on the stack, and a plain `var` may move to the heap. Write the clear version first. When a profile shows that a line allocates a lot, ask the compiler why.'
+      seenIn: '`go build -gcflags=-m`, `b.ReportAllocs()`, `strconv.AppendInt`, `(*bufio.Writer).AvailableBuffer`, and `(*slog.Logger).LogAttrs`, which avoids boxing common values.'
+
+  python:
+    before:
+      file: access.py
+      source: |
+        # access.py
+        @dataclass
+        class Entry:
+            method: str
+            path: str
+            status: int
+            took_us: int
+
+        class AccessLog:
+            def __init__(self, out: TextIO) -> None:
+                self._out = out
+
+            def log(self, method: str, path: str, status: int, took_us: int) -> None:
+                if random.randrange(100) != 0:  # log 1 request in 100
+                    return
+                e = Entry(method, path, status, took_us)
+                self._out.write(f"{e.method} {e.path} {e.status} {e.took_us}\n")
+      roles: { code: [13, 17], heap: [2, 7] }
+      change:
+        - { line: 14, replace: "        if not self.enabled:  # log every request" }
+        - { line: 16, replace: "        e = Entry(method, path, status, took_us)  # built, read once, thrown away" }
+    after:
+      file: access.py
+      source: |
+        # access.py
+        class AccessLog:
+            def __init__(self, out: TextIO) -> None:
+                self._out = out  # buffered text file
+
+            def log(self, method: str, path: str, status: int, took_us: int) -> None:
+                # no Entry: the arguments already exist, so only the line is new
+                self._out.write(f"{method} {path} {status} {took_us}\n")
+      roles: { code: [6, 8], compiler: [7, 7], heap: [8, 8], stack: [6, 6], gc: [8, 8], inline: [6, 6], stay: [6, 7], box: [8, 8], line: [8, 8], clean: [8, 8] }
+    again:
+      file: every request logged
+      source: |
+        # one string per request, freed as soon as write returns
+        # the Entry object is gone, with its constructor call
+    cost:
+      before: { text: "an Entry and a string per request", value: 0.6 }
+      after: { text: "a string per request", value: 0.3 }
+    lens:
+      need: 1
+      needLabel: No choice here
+      note: 'In CPython every object is on the heap, and a function''s frame holds only references. There is no escape analysis to work with. The lever is to create fewer objects on a hot path, and to use `slots=True` for small records that you do need.'
+      seenIn: '`tracemalloc` shows which lines allocate the memory still in use. `dataclass(slots=True)` drops the per-instance dictionary.'
+
+  typescript:
+    before:
+      file: access.ts
+      source: |
+        // access.ts
+        interface Entry { method: string; path: string; status: number; tookUs: number }
+
+        const newEntry = (method: string, path: string, status: number, tookUs: number): Entry =>
+          ({ method, path, status, tookUs });
+
+        class AccessLog {
+          constructor(private out: Writable) {}
+
+          log(method: string, path: string, status: number, tookUs: number): void {
+            if (Math.random() >= 0.01) return; // log 1 request in 100
+            const e = newEntry(method, path, status, tookUs);
+            this.out.write(JSON.stringify(e) + "\n");
+          }
+        }
+      roles: { code: [10, 14], heap: [4, 5] }
+      change:
+        - { line: 11, replace: "    if (!this.enabled) return; // log every request" }
+        - { line: 13, replace: '    this.out.write(JSON.stringify(e) + "\n"); // e is passed to code outside this function' }
+    after:
+      file: access.ts
+      source: |
+        // access.ts
+        class AccessLog {
+          constructor(private out: Writable) {}
+
+          log(method: string, path: string, status: number, tookUs: number): void {
+            // no Entry object: only the line is new
+            this.out.write(`${method} ${path} ${status} ${tookUs}\n`);
+          }
+        }
+      roles: { code: [5, 8], compiler: [6, 6], heap: [7, 7], stack: [5, 5], gc: [7, 7], inline: [5, 5], stay: [5, 6], box: [7, 7], line: [7, 7], clean: [7, 7] }
+    again:
+      file: every request logged
+      source: |
+        // one string per request
+        // short-lived, so V8's young-generation GC clears it cheaply
+    cost:
+      before: { text: "an object and its JSON per request", value: 0.6 }
+      after: { text: "a string per request", value: 0.3 }
+    lens:
+      need: 1
+      needLabel: Out of sight
+      note: 'V8''s optimising compiler does escape analysis too. When a hot function creates an object that never leaves it, the compiler can drop the object and keep its fields. You cannot see or rely on the decision from JavaScript, and it does not apply to objects handed to code that the compiler has not inlined.'
+      seenIn: 'The allocation sampling view in Chrome DevTools, and `node --heap-prof`.'
+
+  rust:
+    before:
+      file: access.rs
+      source: |
+        // access.rs
+        struct Entry<'a> { method: &'a str, path: &'a str, status: u16, took: Duration }
+
+        fn new_entry<'a>(method: &'a str, path: &'a str, status: u16, took: Duration) -> Box<Entry<'a>> {
+            Box::new(Entry { method, path, status, took }) // boxed, to save a copy
+        }
+
+        impl AccessLog {
+            pub fn log(&self, method: &str, path: &str, status: u16, took: Duration) -> io::Result<()> {
+                if self.seen.fetch_add(1, Ordering::Relaxed) % 100 != 0 { // 1 request in 100
+                    return Ok(());
+                }
+                let e = new_entry(method, path, status, took);
+                let line = format!("{} {} {} {}\n", e.method, e.path, e.status, e.took.as_micros());
+                self.out.lock().unwrap().write_all(line.as_bytes())
+            }
+        }
+      roles: { code: [9, 16], heap: [4, 6] }
+      change:
+        - { line: 10, replace: "        if !self.enabled { // log every request" }
+        - { line: 13, replace: "        let e = new_entry(method, path, status, took); // Box::new asks for the heap" }
+        - { line: 14, replace: '        let line = format!("{} {} {} {}\n", e.method, e.path, e.status, e.took.as_micros()); // a String' }
+    after:
+      file: access.rs
+      source: |
+        // access.rs
+        struct Entry<'a> { method: &'a str, path: &'a str, status: u16, took: Duration }
+
+        impl AccessLog {
+            pub fn log(&self, method: &str, path: &str, status: u16, took: Duration) -> io::Result<()> {
+                let e = Entry { method, path, status, took }; // a value, on the stack
+                let mut out = self.out.lock().unwrap(); // Mutex<BufWriter<File>>
+                writeln!(out, "{} {} {} {}", e.method, e.path, e.status, e.took.as_micros())
+            }
+        }
+      roles: { code: [5, 9], compiler: [6, 6], heap: [7, 7], stack: [6, 6], gc: [7, 8], inline: [6, 6], stay: [6, 6], box: [8, 8], line: [8, 8], clean: [7, 8] }
+    again:
+      file: every request logged
+      source: |
+        // the Entry is a local value
+        // writeln! formats straight into the BufWriter's buffer
+        // no Box, no String
+    cost:
+      before: { text: "a Box and a String per request", value: 0.6 }
+      after: { text: "0 heap allocations per request", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: You write it
+      note: 'A local value is on the stack, and the heap appears only where a type asks for it: `Box`, `Vec`, `String`, `Rc`, `Arc`. Returning a reference to a local is a compile error, so nothing needs to move behind your back. The habit to unlearn is boxing to avoid a copy of a few words.'
+      seenIn: '`Box::new`, `format!` (allocates a `String`) and `write!` (formats into something you already have).'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "The Go compiler reads the first version. newEntry is small, so its body is inlined into Log. The &Entry is now created and used in one function."
+    nodes: [code, compiler]
+    edges: [code>compiler]
+    role: inline
+  - text: "It follows every pointer to the Entry. None is stored, returned or sent anywhere that outlives Log. The Entry stays in the stack frame, & and all."
+    nodes: [compiler, stack]
+    edges: [compiler>stack]
+    role: stay
+  - text: "Sprintf takes its arguments as any. Each value is copied into memory that an interface can point at, and Sprintf may keep that pointer. So the four values go to the heap."
+    nodes: [compiler, heap]
+    edges: [compiler>heap]
+    role: box
+  - text: "The finished line has no fixed size, so Sprintf allocates it. Turning it into bytes copies it again, and Write is called through an interface. The compiler cannot see who receives the bytes, so they go to the heap."
+    nodes: [compiler, heap]
+    edges: [compiler>heap]
+    role: line
+  - text: "At run time that is 6 blocks and 112 bytes per request. Each block takes time to allocate, and together they bring the next GC cycle closer. The new version writes into a buffer that already exists."
+    nodes: [heap, gc]
+    edges: [heap>gc]
+    role: clean
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A Go function creates a local struct and ends with return &s. What happens to s?"
+    options:
+      - text: The compiler puts it on the heap, because the caller still has a pointer to it.
+        correct: true
+        why: Right. The pointer outlives the call, so the value must too. The program is safe, and it costs one heap allocation, unless inlining shows that the pointer goes no further.
+      - text: It is on the stack, and the pointer is invalid after the return.
+        why: That is a bug in C. The Go compiler sees that the pointer leaves the function and moves the value.
+      - text: It goes to the heap because it was created with &. Any & does that.
+        why: The & alone decides nothing. If the pointer only goes down into other calls, the value can stay on the stack.
+  engineer:
+    question: "go build -gcflags=-m says make([]byte, n) does not escape, but the benchmark shows 1 alloc/op on that line. n is 4096. Why?"
+    options:
+      - text: Nothing outlives the call, but the size is not known at compile time, so a 4096-byte buffer still comes from the heap.
+        correct: true
+        why: Right. Since Go 1.25 such a make uses a 32-byte stack buffer when the size fits, and the heap when it does not. A constant size within the limit would stay on the stack.
+      - text: The message is about the slice header. The bytes always go to the heap.
+        why: The bytes of a make can stay on the stack too, when the size is a small constant and nothing keeps them.
+      - text: The benchmark counts stack allocations as well.
+        why: allocs/op counts heap allocations only. A stack frame costs no allocation.
+  deep:
+    question: "newEntry returns &Entry{...}, and its caller only reads the fields. You add //go:noinline to newEntry. What changes?"
+    options:
+      - text: The Entry now goes to the heap, because newEntry is compiled as a function that returns a pointer to it.
+        correct: true
+        why: Right. Without inlining, the frame that would hold the Entry is gone when newEntry returns. Inlined, the Entry belongs to the caller's frame.
+      - text: Nothing. The compiler analyses across calls, so it knows that the caller only reads.
+        why: It does carry facts across calls, about what a function does with its parameters. A result that points into the callee's own frame must be on the heap whatever the caller does.
+      - text: The Entry moves to the caller's stack frame.
+        why: That is what inlining achieved. A function that is not inlined cannot place a value in its caller's frame through a pointer result.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Stack frame
+      example: "e in Log"
+      job: Holds values that die with the call. Costs nothing to free.
+    - role: Heap
+      example: the formatted line
+      job: Holds values that may outlive the call, or do not fit the frame. The GC frees them.
+    - role: Escape analysis
+      example: "-gcflags=-m"
+      job: Follows where each address can go, at compile time, and picks the stack or the heap.
+    - role: Inlining
+      example: newEntry inside Log
+      job: Puts a small callee's body into the caller, so the analysis sees more and more values can stay.
+  useWhen:
+    - An allocation profile shows one line making a large share of the garbage.
+    - A function runs for every request, row or packet.
+    - A benchmark's allocs/op went up after a small change.
+  avoidWhen:
+    - The code runs rarely. One allocation is far cheaper than an unclear function.
+    - You would return a struct by pointer only to save a copy. Measure first, since small copies are cheap.
+    - You would share a buffer between goroutines to save an allocation.
+  tradeoffs:
+    - Returning a value copies it and can avoid the heap. Returning a pointer shares it and usually allocates.
+    - Append-style functions avoid allocations and are longer to read than Sprintf.
+    - Fewer allocations mean fewer GC cycles. A larger GOGC does the same by using more memory.
+  lookalikes:
+    - name: Stack growth
+      how: The whole stack is copied to a larger block when it runs out. Values on it stay on the stack.
+    - name: sync.Pool
+      how: Reuses heap objects between calls. Escape analysis avoids making them in the first place.
+    - name: Rust's Box
+      how: The programmer asks for the heap in the type. The Go compiler decides for you.
+---
+
+## [concept] The compiler decides, not the ampersand
+
+**A Go value lives on the stack if the compiler can prove that nothing uses it after the call. Otherwise it goes to the heap, and the garbage collector has to free it.**
+
+The `&` sign does not choose. A value created with `&` can stay on the stack, and a plain variable can move to the heap.
+
+<Depth level={2}>
+The proof is called <Term id="escape-analysis">escape analysis</Term>. A value escapes when its address may reach something that lives longer than the call: a caller, a package variable, another goroutine, or a function that might keep it. Values that are too big for the frame, or whose size is only known at run time, go to the heap as well.
+
+Stack memory is free to release, since the whole frame goes at once. A heap block takes work to allocate, and it brings the next GC cycle closer.
+</Depth>
+
+<Depth level={3}>
+The compiler builds a graph. Each variable and each `new`, `make` or `&T{}` is a node, and each assignment is an edge that records whether an address was taken or a pointer followed. If a path carries a value's address to the heap or to something that outlives it, the value is allocated on the heap. The code is in `cmd/compile/internal/escape`.
+</Depth>
+
+## [problem] An access log that saves copies
+
+An API writes one line per request to its access log. The author returned `*Entry` from the constructor, so that the struct would not be copied. Only 1 request in 100 is logged, so nobody ever looked at the cost.
+
+<Depth level={2}>
+Two beliefs are built in. A pointer is cheaper than a copy, and the `&` is the line that allocates. For a struct of a few words the first is doubtful. The second is wrong here.
+</Depth>
+
+<Depth level={3}>
+An `Entry` is 48 bytes on a 64-bit machine: two strings of two words each, and two more words. Copying six words takes a handful of instructions.
+</Depth>
+
+## [pain] A hundred times more garbage
+
+**Change request:** sampling hides the rare errors. Log every request.
+
+At 20,000 requests a second the log goes from 1,200 heap allocations a second to 120,000. An allocation profile now points at `Log`.
+
+<Depth level={2}>
+<Lang only="go">Someone blames the pointer and makes `newEntry` return an `Entry`. The benchmark does not move: 6 allocations and 112 bytes per call, as before. The `Entry` was never on the heap. The cost is in the two lines that look harmless, `Sprintf` and `[]byte(line)`.</Lang>
+<Lang only="python">Python has no stack to move the entry to. The `Entry` is an object with a constructor call, and it exists only to be read once by the next line.</Lang>
+<Lang only="typescript">V8 may remove an object that never leaves a hot function. This one is handed to `JSON.stringify`, so it has to exist.</Lang>
+<Lang only="rust">Here the author did ask for the heap, twice. `Box::new` allocates the entry and `format!` allocates the line.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">The six are the two strings' headers (16 bytes each), the status and the duration (8 bytes each), the string that `Sprintf` returns (32) and its copy as bytes (32). The count depends on the values: the runtime does not allocate to box an integer below 256, so status 200 costs one less than status 404.</Lang>
+<Lang only="python">CPython frees these at once, when the last reference goes. The cost is the work of creating them, not a later pause.</Lang>
+<Lang only="typescript">Short-lived objects die in V8's young generation, whose collections cost by what survives. Even so, more allocation means more collections.</Lang>
+<Lang only="rust">There is no collector. Each allocation costs a call to the allocator, and a second call to free it.</Lang>
+</Depth>
+
+## [morph] From a rule about & to a question about lifetime
+
+Drag the slider. The single box you blamed becomes a decision. The compiler sits between your code and memory, and sends each value one way or the other.
+
+The new code keeps `newEntry` exactly as it was. It stops handing values to a function that takes `any`, and it writes into memory that already exists.
+
+<Depth level={2}>
+Three moves cover most hot functions. Give `make` a small constant size when you know a bound. Return small structs by value. Append into a buffer that the caller or the writer owns, using `strconv.AppendInt` and friends in place of `Sprintf`.
+
+Putting a value into an interface that may be kept is called <Term id="go-boxing-alloc">boxing</Term>, and it hides in every call that takes `any`.
+</Depth>
+
+<Depth level={3}>
+`AvailableBuffer` returns an empty slice over the free part of the `bufio.Writer`'s buffer, and it exists for this append-then-`Write` use. If the line does not fit in the free space, `append` allocates a larger slice as usual. The slice is valid only until the next write, so the lock must cover both.
+</Depth>
+
+## [walk] Follow four values through the compiler
+
+One build of the first version, then one call. Step through where each value ends up.
+
+<Depth level={3}>
+<Lang only="go"><Term id="go-inlining">Inlining</Term> runs before escape analysis, which is why the entry can stay. For calls that are not inlined, the compiler stores a summary of what happens to each parameter. You see it as <Term id="go-escape-param-leak">leaking param</Term> in the output. A call through an interface or a function value has no summary, unless the compiler can work out the concrete type, so its pointer arguments are assumed to escape.</Lang>
+<Lang only="python">None of these steps exist in CPython. A call creates a frame of references, and each new object is allocated on the interpreter's heap.</Lang>
+<Lang only="typescript">In V8 a similar step runs in the optimising compiler, only for hot functions, and only on what it has inlined.</Lang>
+<Lang only="rust">The borrow checker answers the lifetime question in place of this step. If a reference would outlive its value, the program does not compile.</Lang>
+</Depth>
+
+## [again] Every request, no garbage
+
+The same traffic with every request logged. In Go the log line now allocates nothing, and the entry is still built with `&`.
+
+<Depth level={2}>
+Keep it that way with a benchmark. `testing.AllocsPerRun` in an ordinary test can fail the build when a hot function starts to allocate. Compiler decisions change between releases, so a test is safer than a comment.
+</Depth>
+
+<Depth level={3}>
+Go 1.26 goes further for slices: an `append` that starts from an empty slice can use a small stack buffer first. If a slice built that way is returned, it is copied to the heap once, at its final size.
+</Depth>
+
+## [play] Edit the function, move the value
+
+A small handler, three lines you can edit, and the messages of the real compiler. Predict where the record lives, then try to move it to the heap and back.
+
+The table keeps each version you build, with the garbage it makes at your request rate.
+
+## [lens] Who decides where a value lives
+
+In Go the compiler decides, and tells you if you ask. In Rust you decide, in the type. In Python everything is on the heap. In V8 the optimiser may remove an object, and does not say so.
+
+<Depth level={2}>
+What carries over is the habit of looking for work that a hot path throws away: an object built to be read once, or a string built to be copied into a buffer.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-escape-analysis" />
+
+### Reading -gcflags=-m
+
+| Message | Meaning |
+|---|---|
+| `&Entry{...} does not escape` | It stays in the stack frame |
+| `&Entry{...} escapes to heap` | This expression allocates |
+| `moved to heap: e` | The variable `e` is allocated on the heap, because its address outlives the call |
+| `leaking param: p` | The function lets `p` reach the heap or a result. The caller's value may have to escape |
+| `inlining call to newEntry` | The callee's body is analysed as part of the caller |
+| `make([]byte, n) does not escape` | Nothing keeps it. With a variable size over 32 bytes it is still allocated on the heap |
+
+Use `-gcflags=-m=2` to see the path by which a value escapes.
+
+### Limits in Go 1.25
+
+| What | Stays on the stack up to |
+|---|---|
+| A declared variable, such as `var x T` | 128 KiB |
+| `new(T)`, `&T{}`, and `make` with a constant size | 64 KiB |
+| `make` with a size known only at run time | 32 bytes |
