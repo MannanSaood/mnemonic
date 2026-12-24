@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify staged lessons in the clean build copy: check, tests and typecheck side by side, then a
-# full build. Usage: scripts/verify-copy.sh   (stage lessons first with scripts/stage-lesson.sh)
+# full build. Usage: scripts/verify-copy.sh   (stage lessons first with scripts/batch.mjs stage)
 cd "$(dirname "$0")/../../mnemonic-ci" || exit 1
 log=$(mktemp -d)
 node scripts/gen-registry.mjs
