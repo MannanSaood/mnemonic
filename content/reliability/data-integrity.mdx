@@ -1,0 +1,628 @@
+---
+title: "Data integrity: what you read is what you wrote"
+track: reliability
+group: Data integrity
+order: 21
+summary: A replica copies your mistake within seconds, so it is no backup, and a backup nobody has restored is only a hope. What counts is how far back you can go and how long the restore takes, and you know both only after measuring them.
+intent: Be able to undo a wrong change to your data, however it happened and even when you notice it late.
+changeRequest: A migration set 40,000 order totals to zero. The replica has the same zeros and the last ten backup files are empty. Make sure we can get data back next time.
+languages: [go, python, typescript, rust]
+glossary: [replica-vs-backup, recovery-point, recovery-time, point-in-time-recovery, soft-deletion, restore-drill, asynchronous-replication]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [reliability/consensus-for-critical-state]
+skills: [reliability]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: reliability-data-integrity
+  scenarios:
+    - try: "Predict, then make the mistake with only a live replica. After that, change the mistake to Dead disk."
+      notice: "The replica gives nothing back after a bad update, and everything back in 6 minutes after a dead disk."
+    - try: "Go back to Bad update and choose Nightly backups, with the restore never tried."
+      notice: "Seven backups, all empty. The job broke ten days ago, and this is how you found out."
+    - try: "Try a restore every week. Then add the change log."
+      notice: "Nightly loses 12 hours of changes and takes 5 hours. The change log loses none and takes 6 hours."
+    - try: "Keep that setup and notice the mistake after 20 days. Then keep backups for 30 days."
+      notice: "With 7 days of backups, every copy already contains the mistake. With 30 days you get everything back."
+    - try: "Set the database to 2.4 TB."
+      notice: "Still nothing lost, but the restore takes 18 hours and breaks the promise. Only a measured restore could have told you."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: opener
+      kind: client
+      before: { x: 12, y: 107, w: 92, h: 56, title: App, sub: writes orders }
+      after:  { x: 12, y: 107, w: 92, h: 56, title: App, sub: writes orders }
+    - id: context
+      kind: context
+      before: { x: 146, y: 14, w: 402, h: 242, title: Safe, sub: we think }
+      after:  { x: 134, y: 107, w: 108, h: 56, title: Primary, sub: live data }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 276, y: 107, w: 112, h: 56, title: "" }
+      after:  { x: 276, y: 107, w: 112, h: 56, title: Backups, sub: older copies }
+    - id: replica
+      kind: concrete
+      before: { x: 172, y: 70, w: 160, h: 50, title: Replica, sub: same in seconds }
+      after:  { x: 134, y: 204, w: 108, h: 52, title: Replica, sub: broken disks }
+    - id: log
+      kind: concrete
+      before: { x: 366, y: 70, w: 160, h: 50, title: Backup file, sub: never opened }
+      after:  { x: 276, y: 14, w: 112, h: 52, title: Change log, sub: in between }
+    - id: drill
+      kind: concrete
+      before: { x: 172, y: 176, w: 160, h: 50, title: Job, sub: "says: done" }
+      after:  { x: 424, y: 107, w: 124, h: 56, title: Drill, sub: restores weekly }
+    - id: report
+      kind: concrete
+      appears: change
+      before: { x: 366, y: 176, w: 160, h: 50, title: Second copy, sub: just as empty }
+      after:  { x: 424, y: 204, w: 124, h: 52, title: Measured, sub: "how old, how long" }
+  edges:
+    - { from: opener, to: context }
+    - { from: context, to: replica }
+    - { from: context, to: strategy }
+    - { from: context, to: log }
+    - { from: strategy, to: drill }
+    - { from: drill, to: report }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: backup.go
+      source: |
+        // backup.go: runs every night at 02:00
+        func Backup(ctx context.Context, store Store) error {
+            file := "/backups/orders-" + time.Now().UTC().Format("2006-01-02") + ".sql.gz"
+            dump := exec.CommandContext(ctx, "sh", "-c", "pg_dump orders | gzip > "+file)
+            if err := dump.Run(); err != nil {
+                return fmt.Errorf("backup failed: %w", err)
+            }
+            return store.Upload(ctx, "backups-eu", file)
+        }
+      roles: { opener: [2, 2], context: [2, 8], strategy: [4, 7], log: [4, 4], drill: [5, 7], replica: [8, 8], report: [8, 8] }
+      change:
+        - { line: 8, replace: '    return errors.Join(store.Upload(ctx, "backups-eu", file), store.Upload(ctx, "backups-us", file))' }
+    after:
+      file: backup.go
+      source: |
+        // backup.go: a nightly backup, and a weekly proof that it can be restored
+        func Backup(ctx context.Context, store Store) error {
+            file := "/backups/orders-" + time.Now().UTC().Format("2006-01-02") + ".dump"
+            if err := run(ctx, "pg_dump", "--format=custom", "--file="+file, "orders"); err != nil {
+                return err
+            }
+            return store.Upload(ctx, "backups-eu", file)
+        }
+
+        type Report struct {
+            Took   time.Duration // from "we need it" to a database that answers
+            Behind time.Duration // how old the newest order in the backup is
+        }
+
+        // Drill restores the latest backup into an empty scratch database.
+        func Drill(ctx context.Context, store Store, scratch string) (Report, error) {
+            start := time.Now()
+            file, err := store.DownloadLatest(ctx, "backups-eu")
+            if err != nil {
+                return Report{}, err
+            }
+            if err := run(ctx, "pg_restore", "--exit-on-error", "--dbname="+scratch, file); err != nil {
+                return Report{}, err
+            }
+            db, err := sql.Open("pgx", scratch)
+            if err != nil {
+                return Report{}, err
+            }
+            defer db.Close()
+            var newest time.Time // no orders at all gives NULL, and Scan fails
+            if err := db.QueryRowContext(ctx, "SELECT max(updated_at) FROM orders").Scan(&newest); err != nil {
+                return Report{}, fmt.Errorf("restored database is not usable: %w", err)
+            }
+            return Report{Took: time.Since(start), Behind: start.Sub(newest)}, nil
+        }
+
+        func (r Report) Check(lose, back time.Duration) error {
+            if r.Behind > lose {
+                return fmt.Errorf("backup is %s old, we promised %s", r.Behind, lose)
+            }
+            if r.Took > back {
+                return fmt.Errorf("restore took %s, we promised %s", r.Took, back)
+            }
+            return nil
+        }
+
+        func run(ctx context.Context, name string, args ...string) error {
+            if out, err := exec.CommandContext(ctx, name, args...).CombinedOutput(); err != nil {
+                return fmt.Errorf("%s: %w: %s", name, err, out)
+            }
+            return nil
+        }
+      roles: { opener: [2, 2], context: [2, 8], strategy: [2, 8], drill: [16, 34], report: [37, 45] }
+    again:
+      file: backup_test.go
+      source: |
+        // backup_test.go: the drill fails when a promise would be broken
+        func TestCheck(t *testing.T) {
+            const lose, back = 24 * time.Hour, 8 * time.Hour
+            tests := map[string]struct {
+                report Report
+                ok     bool
+            }{
+                "last night, 5 hours":   {Report{Behind: 10 * time.Hour, Took: 5 * time.Hour}, true},
+                "job broke 10 days ago": {Report{Behind: 240 * time.Hour, Took: 5 * time.Hour}, false},
+                "database has grown":    {Report{Behind: 10 * time.Hour, Took: 18 * time.Hour}, false},
+            }
+            for name, tt := range tests {
+                if err := tt.report.Check(lose, back); (err == nil) != tt.ok {
+                    t.Errorf("%s: err = %v, want ok = %v", name, err, tt.ok)
+                }
+            }
+        }
+    cost:
+      before: { text: '40,000 orders lost · 10 empty backups', value: 0.95 }
+      after: { text: 'orders back in 5 h · measured every week', value: 0.25 }
+    lens:
+      need: 2
+      needLabel: 'A scheduled job'
+      note: 'Any scheduler can run the drill. In Go, note what happens when the restored table is empty: `max` returns NULL, and scanning NULL into a `time.Time` is an error, so the drill fails as it should. If you scan into a `sql.NullTime`, check `Valid` yourself.'
+      seenIn: '`os/exec` for the PostgreSQL tools, whose exit status arrives as an `*exec.ExitError`. A Kubernetes CronJob that runs the drill in an empty database.'
+
+  python:
+    before:
+      file: backup.py
+      source: |
+        # backup.py: runs every night at 02:00
+        def backup(store: Store) -> None:
+            file = f"/backups/orders-{datetime.now(UTC):%Y-%m-%d}.sql.gz"
+            subprocess.run(f"pg_dump orders | gzip > {file}", shell=True, check=True)
+            store.upload("backups-eu", file)
+      roles: { opener: [2, 2], context: [2, 5], strategy: [4, 4], log: [4, 4], drill: [4, 4], replica: [5, 5], report: [5, 5] }
+      change:
+        - { after: 5, add: ['    store.upload("backups-us", file)'] }
+    after:
+      file: backup.py
+      source: |
+        # backup.py: a nightly backup, and a weekly proof that it can be restored
+        def backup(store: Store) -> None:
+            file = f"/backups/orders-{datetime.now(UTC):%Y-%m-%d}.dump"
+            subprocess.run(["pg_dump", "--format=custom", f"--file={file}", "orders"], check=True)
+            store.upload("backups-eu", file)
+
+
+        @dataclass(frozen=True)
+        class Report:
+            took: timedelta    # from "we need it" to a database that answers
+            behind: timedelta  # how old the newest order in the backup is
+
+            def check(self, lose: timedelta, back: timedelta) -> None:
+                if self.behind > lose:
+                    raise RuntimeError(f"backup is {self.behind} old, we promised {lose}")
+                if self.took > back:
+                    raise RuntimeError(f"restore took {self.took}, we promised {back}")
+
+
+        def drill(store: Store, scratch: str) -> Report:
+            """Restore the latest backup into an empty scratch database."""
+            start = datetime.now(UTC)
+            file = store.download_latest("backups-eu")
+            subprocess.run(["pg_restore", "--exit-on-error", f"--dbname={scratch}", file], check=True)
+            with psycopg.connect(scratch) as conn:
+                (newest,) = conn.execute("SELECT max(updated_at) FROM orders").fetchone()
+            if newest is None:
+                raise RuntimeError("restored database has no orders")
+            return Report(took=datetime.now(UTC) - start, behind=start - newest)
+      roles: { opener: [2, 2], context: [2, 5], strategy: [2, 5], drill: [20, 29], report: [13, 17] }
+    again:
+      file: test_backup.py
+      source: |
+        # test_backup.py: the drill fails when a promise would be broken
+        HOUR = timedelta(hours=1)
+
+
+        def test_last_nights_backup_keeps_both_promises():
+            Report(behind=10 * HOUR, took=5 * HOUR).check(lose=24 * HOUR, back=8 * HOUR)
+
+
+        @pytest.mark.parametrize(
+            ("report", "reason"),
+            [
+                (Report(behind=240 * HOUR, took=5 * HOUR), "backup is 10 days"),
+                (Report(behind=10 * HOUR, took=18 * HOUR), "restore took 18:00:00"),
+            ],
+        )
+        def test_broken_promises_fail_the_drill(report, reason):
+            with pytest.raises(RuntimeError, match=reason):
+                report.check(lose=24 * HOUR, back=8 * HOUR)
+    cost:
+      before: { text: '40,000 orders lost · 10 empty backups', value: 0.95 }
+      after: { text: 'orders back in 5 h · measured every week', value: 0.25 }
+    lens:
+      need: 2
+      needLabel: 'A scheduled job'
+      note: '`check=True` only looks at the exit status it is given, and a shell pipeline reports the status of its last command. Pass a list of arguments without `shell=True` and the status is that of `pg_dump`. `max` on an empty table comes back as `None`, so the drill tests for it.'
+      seenIn: '`subprocess.run` for the PostgreSQL tools. `psycopg`, which returns `timestamptz` columns as aware `datetime` objects, so the subtraction is safe.'
+
+  typescript:
+    before:
+      file: backup.ts
+      source: |
+        // backup.ts: runs every night at 02:00
+        const sh = promisify(exec);
+
+        export async function backup(store: Store): Promise<void> {
+          const file = `/backups/orders-${new Date().toISOString().slice(0, 10)}.sql.gz`;
+          await sh(`pg_dump orders | gzip > ${file}`);
+          await store.upload("backups-eu", file);
+        }
+      roles: { opener: [4, 4], context: [4, 7], strategy: [6, 6], log: [6, 6], drill: [6, 6], replica: [7, 7], report: [7, 7] }
+      change:
+        - { after: 7, add: ['  await store.upload("backups-us", file);'] }
+    after:
+      file: backup.ts
+      source: |
+        // backup.ts: a nightly backup, and a weekly proof that it can be restored
+        const run = promisify(execFile);
+        const HOUR = 3_600_000;
+
+        export async function backup(store: Store): Promise<void> {
+          const file = `/backups/orders-${new Date().toISOString().slice(0, 10)}.dump`;
+          await run("pg_dump", ["--format=custom", `--file=${file}`, "orders"]);
+          await store.upload("backups-eu", file);
+        }
+
+        export interface Report {
+          tookHours: number; // from "we need it" to a database that answers
+          behindHours: number; // how old the newest order in the backup is
+        }
+
+        /** Restores the latest backup into an empty scratch database. */
+        export async function drill(store: Store, scratch: string): Promise<Report> {
+          const start = Date.now();
+          const file = await store.downloadLatest("backups-eu");
+          await run("pg_restore", ["--exit-on-error", `--dbname=${scratch}`, file]);
+          const db = new Client({ connectionString: scratch });
+          await db.connect();
+          try {
+            const { rows } = await db.query<{ newest: Date | null }>("SELECT max(updated_at) AS newest FROM orders");
+            const newest = rows[0]?.newest;
+            if (!newest) throw new Error("restored database has no orders");
+            return { tookHours: (Date.now() - start) / HOUR, behindHours: (start - newest.getTime()) / HOUR };
+          } finally {
+            await db.end();
+          }
+        }
+
+        export function check(r: Report, promise: { lose: number; back: number }): void {
+          if (r.behindHours > promise.lose) {
+            throw new Error(`backup is ${r.behindHours} h old, we promised ${promise.lose} h`);
+          }
+          if (r.tookHours > promise.back) {
+            throw new Error(`restore took ${r.tookHours} h, we promised ${promise.back} h`);
+          }
+        }
+      roles: { opener: [5, 5], context: [5, 8], strategy: [5, 8], drill: [17, 29], report: [33, 40] }
+    again:
+      file: backup.test.ts
+      source: |
+        // backup.test.ts: the drill fails when a promise would be broken
+        const promise = { lose: 24, back: 8 };
+
+        test("last night's backup keeps both promises", () => {
+          assert.doesNotThrow(() => check({ behindHours: 10, tookHours: 5 }, promise));
+        });
+
+        test("a job that broke 10 days ago fails the drill", () => {
+          assert.throws(() => check({ behindHours: 240, tookHours: 5 }, promise), /backup is 240 h old/);
+        });
+
+        test("so does a database that has grown too large", () => {
+          assert.throws(() => check({ behindHours: 10, tookHours: 18 }, promise), /restore took 18 h/);
+        });
+    cost:
+      before: { text: '40,000 orders lost · 10 empty backups', value: 0.95 }
+      after: { text: 'orders back in 5 h · measured every week', value: 0.25 }
+    lens:
+      need: 2
+      needLabel: 'A scheduled job'
+      note: '`exec` starts a shell, and a pipeline in it reports the status of its last command. `execFile` starts the program itself, so a failed `pg_dump` rejects the promise. Typing the column as `Date | null` makes the compiler ask what happens when the restored table is empty.'
+      seenIn: '`node:child_process` for the PostgreSQL tools. The `pg` package, which parses `timestamptz` columns into `Date` objects.'
+
+  rust:
+    before:
+      file: backup.rs
+      source: |
+        // backup.rs: runs every night at 02:00
+        pub fn backup(store: &Store, day: &str) -> anyhow::Result<()> {
+            let file = format!("/backups/orders-{day}.sql.gz");
+            let status = Command::new("sh").arg("-c").arg(format!("pg_dump orders | gzip > {file}")).status()?;
+            anyhow::ensure!(status.success(), "backup failed: {status}");
+            store.upload("backups-eu", &file)
+        }
+      roles: { opener: [2, 2], context: [2, 6], strategy: [4, 4], log: [4, 4], drill: [5, 5], replica: [6, 6], report: [6, 6] }
+      change:
+        - { line: 6, replace: '    store.upload("backups-eu", &file)?;' }
+        - { after: 6, add: ['    store.upload("backups-us", &file)'] }
+    after:
+      file: backup.rs
+      source: |
+        // backup.rs: a nightly backup, and a weekly proof that it can be restored
+        pub fn backup(store: &Store, day: &str) -> anyhow::Result<()> {
+            let file = format!("/backups/orders-{day}.dump");
+            run("pg_dump", &["--format=custom", &format!("--file={file}"), "orders"])?;
+            store.upload("backups-eu", &file)
+        }
+
+        pub struct Report {
+            pub took: Duration,   // from "we need it" to a database that answers
+            pub behind: Duration, // how old the newest order in the backup is
+        }
+
+        /// Restores the latest backup into an empty scratch database.
+        pub fn drill(store: &Store, scratch: &str) -> anyhow::Result<Report> {
+            let (start, clock) = (SystemTime::now(), Instant::now());
+            let file = store.download_latest("backups-eu")?;
+            run("pg_restore", &["--exit-on-error", &format!("--dbname={scratch}"), &file])?;
+            let mut db = postgres::Client::connect(scratch, postgres::NoTls)?;
+            let newest: Option<SystemTime> = db.query_one("SELECT max(updated_at) FROM orders", &[])?.get(0);
+            let newest = newest.context("restored database has no orders")?;
+            Ok(Report { behind: start.duration_since(newest)?, took: clock.elapsed() })
+        }
+
+        impl Report {
+            pub fn check(&self, lose: Duration, back: Duration) -> anyhow::Result<()> {
+                anyhow::ensure!(self.behind <= lose, "backup is {:?} old, we promised {lose:?}", self.behind);
+                anyhow::ensure!(self.took <= back, "restore took {:?}, we promised {back:?}", self.took);
+                Ok(())
+            }
+        }
+
+        fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
+            let status = Command::new(program).args(args).status()?;
+            anyhow::ensure!(status.success(), "{program}: {status}");
+            Ok(())
+        }
+      roles: { opener: [2, 2], context: [2, 5], strategy: [2, 5], drill: [14, 23], report: [25, 29] }
+    again:
+      file: backup.rs
+      source: |
+        // backup.rs: the drill fails when a promise would be broken
+        #[test]
+        fn check_compares_the_drill_with_the_promises() {
+            let hours = |h: u64| Duration::from_secs(h * 3600);
+            for (behind, took, ok) in [
+                (10, 5, true),   // last night's backup, restored in 5 hours
+                (240, 5, false), // the job broke 10 days ago
+                (10, 18, false), // the database has grown
+            ] {
+                let report = Report { behind: hours(behind), took: hours(took) };
+                assert_eq!(report.check(hours(24), hours(8)).is_ok(), ok, "{behind} h behind, {took} h");
+            }
+        }
+    cost:
+      before: { text: '40,000 orders lost · 10 empty backups', value: 0.95 }
+      after: { text: 'orders back in 5 h · measured every week', value: 0.25 }
+    lens:
+      need: 2
+      needLabel: 'A scheduled job'
+      note: '`status()?` only fails when the program cannot be started, so a program that ran and failed needs its own check, which `run` does. `Option<SystemTime>` stands for a NULL, and reading a NULL into a plain `SystemTime` would panic in `get`. The drill keeps two clocks: `Instant` for the duration, and `SystemTime` to compare with the timestamp in the data.'
+      seenIn: '`std::process::Command` for the PostgreSQL tools. The `postgres` crate, which maps `timestamptz` to `SystemTime`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: At 14:00 a migration writes zeros into 40,000 orders. For the database this is an ordinary change, so the replica has it within seconds.
+    nodes: [opener, context, replica]
+    edges: [opener>context, context>replica]
+    role: opener
+  - text: Last night's backup was made at 02:00. It knows nothing about the migration, and that is its whole value. The change log holds what happened between 02:00 and 14:00.
+    nodes: [context, strategy, log]
+    edges: [context>strategy, context>log]
+    role: strategy
+  - text: The team restores that backup into a separate database and compares. They copy the 40,000 good totals back into the live one, and orders placed after 14:00 stay as they are.
+    nodes: [strategy, drill]
+    edges: [strategy>drill]
+    role: drill
+  - text: None of this is new to them. The same steps run every Sunday against an empty database, so they know that the file loads and that it takes five hours.
+    nodes: [drill, report]
+    edges: [drill>report]
+    role: report
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: Why is a live replica not a backup?
+    options:
+      - text: It repeats every change within seconds, including the wrong ones.
+        correct: true
+        why: Right. It protects you when a machine dies. After a wrong delete or update, both copies are wrong.
+      - text: It is usually in the same data centre.
+        why: You can put it on another continent and it will still copy the mistake.
+      - text: It may be a little behind the primary.
+        why: That delay is small and works slightly in your favour here. The trouble is that it catches up.
+  engineer:
+    question: Backups run every night and are kept for 7 days. A bug has been damaging a few orders a day and is noticed after 3 weeks. What can you restore?
+    options:
+      - text: Orders damaged in the last week, since older backups that held the good values are gone.
+        correct: true
+        why: Right. An order damaged two weeks ago is damaged in every copy you still have. Keep backups for longer than it takes to notice, and check data so you notice sooner.
+      - text: Everything, because there are seven backups to choose from.
+        why: Seven copies help only if one is older than the damage. For most of these orders none is.
+      - text: Nothing at all.
+        why: Damage from the last few days is not in the oldest backup yet, so those orders can be repaired.
+  deep:
+    question: You have a base backup from 02:00 and an unbroken archive of the write-ahead log. A bad migration ran at 14:00. How do you get the state of 13:59?
+    options:
+      - text: Restore the base backup to a separate server and let it replay the log up to a target time just before 14:00.
+        correct: true
+        why: Right. In PostgreSQL that is `recovery_target_time`. Then you copy the affected rows back, because the live database has good changes since 14:00.
+      - text: Replay the log backwards from now to 13:59.
+        why: Physical replay only goes forward from a base backup. That is why the backup has to be older than the point you want.
+      - text: Promote the replica and stop it at 13:59.
+        why: The replica applied the migration seconds after 14:00. Only a replica that is delayed on purpose could still be stopped in time.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Replica
+      example: a hot standby in another region
+      job: Takes over when a machine or a site is lost. No help with wrong changes.
+    - role: Trash
+      example: orders with a deleted_at date, removed after 14 days
+      job: Makes a wrong delete a one-line undo. The first and quickest layer.
+    - role: Backup
+      example: a nightly copy, kept for 30 days in another account
+      job: Holds the data as it was. Its age limits what you lose, and its retention limits how late you may notice.
+    - role: Change log
+      example: archived write-ahead log
+      job: Fills the time between backups, so that you can stop just before the mistake.
+    - role: Data checks
+      example: a job that compares order totals with their lines
+      job: Notices damage early, while good copies still exist.
+    - role: Restore drill
+      example: every Sunday into an empty database
+      job: Proves that all this works and measures how long it takes.
+  useWhen:
+    - Losing the data would hurt more than a day of downtime.
+    - Programs or people can change many rows at once, for example migrations, clean-up jobs and admin tools.
+    - You have promised someone how much can be lost or how quickly you will be back.
+  avoidWhen:
+    - The data can be computed again from another source, such as a search index or a cache. Test that rebuild and measure it.
+    - The copy exists for the auditors. That is an archive, and it may take a week to read.
+  tradeoffs:
+    - Longer retention costs storage and keeps personal data that customers asked you to delete. Decide how both rules fit together.
+    - A change log allows exact recovery, and one missing file breaks it from that point on. Alert when archiving fails.
+    - Large databases take long to load. Splitting the data or keeping a delayed replica gives a faster way back.
+    - Backups reachable with the same credentials as the database can be deleted by the same mistake. Keep one copy that production cannot delete.
+  lookalikes:
+    - name: Replication
+      how: Copies the present, for availability. A backup keeps the past, for recovery.
+    - name: Crash recovery
+      how: The database repairs itself after a power cut, using its own log. It brings back exactly the last state, mistakes included.
+    - name: Archive
+      how: Kept for years and rarely read. A backup is made to be loaded back quickly.
+---
+
+## [concept] Data integrity: what you read is what you wrote
+
+**<Term id="replica-vs-backup">A replica is no backup</Term>. It holds the present, and after a mistake the present is what you want to get away from. You need a copy from before the mistake, and you need to know that it can be restored.**
+
+Two numbers describe how well you are protected. The first is how much you lose, which depends on the age of the copy you go back to. The second is how long it takes until customers have their data. Both are guesses until you have restored a backup and measured.
+
+<Depth level={2}>
+The usual names are <Term id="recovery-point">recovery point objective</Term> (RPO) for the first and <Term id="recovery-time">recovery time objective</Term> (RTO) for the second. An objective is a promise you choose. What you measure in a drill tells you whether you can keep it.
+</Depth>
+
+<Depth level={3}>
+There is a third number that people forget: how late you may notice. If backups are kept for seven days and a slow bug is found after three weeks, every remaining copy contains the damage. The SRE book reports that at Google most problems with data came to light within 60 days, and that many services keep backups for between 30 and 90 days.
+</Depth>
+
+## [problem] A backup job that always succeeds
+
+The orders database has a replica in another region and a nightly backup. The job dumps the database, compresses it and uploads the file. It has reported success every night for two years.
+
+<Depth level={2}>
+Look at the pipe in the command. The shell returns the status of the last program, and that is `gzip`. If `pg_dump` fails, `gzip` happily compresses nothing, and the job uploads an empty file and reports success.
+</Depth>
+
+<Depth level={3}>
+Ten days ago the database server was upgraded and the machine that runs the job was not. `pg_dump` refuses to dump a server with a newer major version than its own. It says so on standard error, which nobody reads. In 2017 GitLab lost production data with the same kind of version mismatch behind its missing dumps, and the emails about the failures had been rejected.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** a migration set 40,000 order totals to zero. The replica has the same zeros and the last ten backup files are empty. Make sure we can get data back next time.
+
+The marked line uploads each file to a second region too. More copies feel safer. But the copies are of an empty file, just as the replica was a copy of the zeros. Neither gives you anything from before the mistake.
+
+<Depth level={2}>
+Ask of each protection what it protects against. Copies in more places help when a place is lost. Older copies help when the data itself was changed by mistake. <Term id="soft-deletion">Soft deletion</Term> helps with deletes, and only for as long as the trash is kept. You need more than one, because mistakes come in more than one form.
+</Depth>
+
+<Depth level={3}>
+The replica does have a use here, if it is delayed on purpose. PostgreSQL has `recovery_min_apply_delay`, which makes a standby wait before it applies each commit. With a delay of an hour you have an hour to notice and stop it. It shortens recovery for mistakes found quickly and does nothing for the rest.
+</Depth>
+
+## [morph] Restore it before you need it
+
+Drag the slider. The job now writes the dump without a pipe, so a failure is a failure. The new part is the drill. It fetches the latest backup, loads it into an empty database, looks at the newest order and reports two numbers.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The <Term id="restore-drill">restore drill</Term> does not care why a backup is bad. An empty file, a wrong password, a lost encryption key, a database that has grown too large to load in time: each one makes the drill fail on a quiet Sunday. Checking the exit status finds only the failure you thought of.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL has a tool, `pg_verifybackup`, that checks the files of a base backup against their checksums. Its own manual says to do test restores as well, since it cannot include every check a running server makes. And test the data, too: a restore can succeed perfectly and give you last month's orders.
+</Depth>
+
+## [walk] Follow a repair
+
+A bad migration at 14:00 and the way back. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The team restores beside the live database and does not rewind it. Rewinding would throw away every good order since 14:00. Copying rows back needs care as well: some of the 40,000 orders may have been changed again after the mistake, and those have to be looked at one by one.
+</Depth>
+
+## [again] The same mistake again
+
+The next bad migration is found after six hours. The team knows which backup to use, because Sunday's drill loaded one like it. Five hours later the totals are back, and changes made to those orders between 02:00 and 14:00 are entered again by hand. The team decides that this is too much to lose, and starts to archive the change log.
+
+<Depth level={2}>
+The change log allows <Term id="point-in-time-recovery">point-in-time recovery</Term>: load the last backup, then replay every change up to a moment you choose. It takes a little longer than the backup alone and loses almost nothing.
+</Depth>
+
+<Depth level={3}>
+Notice sooner and everything gets cheaper. A daily job can compare each order's total with the sum of its lines and count the orders that disagree. Write it apart from the code that writes orders, because a check that shares the bug will agree with it.
+</Depth>
+
+## [play] Make the mistake and try to undo it
+
+One orders database, three ways to damage it. Choose what you had in place, make the mistake, and see which backups still exist when you notice and what they give back.
+
+## [lens] How each language does it
+
+The heavy work is done by the database's own tools. The language matters at two points: whether a failed program is reported as a failure, and what happens when the restored table is empty.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Run the drill on a different machine from the backup, with only what the runbook lists. It then also proves that the password, the key and the instructions can be found when the original machine is gone.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-data-integrity" />
+
+### Going back to a moment in PostgreSQL
+
+This needs a base backup from before that moment, made with `pg_basebackup`, and every write-ahead log file since then. A dump from `pg_dump` cannot be used for it. Restore the base backup to a separate server, add these settings and create an empty file named `recovery.signal` in the data directory before you start it:
+
+```text
+restore_command = 'cp "/mnt/server/archivedir/%f" "%p"'
+recovery_target_time = '2026-03-14 13:59:00+00'
+recovery_target_action = 'pause'
+```
+
+The server stops at that time and waits, so you can look before you decide. It restores the whole cluster, never a single table.
+
+| What went wrong | What helps |
+|---|---|
+| A disk or a machine died | Replica |
+| Rows were deleted by mistake | Trash, then backups |
+| Rows were changed by mistake | Backups, best with the change log |
+| Damage found weeks later | Backups kept long enough, and checks that find it sooner |
+| The whole account is lost | A copy somewhere that production cannot reach |
