@@ -1,0 +1,728 @@
+---
+title: "Outbox and idempotent consumers"
+track: distributed-systems
+group: Transactions
+order: 23
+summary: Saving a row and publishing a message are two writes, and a crash between them loses or invents an event. Store the message in the same transaction and publish it afterwards, at least once, to consumers that recognise repeats.
+intent: Make "the order exists" and "the order will be announced" one fact, decided by a single commit.
+changeRequest: Billing found orders without an invoice, because their event was never sent. An order must never be saved without its event going out.
+languages: [go, python, typescript, rust]
+glossary: [dual-write, transactional-outbox, message-relay, idempotent-consumer, change-data-capture, at-least-once-delivery, exactly-once-effect]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/reliable-links-and-idempotency, distributed-systems/distributed-transactions-2pc]
+skills: [transactions, resiliency]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-sagas-and-outbox
+  scenarios:
+    - try: "Predict, then put a crash right after the commit."
+      notice: "The order exists, the broker is empty, and the restart does not help. Nothing on disk says that a message is owed."
+    - try: "Switch to Publish, then commit, and crash after the publish."
+      notice: "Now billing has an invoice for an order that was never saved. The order of the two lines only chose the kind of damage."
+    - try: "Switch to the outbox table and crash in each of the five gaps."
+      notice: "Nothing is lost and nothing is invented. In the last gap the relay sends the message a second time, and billing writes two invoices."
+    - try: "Let billing store the message IDs, and crash in every gap again."
+      notice: "The broker still carries two copies in the last gap. There is one invoice in every case."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 100, w: 100, h: 56, title: Checkout, sub: places order }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Checkout, sub: places order }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Order service, sub: two writes in a row }
+      after:  { x: 180, y: 18, w: 130, h: 56, title: Orders, sub: one transaction }
+    - id: orders
+      kind: concrete
+      before: { x: 200, y: 80, w: 150, h: 52, title: 1. Commit, sub: orders table }
+      after:  { x: 430, y: 18, w: 120, h: 48, title: orders, sub: the new row }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 114, w: 130, h: 58, title: "" }
+      after:  { x: 180, y: 114, w: 130, h: 58, title: Outbox, sub: the event row }
+    - id: relay
+      kind: concrete
+      appears: after
+      before: { x: 180, y: 212, w: 130, h: 48, title: "" }
+      after:  { x: 180, y: 212, w: 130, h: 48, title: Relay, sub: sends and marks }
+    - id: broker
+      kind: concrete
+      before: { x: 200, y: 182, w: 150, h: 52, title: 2. Publish, sub: may never run }
+      after:  { x: 430, y: 212, w: 120, h: 48, title: Broker, sub: at least once }
+    - id: billing
+      kind: concrete
+      before: { x: 440, y: 182, w: 110, h: 52, title: Billing, sub: invoices }
+      after:  { x: 430, y: 114, w: 120, h: 48, title: Billing, sub: skips repeats }
+  edges:
+    - { from: client, to: context, label: order }
+    - { from: context, to: orders, label: insert }
+    - { from: context, to: strategy }
+    - { from: strategy, to: relay }
+    - { from: relay, to: broker, label: publish }
+    - { from: broker, to: billing }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: orders.go
+      source: |
+        // orders.go
+        func (s *Orders) Place(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+
+            _, err = tx.ExecContext(ctx,
+                `INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)`, o.ID, o.CustomerID, o.Cents)
+            if err != nil {
+                return err
+            }
+            if err := tx.Commit(); err != nil {
+                return err
+            }
+            return s.broker.Publish(ctx, "order.placed", o)
+        }
+
+        // billing.go, in another service
+        func (b *Billing) OnOrderPlaced(ctx context.Context, o Order) error {
+            _, err := b.db.ExecContext(ctx,
+                `INSERT INTO invoices (order_id, cents) VALUES ($1, $2)`, o.ID, o.Cents)
+            return err
+        }
+      roles: { context: [2, 18], client: [2, 18], orders: [9, 16], broker: [17, 17], billing: [21, 25] }
+      change:
+        - { line: 14, replace: '    if err := s.broker.Publish(ctx, "order.placed", o); err != nil {' }
+        - { line: 17, replace: '    return tx.Commit()' }
+    after:
+      file: orders.go · relay.go · billing.go
+      source: |
+        // orders.go
+        func (s *Orders) Place(ctx context.Context, o Order) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+
+            _, err = tx.ExecContext(ctx,
+                `INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)`, o.ID, o.CustomerID, o.Cents)
+            if err != nil {
+                return err
+            }
+            _, err = tx.ExecContext(ctx,
+                `INSERT INTO outbox (id, topic, key, payload) VALUES ($1, 'order.placed', $2, $3)`,
+                uuid.NewString(), o.ID, o.JSON())
+            if err != nil {
+                return err
+            }
+            return tx.Commit() // both rows, or neither
+        }
+
+        // relay.go: runs in a loop, in one process at a time
+        func (r *Relay) Drain(ctx context.Context) error {
+            tx, err := r.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+
+            waiting, err := selectMessages(ctx, tx,
+                `SELECT id, topic, key, payload FROM outbox
+                 WHERE sent_at IS NULL ORDER BY seq LIMIT 100 FOR UPDATE`)
+            if err != nil {
+                return err
+            }
+            for _, m := range waiting {
+                if err := r.broker.Publish(ctx, m); err != nil { // returns once the broker has it
+                    return err // nothing is marked; the next run sends these again
+                }
+                if _, err := tx.ExecContext(ctx, `UPDATE outbox SET sent_at = now() WHERE id = $1`, m.ID); err != nil {
+                    return err
+                }
+            }
+            return tx.Commit()
+        }
+
+        // billing.go, in another service
+        func (b *Billing) OnOrderPlaced(ctx context.Context, m Message, o Order) error {
+            tx, err := b.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+
+            res, err := tx.ExecContext(ctx,
+                `INSERT INTO handled_messages (id) VALUES ($1) ON CONFLICT DO NOTHING`, m.ID)
+            if err != nil {
+                return err
+            }
+            if n, err := res.RowsAffected(); err != nil || n == 0 {
+                return err // n == 0: this message was handled before
+            }
+            _, err = tx.ExecContext(ctx,
+                `INSERT INTO invoices (order_id, cents) VALUES ($1, $2)`, o.ID, o.Cents)
+            if err != nil {
+                return err
+            }
+            return tx.Commit()
+        }
+      roles: { context: [2, 21], client: [2, 21], place: [2, 21], orders: [9, 13], strategy: [14, 20], event: [14, 20], relay: [24, 46], broker: [37, 44], send: [37, 44], billing: [49, 70], consume: [49, 70] }
+    again:
+      file: outbox_test.go
+      source: |
+        // outbox_test.go: no crash loses the event, and a repeat changes nothing
+        func TestOrderIsBilledOnce(t *testing.T) {
+            ctx, sys := t.Context(), newSystem(t)
+            if err := sys.orders.Place(ctx, Order{ID: "1042", CustomerID: "c7", Cents: 4000}); err != nil {
+                t.Fatal(err)
+            }
+            // The service dies here. A new process starts the relay.
+            sys.broker.FailAfterPublish(1) // published, but the relay sees an error
+            _ = sys.relay.Drain(ctx)
+            if err := sys.relay.Drain(ctx); err != nil {
+                t.Fatal(err)
+            }
+            sys.deliverAll(ctx)
+            if got := sys.broker.Count("1042"); got != 2 {
+                t.Fatalf("%d messages, want the original and one repeat", got)
+            }
+            if got := sys.countInvoices("1042"); got != 1 {
+                t.Fatalf("%d invoices, want 1", got)
+            }
+        }
+    cost:
+      before: { text: "1 gap that loses or invents an event", value: 0.85 }
+      after: { text: "0 lost, 0 invented, some repeats skipped", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`database/sql` makes the shared transaction visible, because everything that must commit together takes the same `tx`. Pass `tx` into whatever writes the outbox row. A helper that opens its own connection writes outside the transaction, and the gap is back.'
+      seenIn: 'The `forwarder` component in Watermill, which publishes through a database table. `WaitForNotification` in `pgx`, to wake a relay with PostgreSQL `NOTIFY` between polls.'
+
+  python:
+    before:
+      file: orders.py · billing.py
+      source: |
+        # orders.py
+        def place(db: Connection, broker: Broker, o: Order) -> None:
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO orders (id, customer_id, cents) VALUES (%s, %s, %s)",
+                    (o.id, o.customer_id, o.cents))
+            broker.publish("order.placed", o)
+
+        # billing.py, in another service
+        def on_order_placed(db: Connection, o: Order) -> None:
+            with db.transaction():
+                db.execute(
+                    "INSERT INTO invoices (order_id, cents) VALUES (%s, %s)",
+                    (o.id, o.cents))
+      roles: { context: [2, 7], client: [2, 7], orders: [4, 6], broker: [7, 7], billing: [10, 14] }
+      change:
+        - { line: 7, replace: '        broker.publish("order.placed", o)  # an error here now undoes the insert' }
+    after:
+      file: orders.py · relay.py · billing.py
+      source: |
+        # orders.py
+        def place(db: Connection, o: Order) -> None:
+            with db.transaction():  # both rows, or neither
+                db.execute(
+                    "INSERT INTO orders (id, customer_id, cents) VALUES (%s, %s, %s)",
+                    (o.id, o.customer_id, o.cents))
+                db.execute(
+                    "INSERT INTO outbox (id, topic, key, payload) VALUES (%s, 'order.placed', %s, %s)",
+                    (uuid4(), o.id, o.to_json()))
+
+        # relay.py: runs in a loop, in one process at a time
+        def drain(db: Connection, broker: Broker) -> None:
+            with db.transaction():
+                waiting = db.execute(
+                    "SELECT id, topic, key, payload FROM outbox"
+                    " WHERE sent_at IS NULL ORDER BY seq LIMIT 100 FOR UPDATE").fetchall()
+                for message in waiting:
+                    broker.publish(*message)  # returns once the broker has it
+                    # If this raises, nothing is marked and the next run sends the rows again.
+                    db.execute("UPDATE outbox SET sent_at = now() WHERE id = %s", (message[0],))
+
+        # billing.py, in another service
+        def on_order_placed(db: Connection, message_id: UUID, o: Order) -> None:
+            with db.transaction():
+                fresh = db.execute(
+                    "INSERT INTO handled_messages (id) VALUES (%s) ON CONFLICT DO NOTHING",
+                    (message_id,)).rowcount
+                if fresh:  # 0 means this message was handled before
+                    db.execute(
+                        "INSERT INTO invoices (order_id, cents) VALUES (%s, %s)",
+                        (o.id, o.cents))
+      roles: { context: [2, 9], client: [2, 9], place: [2, 9], orders: [4, 6], strategy: [7, 9], event: [7, 9], relay: [12, 20], broker: [17, 20], send: [17, 20], billing: [23, 31], consume: [23, 31] }
+    again:
+      file: test_outbox.py
+      source: |
+        # test_outbox.py: no crash loses the event, and a repeat changes nothing
+        def test_order_is_billed_once(db, broker):
+            place(db, Order(id="1042", customer_id="c7", cents=4000))
+            # The service dies here. A new process starts the relay.
+            broker.fail_after_publish(1)  # published, but the relay sees an error
+            with pytest.raises(BrokerError):
+                drain(db, broker)
+            drain(db, broker)
+            for message_id, order in broker.messages:
+                on_order_placed(db, message_id, order)
+            assert len(broker.messages) == 2  # the original and one repeat
+            assert count_invoices(db, "1042") == 1
+    cost:
+      before: { text: "1 gap that loses or invents an event", value: 0.85 }
+      after: { text: "0 lost, 0 invented, some repeats skipped", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The `with db.transaction()` block shows what commits together. Watch out for hooks that run after the commit, such as `transaction.on_commit` in Django. They avoid invented events, and a crash between the commit and the hook still loses one.'
+      seenIn: '`transaction.on_commit` in Django, which is the commit-first design. `Connection.notifies()` in psycopg, to wake a relay with PostgreSQL `NOTIFY` between polls.'
+
+  typescript:
+    before:
+      file: orders.ts · billing.ts
+      source: |
+        // orders.ts
+        async function place(db: Pool, broker: Broker, o: Order): Promise<void> {
+          await inTransaction(db, async (tx) => {
+            await tx.query(
+              "INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)",
+              [o.id, o.customerId, o.cents],
+            );
+          });
+          await broker.publish("order.placed", o);
+        }
+
+        // billing.ts, in another service
+        async function onOrderPlaced(db: Pool, o: Order): Promise<void> {
+          await db.query(
+            "INSERT INTO invoices (order_id, cents) VALUES ($1, $2)",
+            [o.id, o.cents],
+          );
+        }
+      roles: { context: [2, 10], client: [2, 10], orders: [4, 7], broker: [9, 9], billing: [13, 18] }
+      change:
+        - { line: 8, replace: '    await broker.publish("order.placed", o); // an error here now undoes the insert' }
+        - { line: 9, replace: '  });' }
+    after:
+      file: orders.ts · relay.ts · billing.ts
+      source: |
+        // orders.ts
+        async function place(db: Pool, o: Order): Promise<void> {
+          await inTransaction(db, async (tx) => { // both rows, or neither
+            await tx.query(
+              "INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)",
+              [o.id, o.customerId, o.cents],
+            );
+            await tx.query(
+              "INSERT INTO outbox (id, topic, key, payload) VALUES ($1, 'order.placed', $2, $3)",
+              [randomUUID(), o.id, JSON.stringify(o)],
+            );
+          });
+        }
+
+        // relay.ts: runs in a loop, in one process at a time
+        async function drain(db: Pool, broker: Broker): Promise<void> {
+          await inTransaction(db, async (tx) => {
+            const { rows } = await tx.query(
+              `SELECT id, topic, key, payload FROM outbox
+               WHERE sent_at IS NULL ORDER BY seq LIMIT 100 FOR UPDATE`,
+            );
+            for (const message of rows) {
+              await broker.publish(message); // resolves once the broker has it
+              // If this throws, nothing is marked and the next run sends the rows again.
+              await tx.query("UPDATE outbox SET sent_at = now() WHERE id = $1", [message.id]);
+            }
+          });
+        }
+
+        // billing.ts, in another service
+        async function onOrderPlaced(db: Pool, messageId: string, o: Order): Promise<void> {
+          await inTransaction(db, async (tx) => {
+            const { rowCount } = await tx.query(
+              "INSERT INTO handled_messages (id) VALUES ($1) ON CONFLICT DO NOTHING",
+              [messageId],
+            );
+            if (rowCount === 0) return; // this message was handled before
+            await tx.query(
+              "INSERT INTO invoices (order_id, cents) VALUES ($1, $2)",
+              [o.id, o.cents],
+            );
+          });
+        }
+
+        // db.ts
+        async function inTransaction(db: Pool, work: (tx: PoolClient) => Promise<void>): Promise<void> {
+          const tx = await db.connect();
+          try {
+            await tx.query("BEGIN");
+            await work(tx);
+            await tx.query("COMMIT");
+          } catch (err) {
+            await tx.query("ROLLBACK");
+            throw err;
+          } finally {
+            tx.release();
+          }
+        }
+      roles: { context: [2, 13], client: [2, 13], place: [2, 13], orders: [4, 7], strategy: [8, 11], event: [8, 11], relay: [16, 28], broker: [22, 26], send: [22, 26], billing: [31, 43], consume: [31, 43] }
+    again:
+      file: outbox.test.ts
+      source: |
+        // outbox.test.ts: no crash loses the event, and a repeat changes nothing
+        test("an order is billed once", async () => {
+          await place(db, { id: "1042", customerId: "c7", cents: 4000 });
+          // The service dies here. A new process starts the relay.
+          broker.failAfterPublish(1); // published, but the relay sees an error
+          await assert.rejects(drain(db, broker));
+          await drain(db, broker);
+          for (const m of broker.messages) {
+            await onOrderPlaced(db, m.id, JSON.parse(m.payload));
+          }
+          assert.equal(broker.messages.length, 2); // the original and one repeat
+          assert.equal(await countInvoices(db, "1042"), 1);
+        });
+    cost:
+      before: { text: "1 gap that loses or invents an event", value: 0.85 }
+      after: { text: "0 lost, 0 invented, some repeats skipped", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'With `pg`, a transaction belongs to one checked-out client. An outbox insert through `db.query` runs on another connection and commits by itself, so the two rows are no longer one unit. Handing `tx` to the callback makes that mistake easier to see.'
+      seenIn: 'The `notification` event on a `pg` client, to wake a relay with PostgreSQL `NOTIFY` between polls. Debezium''s outbox event router, which can stand in for a relay you write yourself in any language.'
+
+  rust:
+    before:
+      file: orders.rs · billing.rs
+      source: |
+        // orders.rs
+        async fn place(db: &PgPool, broker: &Broker, o: &Order) -> Result<(), Error> {
+            let mut tx = db.begin().await?;
+            sqlx::query("INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)")
+                .bind(&o.id).bind(&o.customer_id).bind(o.cents)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            broker.publish("order.placed", o).await?;
+            Ok(())
+        }
+
+        // billing.rs, in another service
+        async fn on_order_placed(db: &PgPool, o: &Order) -> Result<(), Error> {
+            sqlx::query("INSERT INTO invoices (order_id, cents) VALUES ($1, $2)")
+                .bind(&o.id).bind(o.cents)
+                .execute(db).await?;
+            Ok(())
+        }
+      roles: { context: [2, 10], client: [2, 10], orders: [4, 6], broker: [8, 8], billing: [13, 18] }
+      change:
+        - { line: 7, replace: '    broker.publish("order.placed", o).await?;' }
+        - { line: 8, replace: '    tx.commit().await?;' }
+    after:
+      file: orders.rs · relay.rs · billing.rs
+      source: |
+        // orders.rs
+        async fn place(db: &PgPool, o: &Order) -> Result<(), Error> {
+            let mut tx = db.begin().await?;
+            sqlx::query("INSERT INTO orders (id, customer_id, cents) VALUES ($1, $2, $3)")
+                .bind(&o.id).bind(&o.customer_id).bind(o.cents)
+                .execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO outbox (id, topic, key, payload) VALUES ($1, 'order.placed', $2, $3)")
+                .bind(Uuid::new_v4()).bind(&o.id).bind(serde_json::to_string(o)?)
+                .execute(&mut *tx).await?;
+            tx.commit().await?; // both rows, or neither
+            Ok(())
+        }
+
+        // relay.rs: runs in a loop, in one process at a time
+        async fn drain(db: &PgPool, broker: &Broker) -> Result<(), Error> {
+            let mut tx = db.begin().await?;
+            let waiting: Vec<Message> = sqlx::query_as(
+                "SELECT id, topic, key, payload FROM outbox \
+                 WHERE sent_at IS NULL ORDER BY seq LIMIT 100 FOR UPDATE")
+                .fetch_all(&mut *tx).await?;
+            for m in &waiting {
+                broker.publish_message(m).await?; // returns once the broker has it
+                // On an error nothing is marked, and the next run sends the rows again.
+                sqlx::query("UPDATE outbox SET sent_at = now() WHERE id = $1")
+                    .bind(m.id)
+                    .execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+
+        // billing.rs, in another service
+        async fn on_order_placed(db: &PgPool, message_id: Uuid, o: &Order) -> Result<(), Error> {
+            let mut tx = db.begin().await?;
+            let fresh = sqlx::query("INSERT INTO handled_messages (id) VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind(message_id)
+                .execute(&mut *tx).await?
+                .rows_affected();
+            if fresh == 0 {
+                return Ok(()); // this message was handled before
+            }
+            sqlx::query("INSERT INTO invoices (order_id, cents) VALUES ($1, $2)")
+                .bind(&o.id).bind(o.cents)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+      roles: { context: [2, 12], client: [2, 12], place: [2, 12], orders: [4, 6], strategy: [7, 10], event: [7, 10], relay: [15, 30], broker: [21, 27], send: [21, 27], billing: [33, 47], consume: [33, 47] }
+    again:
+      file: tests/outbox.rs
+      source: |
+        // tests/outbox.rs: no crash loses the event, and a repeat changes nothing
+        #[sqlx::test]
+        async fn an_order_is_billed_once(db: PgPool) {
+            let broker = Broker::in_memory();
+            let order = Order { id: "1042".into(), customer_id: "c7".into(), cents: 4000 };
+            place(&db, &order).await.unwrap();
+            // The service dies here. A new process starts the relay.
+            broker.fail_after_publish(1); // published, but the relay sees an error
+            assert!(drain(&db, &broker).await.is_err());
+            drain(&db, &broker).await.unwrap();
+            for m in broker.messages() {
+                on_order_placed(&db, m.id, &order).await.unwrap();
+            }
+            assert_eq!(broker.messages().len(), 2); // the original and one repeat
+            assert_eq!(count_invoices(&db, "1042").await, 1);
+        }
+    cost:
+      before: { text: "1 gap that loses or invents an event", value: 0.85 }
+      after: { text: "0 lost, 0 invented, some repeats skipped", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'An `sqlx` transaction rolls back when it is dropped without `commit()`, so every early `?` leaves neither row behind. Statements that must commit together run on `&mut *tx`. One that is given the pool runs outside the transaction and compiles just as well.'
+      seenIn: '`sqlx::postgres::PgListener`, to wake a relay with PostgreSQL `NOTIFY` between polls. `rows_affected()` with `ON CONFLICT DO NOTHING` as the test for a repeat.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Checkout places order 1042. The service opens one transaction in its own database and inserts the order row.
+    nodes: [client, context, orders]
+    edges: [client>context, context>orders]
+    role: place
+  - text: In the same transaction it inserts a row that holds the message. The commit saves both rows or neither. The broker has not been contacted, so it may even be down.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: event
+  - text: The relay looks for rows without a sent time and finds this one. It would find it just as well after a crash, because the row is on disk.
+    nodes: [strategy, relay]
+    edges: [strategy>relay]
+    role: relay
+  - text: The relay publishes, waits for the broker to confirm, and then marks the row. If it dies between those two steps, the row still looks unsent and is published again.
+    nodes: [relay, broker]
+    edges: [relay>broker]
+    role: send
+  - text: Billing gets the message, perhaps twice. It stores the message ID and the invoice in one transaction. The second time the ID is already there, so it writes nothing.
+    nodes: [broker, billing]
+    edges: [broker>billing]
+    role: consume
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: Why is the event written to a table in the order database first?
+    options:
+      - text: So that one commit saves the order and the event together. A crash can no longer leave one without the other.
+        correct: true
+        why: Right. The two facts are in one database, and a database can change them as one unit.
+      - text: Because a table is faster than a message broker.
+        why: The table adds work and a little delay. It is there for the crash between two writes.
+      - text: So that billing can read the events straight from the order database.
+        why: A relay still publishes them to the broker. Other services should not depend on this service's tables.
+  engineer:
+    question: The relay publishes a message and crashes before it marks the row as sent. What must be true so that nothing goes wrong?
+    options:
+      - text: The consumer must recognise the second copy, for example by storing message IDs with its results.
+        correct: true
+        why: Right. The row still looks unsent, so it is published again. The outbox gives at-least-once delivery, and the consumer makes a repeat harmless.
+      - text: The relay must mark the row before it publishes.
+        why: Then a crash between the two would lose the event, which is the problem the outbox was meant to remove.
+      - text: Nothing. The broker removes duplicates by itself.
+        why: To the broker the second publish is a new message from a new process. It cannot know that it is the same event.
+  deep:
+    question: "Two relays run at once and read unsent rows with FOR UPDATE SKIP LOCKED. What can go wrong?"
+    options:
+      - text: Events of one order can be published out of order, because the second relay passes over the rows that the first one still holds.
+        correct: true
+        why: Right. The later rows may be sent before the earlier ones. Give each relay its own share of the keys, or run one relay.
+      - text: Every event is sent by both relays.
+        why: A locked row is skipped, so each row has one owner at a time. Repeats come from crashes.
+      - text: The orders and the events are no longer committed together.
+        why: That was settled when the order was placed. The relays only read rows that are already committed.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Producer
+      example: the order service
+      job: Writes its data and the outgoing message in one local transaction. It never calls the broker in the request.
+    - role: Outbox
+      example: a table with id, topic, key, payload and sent_at
+      job: Remembers which messages are owed, through any crash.
+    - role: Relay
+      example: a polling loop, or a connector that reads the database log
+      job: Publishes waiting rows and records that they went out. Sends again when unsure.
+    - role: Consumer
+      example: the billing service with a handled_messages table
+      job: Does its work once per message ID, however often the message arrives.
+  useWhen:
+    - A change in your database must reliably reach another service, a queue or a search index.
+    - A saga step must announce its result. A saga whose events can vanish gets stuck in the middle.
+    - The broker is sometimes down and requests should still succeed.
+  avoidWhen:
+    - The event is only a hint, such as a cache refresh that also happens on a timer. A rare loss costs nothing.
+    - The other side can read your data or call you when it needs to. No message means no gap.
+    - The database cannot change two records in one transaction. Then put the event inside the record itself.
+  tradeoffs:
+    - Events are never lost or invented, and they arrive a little later, by the polling interval or the lag of the log reader.
+    - Every consumer has to handle repeats. This is not optional.
+    - The table grows, so sent rows must be deleted. The relay is one more thing to run and to watch.
+    - Order is kept only if rows are sent in sequence and one relay handles each key.
+  lookalikes:
+    - name: Two-phase commit
+      how: Makes the database and the broker commit together. Both must support it, and a crashed coordinator can leave locks behind.
+    - name: Saga
+      how: Runs a business process as several local transactions with undo steps. The outbox makes the message after each step reliable.
+    - name: Event sourcing
+      how: The events themselves are the stored data, so there is no second write. It changes how the whole service keeps its state.
+---
+
+## [concept] Outbox and idempotent consumers
+
+**A service that saves a row and then publishes a message has made two separate writes. The outbox turns them into one, by saving the message in the same database transaction and publishing it afterwards.**
+
+A database transaction covers one database. The broker is outside it. If the process dies between the two writes, the systems disagree, and nobody notices at the time. This is the <Term id="dual-write">dual write</Term> problem. With a <Term id="transactional-outbox">transactional outbox</Term>, the message is a row beside the order. A <Term id="message-relay">relay</Term> publishes it later and tries again until it succeeds.
+
+<Depth level={2}>
+Trying again means that a message is sometimes sent twice. That is <Term id="at-least-once-delivery">at-least-once delivery</Term>, and the consumer has to cope. An <Term id="idempotent-consumer">idempotent consumer</Term> stores the ID of each message together with the result. When the ID is already there, it does nothing. The pair gives an <Term id="exactly-once-effect">exactly-once effect</Term>.
+</Depth>
+
+<Depth level={3}>
+The trick is used twice. The producer cannot commit a row and a broker message together, so it commits a row and a row. The consumer cannot commit an invoice and an acknowledgement to the broker together, so it commits an invoice and a message ID. Each side reduces two systems to one database, and leaves the gap where a repeat is the worst that can happen.
+</Depth>
+
+## [problem] Save the order, then tell billing
+
+An order service inserts the order, commits, and publishes OrderPlaced. Billing listens and writes an invoice. The code reads in the natural order, and every test passes.
+
+<Depth level={2}>
+Two things can end it between the commit and the publish. The process can stop, in a deploy or for lack of memory. Or the publish can fail, because the broker is unreachable. In both cases the customer has an order and billing never hears of it.
+</Depth>
+
+<Depth level={3}>
+Retrying the publish in the same process helps with a short broker failure. It does nothing for a crash, because the list of things to retry was in the memory that is now gone.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** billing found orders without an invoice, because their event was never sent. An order must never be saved without its event going out.
+
+The obvious fix is to swap the two steps, so that a failed publish cancels the order. The marked lines do that. Now the order cannot be saved without its event. The event can go out without its order. If the commit fails, or the process dies before it, billing has already written an invoice for an order that does not exist.
+
+<Depth level={2}>
+The first version loses events and the second invents them. There is no third order for two steps. Invented events are often the worse kind, because other services act on them at once, and no message says that it was all a mistake.
+</Depth>
+
+<Depth level={3}>
+The swap has another flaw. The message can reach billing before the commit does. If billing then asks the order service about order 1042, the answer is that there is no such order, even though nothing has failed.
+</Depth>
+
+## [morph] Put the message in the transaction
+
+Drag the slider. The publish leaves the request. An outbox table takes its place beside the orders table, and a relay stands between that table and the broker.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The relay marks a row only after the broker has confirmed the message. The other order would bring back the first bug. The message ID is created with the row, so every repeat carries the same ID. An ID made by the relay at sending time would be different for each copy and useless to the consumer.
+
+Placing an order no longer needs the broker. When the broker is down, orders keep coming in and their events wait in the table.
+</Depth>
+
+<Depth level={3}>
+There are two common relays. A polling relay queries the table, as here. The other kind reads the database's own log of committed changes, which is called <Term id="change-data-capture">change data capture</Term>. Debezium has an outbox router for this. It uses the `aggregateid` column as the message key, puts the row's `id` in a message header so that consumers can remove duplicates, and ignores deletes, so rows can be removed from the table straight away.
+</Depth>
+
+## [walk] Follow one order
+
+From the insert to the invoice, with a crash allowed anywhere. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`ON CONFLICT DO NOTHING` also covers two copies handled at the same moment. The second insert waits for the first transaction to finish. If that one commits, `RowsAffected` is 0. If it rolls back, the second one does the work.</Lang>
+<Lang only="python">`ON CONFLICT DO NOTHING` also covers two copies handled at the same moment. The second insert waits for the first transaction to finish. If that one commits, `rowcount` is 0. If it rolls back, the second one does the work.</Lang>
+<Lang only="typescript">`ON CONFLICT DO NOTHING` also covers two copies handled at the same moment. The second insert waits for the first transaction to finish. If that one commits, `rowCount` is 0. If it rolls back, the second one does the work.</Lang>
+<Lang only="rust">`ON CONFLICT DO NOTHING` also covers two copies handled at the same moment. The second insert waits for the first transaction to finish. If that one commits, `rows_affected()` is 0. If it rolls back, the second one does the work.</Lang>
+</Depth>
+
+## [again] The same crash again
+
+The process dies after the commit, as it did for the orders that billing was missing. This time a row in the outbox says that a message is owed. The next relay run sends it. The test above goes further and makes the relay fail after publishing, so the message goes out twice, and it still expects one invoice.
+
+<Depth level={2}>
+Watch two numbers in production. One is the age of the oldest unsent row, which grows when the relay or the broker is stuck. The other is the size of the table. Delete rows some time after they are sent. Consumers must keep message IDs for longer than any repeat can take to arrive.
+</Depth>
+
+<Depth level={3}>
+The `seq` column needs care. A sequence number is taken at the insert, and transactions can commit in a different order. A relay that remembers only the highest number it has sent would skip a row that commits late with a lower one. Looking for `sent_at IS NULL`, as this relay does, always finds such a row, though it goes out after its neighbours. For events of one order this does not matter when each change to an order locks its row, since then those transactions commit one after another.
+</Depth>
+
+## [play] Put the crash where you like
+
+One order goes through the steps. Click a gap and the process dies there, restarts, and shows what is left in the database, on the broker and in billing. Fill in the map for all three designs, and find out which gaps are safe.
+
+## [lens] How each language does it
+
+The pattern is SQL and a loop, so it looks alike everywhere. The part to watch is how your database library passes a transaction around, because an outbox row written outside the transaction protects nothing.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-sagas-and-outbox" />
+
+### Where the outbox sits in a saga
+
+A saga runs a business process as a chain of local transactions, and [Orchestration, choreography and sagas](/software-architecture/workflows-and-sagas/) covers the chain and its undo steps. Each link needs two things from this lesson. A step that commits must not forget to announce it, or the saga stops halfway with nobody responsible. And a step may be asked twice, so reserving stock or refunding a card must recognise a repeat by its message ID.
+
+### The two tables
+
+```sql
+CREATE TABLE outbox (
+  seq     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id      uuid NOT NULL UNIQUE,
+  topic   text NOT NULL,
+  key     text NOT NULL,
+  payload text NOT NULL,
+  sent_at timestamptz
+);
+CREATE INDEX outbox_waiting ON outbox (seq) WHERE sent_at IS NULL;
+
+-- in the consumer's database
+CREATE TABLE handled_messages (
+  id         uuid PRIMARY KEY,
+  handled_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+The partial index holds only the waiting rows, so the relay's query stays fast however many sent rows are kept.
