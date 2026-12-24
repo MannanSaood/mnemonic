@@ -1,0 +1,650 @@
+---
+title: Counters, tracing and profiling
+track: performance
+group: Measuring
+order: 13
+summary: Counters say how much, profiles say where the CPU goes, traces say what happened to one request and in what order. Each stays affordable by dropping what the others keep.
+intent: Turn a vague "it is slow" into one question, and pick the tool that keeps the data that question needs, at a cost production can carry.
+changeRequest: Some checkouts have taken over a second since the 14:30 deploy. Find out how many, what is using the CPU, and what happened to order 4817.
+languages: [go, python, typescript, rust]
+glossary: [metric-counter, sampling-profiler, event-tracing, trace-span, head-sampling, tail-sampling, latency-histogram]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/use-method]
+skills: [observability]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-counters-tracing-profiling
+  scenarios:
+    - try: "Ask how many checkouts are slow, and press Counters. Then try the CPU profile on the same question."
+      notice: "The counter gives 30 slow checkouts, all after the deploy. The profile has thousands of samples and cannot say how many requests there were."
+    - try: "Ask which code uses the CPU, and compare Traces with the CPU profile."
+      notice: "The widest span is the card call, which is waiting. The profile puts 78% of the CPU in taxRules."
+    - try: "Ask about order 4817, press Traces, then keep 1 trace in 100."
+      notice: "With every trace kept, you see a 1 s timeout and then a retry. With sampling, the order you need was never stored."
+    - try: "Press Log every call, then grow the traffic to 1,000 a second."
+      notice: "It writes 1.4 GB a minute, more than doubles the CPU, and answers none of the three questions. The counters stay at 1.9 kB."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 100, h: 52, title: On call, sub: why slow? }
+      after:  { x: 12, y: 109, w: 100, h: 52, title: On call, sub: 3 questions }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: Checkout, sub: one log line }
+      after:  { x: 190, y: 105, w: 120, h: 60, title: Checkout, sub: 100 req/s }
+    - id: counter
+      kind: concrete
+      before: { x: 210, y: 64, w: 230, h: 36, title: "log: took 1108 ms" }
+      after:  { x: 400, y: 14, w: 148, h: 52, title: Counters, sub: how much }
+    - id: log
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 112, w: 230, h: 36, title: "log: every tax rule" }
+      after:  { x: 185, y: 214, w: 130, h: 40, title: rule log, sub: removed }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 400, y: 109, w: 148, h: 52, title: "" }
+      after:  { x: 400, y: 109, w: 148, h: 52, title: CPU profile, sub: where }
+    - id: trace
+      kind: concrete
+      before: { x: 210, y: 160, w: 230, h: 36, title: "order 4817: ?" }
+      after:  { x: 400, y: 204, w: 148, h: 52, title: Traces, sub: "which, what order" }
+  edges:
+    - { from: client, to: context, label: asks }
+    - { from: context, to: counter, label: adds }
+    - { from: context, to: strategy, label: stacks }
+    - { from: context, to: trace, label: spans }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: checkout.go
+      source: |
+        // checkout.go
+        func (s *Server) Checkout(ctx context.Context, cart Cart) (Receipt, error) {
+            start := time.Now()
+            total := s.tax.Apply(cart)
+            receipt, err := s.charge(ctx, cart.OrderID, total)
+            slog.Info("checkout", "order", cart.OrderID, "took", time.Since(start))
+            return receipt, err
+        }
+
+        func (s *Server) charge(ctx context.Context, order string, total Money) (Receipt, error) {
+            receipt, err := s.card.Charge(ctx, order, total) // times out after 1 s
+            if errors.Is(err, context.DeadlineExceeded) {
+                return s.card.Charge(ctx, order, total) // same idempotency key
+            }
+            return receipt, err
+        }
+
+        func (t *TaxTable) Apply(cart Cart) Money {
+            total := cart.Subtotal
+            for _, rule := range t.rules { // 2,000 rules
+                total += rule.Amount(cart)
+            }
+            return total
+        }
+      roles: { client: [2, 2], context: [2, 8], counter: [6, 6], trace: [10, 16], log: [20, 22] }
+      change:
+        - { after: 21, add: ["        slog.Info(\"rule\", \"order\", cart.OrderID, \"rule\", rule.ID) // find the slow one"] }
+    after:
+      file: checkout.go
+      source: |
+        // checkout.go
+        import _ "net/http/pprof" // where: go tool pprof .../debug/pprof/profile?seconds=30
+
+        var tracer = otel.Tracer("checkout")
+
+        var latency = promauto.NewHistogram(prometheus.HistogramOpts{ // how much: a few counters
+            Name:    "checkout_duration_seconds",
+            Buckets: []float64{.05, .1, .25, .5, 1, 2.5},
+        })
+
+        func (s *Server) Checkout(ctx context.Context, cart Cart) (Receipt, error) {
+            ctx, span := tracer.Start(ctx, "checkout") // which one: a trace per request
+            defer span.End()
+            span.SetAttributes(attribute.String("order.id", cart.OrderID))
+            start := time.Now()
+            defer func() { latency.Observe(time.Since(start).Seconds()) }()
+
+            total := s.tax.Apply(cart) // pure CPU: left to the profiler, no log lines inside
+            return s.charge(ctx, cart.OrderID, total)
+        }
+
+        func (s *Server) charge(ctx context.Context, order string, total Money) (Receipt, error) {
+            receipt, err := s.chargeOnce(ctx, 1, order, total)
+            if errors.Is(err, context.DeadlineExceeded) {
+                return s.chargeOnce(ctx, 2, order, total) // same idempotency key
+            }
+            return receipt, err
+        }
+
+        func (s *Server) chargeOnce(ctx context.Context, attempt int, order string, total Money) (Receipt, error) {
+            ctx, span := tracer.Start(ctx, "chargeCard")
+            defer span.End()
+            span.SetAttributes(attribute.Int("attempt", attempt))
+            receipt, err := s.card.Charge(ctx, order, total)
+            if err != nil {
+                span.RecordError(err)
+                span.SetStatus(codes.Error, "card charge failed")
+            }
+            return receipt, err
+        }
+      roles: { client: [11, 11], context: [11, 20], counter: [6, 9], strategy: [2, 2], trace: [30, 40], log: [18, 18], ask: [11, 11], count: [15, 16], sample: [18, 18], order: [30, 40], choose: [2, 9] }
+    again:
+      file: checkout_test.go
+      source: |
+        // checkout_test.go: the trace alone must explain a slow order
+        func TestTraceShowsTimeoutThenRetry(t *testing.T) {
+            rec := tracetest.NewSpanRecorder()
+            otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+            s := newServer(cardThat(context.DeadlineExceeded, nil)) // the first call times out
+
+            if _, err := s.Checkout(t.Context(), cart("4817")); err != nil {
+                t.Fatal(err)
+            }
+            var failed []bool
+            for _, span := range rec.Ended() {
+                if span.Name() == "chargeCard" {
+                    failed = append(failed, span.Status().Code == codes.Error)
+                }
+            }
+            if !slices.Equal(failed, []bool{true, false}) {
+                t.Fatalf("attempts failed = %v, want [true false]", failed)
+            }
+        }
+    cost:
+      before: { text: "+125% CPU · 1.4 GB/min · no answer", value: 1 }
+      after: { text: "+0.3% CPU · 3 answers", value: 0.06 }
+    lens:
+      need: 4
+      needLabel: Built in
+      note: '`expvar` and `runtime/metrics` expose counters, and `net/http/pprof` serves CPU profiles. `runtime/trace` is a third thing: it records scheduler events for every goroutine, so it shows order and waiting inside one process for a few seconds at a time. Request traces across services come from OpenTelemetry.'
+      seenIn: '`prometheus/client_golang`. `go tool pprof`. `go tool trace`. `go.opentelemetry.io/otel`.'
+
+  python:
+    before:
+      file: checkout.py
+      source: |
+        # checkout.py
+        def checkout(cart: Cart) -> Receipt:
+            start = time.perf_counter()
+            total = apply_tax(cart)
+            receipt = charge(cart.order_id, total)
+            log.info("checkout order=%s took=%.3f", cart.order_id, time.perf_counter() - start)
+            return receipt
+
+        def charge(order_id: str, total: Decimal) -> Receipt:
+            try:
+                return card.charge(order_id, total)  # times out after 1 s
+            except CardTimeout:
+                return card.charge(order_id, total)  # same idempotency key
+
+        def apply_tax(cart: Cart) -> Decimal:
+            total = cart.subtotal
+            for rule in TAX_RULES:  # 2,000 rules
+                total += rule.amount(cart)
+            return total
+      roles: { client: [2, 2], context: [2, 7], counter: [6, 6], trace: [9, 13], log: [17, 18] }
+      change:
+        - { after: 18, add: ["        log.info(\"rule order=%s rule=%s\", cart.order_id, rule.id)  # find the slow one"] }
+    after:
+      file: checkout.py
+      source: |
+        # checkout.py
+        # where: py-spy record --pid $PID --duration 30 -o cpu.svg   (nothing to add to the code)
+        from opentelemetry import trace
+        from prometheus_client import Histogram
+
+        tracer = trace.get_tracer("checkout")
+        LATENCY = Histogram(  # how much: a few counters
+            "checkout_duration_seconds", "Checkout time",
+            buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5),
+        )
+
+        @LATENCY.time()
+        def checkout(cart: Cart) -> Receipt:
+            with tracer.start_as_current_span("checkout") as span:  # which one: a trace per request
+                span.set_attribute("order.id", cart.order_id)
+                total = apply_tax(cart)  # pure CPU: left to the profiler, no log lines inside
+                return charge(cart.order_id, total)
+
+        def charge(order_id: str, total: Decimal) -> Receipt:
+            try:
+                return charge_once(1, order_id, total)
+            except CardTimeout:
+                return charge_once(2, order_id, total)  # same idempotency key
+
+        def charge_once(attempt: int, order_id: str, total: Decimal) -> Receipt:
+            with tracer.start_as_current_span("charge_card") as span:  # records an exception by itself
+                span.set_attribute("attempt", attempt)
+                return card.charge(order_id, total)
+      roles: { client: [13, 13], context: [12, 17], counter: [7, 10], strategy: [2, 2], trace: [25, 28], log: [16, 16], ask: [13, 13], count: [12, 12], sample: [16, 16], order: [19, 28], choose: [2, 10] }
+    again:
+      file: test_checkout.py
+      source: |
+        # test_checkout.py: the trace alone must explain a slow order
+        def test_trace_shows_timeout_then_retry(monkeypatch):
+            spans = InMemorySpanExporter()
+            provider = TracerProvider()
+            provider.add_span_processor(SimpleSpanProcessor(spans))
+            monkeypatch.setattr(checkout_module, "tracer", provider.get_tracer("test"))
+            monkeypatch.setattr(checkout_module, "card", card_that(CardTimeout(), RECEIPT))
+
+            checkout_module.checkout(cart("4817"))
+
+            charges = [s for s in spans.get_finished_spans() if s.name == "charge_card"]
+            assert [s.status.is_ok for s in charges] == [False, True]
+    cost:
+      before: { text: "+125% CPU · 1.4 GB/min · no answer", value: 1 }
+      after: { text: "+0.3% CPU · 3 answers", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Libraries
+      note: '`cProfile` is called a profiler but works by tracing: it records every call and return, so it gives exact counts and slows call-heavy code. `py-spy` samples from outside the process, which suits production. Counters and spans come from `prometheus_client` and OpenTelemetry.'
+      seenIn: '`prometheus_client`. `py-spy record`. `cProfile` in tests and scripts. `opentelemetry-instrument` for automatic spans.'
+
+  typescript:
+    before:
+      file: checkout.ts
+      source: |
+        // checkout.ts
+        export async function checkout(cart: Cart): Promise<Receipt> {
+          const start = performance.now();
+          const total = applyTax(cart);
+          const receipt = await charge(cart.orderId, total);
+          log.info({ order: cart.orderId, took: performance.now() - start }, "checkout");
+          return receipt;
+        }
+
+        async function charge(orderId: string, total: number): Promise<Receipt> {
+          try {
+            return await card.charge(orderId, total); // times out after 1 s
+          } catch (err) {
+            if (!(err instanceof CardTimeout)) throw err;
+            return card.charge(orderId, total); // same idempotency key
+          }
+        }
+
+        function applyTax(cart: Cart): number {
+          let total = cart.subtotalCents;
+          for (const rule of taxRules) { // 2,000 rules
+            total += rule.amount(cart);
+          }
+          return total;
+        }
+      roles: { client: [2, 2], context: [2, 8], counter: [6, 6], trace: [10, 17], log: [21, 23] }
+      change:
+        - { after: 22, add: ["    log.info({ order: cart.orderId, rule: rule.id }, \"rule\"); // find the slow one"] }
+    after:
+      file: checkout.ts
+      source: |
+        // checkout.ts
+        // where: node --cpu-prof server.js   (nothing to add to the code)
+        import { SpanStatusCode, trace } from "@opentelemetry/api";
+        import { Histogram } from "prom-client";
+
+        const tracer = trace.getTracer("checkout");
+        const latency = new Histogram({ // how much: a few counters
+          name: "checkout_duration_seconds",
+          help: "Checkout time",
+          buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5],
+        });
+
+        export function checkout(cart: Cart): Promise<Receipt> {
+          return tracer.startActiveSpan("checkout", async (span) => { // which one: a trace per request
+            span.setAttribute("order.id", cart.orderId);
+            const done = latency.startTimer();
+            try {
+              const total = applyTax(cart); // pure CPU: left to the profiler, no log lines inside
+              return await charge(cart.orderId, total);
+            } finally {
+              done();
+              span.end();
+            }
+          });
+        }
+
+        async function charge(orderId: string, total: number): Promise<Receipt> {
+          try {
+            return await chargeOnce(1, orderId, total);
+          } catch (err) {
+            if (!(err instanceof CardTimeout)) throw err;
+            return chargeOnce(2, orderId, total); // same idempotency key
+          }
+        }
+
+        function chargeOnce(attempt: number, orderId: string, total: number): Promise<Receipt> {
+          return tracer.startActiveSpan("chargeCard", { attributes: { attempt } }, async (span) => {
+            try {
+              return await card.charge(orderId, total);
+            } catch (err) {
+              span.recordException(err as Error);
+              span.setStatus({ code: SpanStatusCode.ERROR });
+              throw err;
+            } finally {
+              span.end();
+            }
+          });
+        }
+      roles: { client: [13, 13], context: [13, 25], counter: [7, 11], strategy: [2, 2], trace: [36, 48], log: [18, 18], ask: [13, 13], count: [16, 21], sample: [18, 18], order: [36, 48], choose: [2, 11] }
+    again:
+      file: checkout.test.ts
+      source: |
+        // checkout.test.ts: the trace alone must explain a slow order
+        const spans = new InMemorySpanExporter();
+        new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spans)] }).register();
+
+        test("the trace shows a timeout, then a retry", async () => {
+          useCard(cardThat(new CardTimeout(), receipt)); // the first call times out
+          await checkout(cart("4817"));
+
+          const failed = spans.getFinishedSpans()
+            .filter((s) => s.name === "chargeCard")
+            .map((s) => s.status.code === SpanStatusCode.ERROR);
+          assert.deepEqual(failed, [true, false]);
+        });
+    cost:
+      before: { text: "+125% CPU · 1.4 GB/min · no answer", value: 1 }
+      after: { text: "+0.3% CPU · 3 answers", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Libraries
+      note: 'One event loop serves every request, so a log line inside a hot loop delays all of them. `--cpu-prof` samples the JavaScript thread. `perf_hooks` has built-in measurements such as `monitorEventLoopDelay`. Spans rely on async context to know which request a callback belongs to; the OpenTelemetry Node SDK sets that up.'
+      seenIn: '`prom-client`. `node --cpu-prof`. `@opentelemetry/sdk-node`. `node:diagnostics_channel` for library events.'
+
+  rust:
+    before:
+      file: checkout.rs
+      source: |
+        // checkout.rs
+        pub async fn checkout(&self, cart: &Cart) -> Result<Receipt, CardError> {
+            let start = Instant::now();
+            let total = self.tax.apply(cart);
+            let receipt = self.charge(&cart.order_id, total).await;
+            info!(order = %cart.order_id, took = ?start.elapsed(), "checkout");
+            receipt
+        }
+
+        async fn charge(&self, order: &str, total: Money) -> Result<Receipt, CardError> {
+            match self.card.charge(order, total).await { // times out after 1 s
+                Err(CardError::Timeout) => self.card.charge(order, total).await, // same idempotency key
+                other => other,
+            }
+        }
+
+        fn apply(&self, cart: &Cart) -> Money {
+            let mut total = cart.subtotal;
+            for rule in &self.rules { // 2,000 rules
+                total += rule.amount(cart);
+            }
+            total
+        }
+      roles: { client: [2, 2], context: [2, 8], counter: [6, 6], trace: [10, 15], log: [19, 21] }
+      change:
+        - { after: 20, add: ["        info!(order = %cart.order_id, rule = rule.id, \"rule\"); // find the slow one"] }
+    after:
+      file: checkout.rs
+      source: |
+        // checkout.rs
+        // where: perf record -F 99 -g -p $PID -- sleep 30   (nothing to add to the code)
+        use metrics::histogram;
+        use tracing::{instrument, warn};
+
+        #[instrument(skip_all, fields(order = %cart.order_id))] // which one: a span per request
+        pub async fn checkout(&self, cart: &Cart) -> Result<Receipt, CardError> {
+            let start = Instant::now();
+            let total = self.tax.apply(cart); // pure CPU: left to the profiler, no log lines inside
+            let receipt = self.charge(&cart.order_id, total).await;
+            histogram!("checkout_duration_seconds").record(start.elapsed().as_secs_f64()); // how much
+            receipt
+        }
+
+        async fn charge(&self, order: &str, total: Money) -> Result<Receipt, CardError> {
+            match self.charge_once(1, order, total).await {
+                Err(CardError::Timeout) => self.charge_once(2, order, total).await, // same idempotency key
+                other => other,
+            }
+        }
+
+        #[instrument(skip(self, order, total))] // a child span, with the attempt number as a field
+        async fn charge_once(&self, attempt: u32, order: &str, total: Money) -> Result<Receipt, CardError> {
+            let receipt = self.card.charge(order, total).await;
+            if receipt.is_err() {
+                warn!("card attempt failed");
+            }
+            receipt
+        }
+      roles: { client: [7, 7], context: [6, 13], counter: [11, 11], strategy: [2, 2], trace: [22, 29], log: [9, 9], ask: [7, 7], count: [11, 11], sample: [9, 9], order: [15, 29], choose: [2, 4] }
+    again:
+      file: checkout.rs (tests)
+      source: |
+        // checkout.rs, mod tests: a slow order must leave evidence of its first attempt
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn a_retry_is_visible() {
+            let svc = service(card_that([Err(CardError::Timeout), Ok(receipt())]));
+
+            svc.checkout(&cart("4817")).await.unwrap();
+
+            assert!(logs_contain("card attempt failed"));
+        }
+    cost:
+      before: { text: "+125% CPU · 1.4 GB/min · no answer", value: 1 }
+      after: { text: "+0.3% CPU · 3 answers", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Crates
+      note: 'The `tracing` crate gives spans and events one API, and a subscriber decides what happens to them: print, export or drop. A disabled level is filtered out before its fields are recorded. The `metrics` crate has the same split between recording and exporting. Profiling needs no code, only symbols in the release build.'
+      seenIn: '`tracing` and `tracing-opentelemetry`. `metrics` with `metrics-exporter-prometheus`. `perf` and `cargo flamegraph`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: On call splits "checkout is slow" into three questions. How many, and since when? Which code uses the CPU? What happened to order 4817?
+    nodes: [client, context]
+    edges: [client>context]
+    role: ask
+  - text: Each checkout adds one to a few counters in a latency histogram. They show 30 checkouts over 500 ms, all since the deploy, about 1% of requests. The order numbers are not stored.
+    nodes: [context, counter]
+    edges: [context>counter]
+    role: count
+  - text: "A profiler records the running stack 99 times per second of CPU time. The tax rules are in 78% of the samples. The timeout is invisible, because a waiting request is not running."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: sample
+  - text: Each request also writes a span per step. Order 4817 shows chargeCard timing out at 1,000 ms, then a second chargeCard that succeeds in 88 ms.
+    nodes: [context, trace]
+    edges: [context>trace]
+    role: order
+  - text: Counters stay on all the time, a profile runs when CPU is the question, and traces are sampled to a budget. The log line inside the tax loop is gone.
+    nodes: [counter, strategy, trace, log]
+    edges: []
+    role: choose
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: One customer's order took two seconds, and you want to know which step was slow. Which data can tell you?
+    options:
+      - text: A trace of that request.
+        correct: true
+        why: Right. A trace keeps the steps of one request with their start and duration, so you can see which one took the time and what came before it.
+      - text: The counter of slow requests.
+        why: It tells you how many requests were slow. The order was added to a total, and its steps were never stored.
+      - text: A CPU profile taken at the time.
+        why: A profile merges samples from every request. It cannot pick out one order, and it does not see time spent waiting.
+  engineer:
+    question: "CPU on the search service doubled after a release, with the same number of requests. Traces are on. What do you reach for to find the code responsible?"
+    options:
+      - text: A CPU profile, compared with one from the previous release.
+        correct: true
+        why: Right. The question is where CPU time goes, and samples of running stacks answer exactly that, down to the function, at a small fixed cost.
+      - text: The longest spans in the traces.
+        why: Spans measure elapsed time. The longest is often a call that waits on another service and uses almost no CPU.
+      - text: A log line with a timer in each suspected function.
+        why: It measures only the functions you suspected, and in a hot loop the logging can cost more than the work it times.
+  deep:
+    question: Traces are head-sampled at 1%. A failure hits 1 request in 10,000, at 1,000 requests a second. Roughly how often does the trace store gain a trace of a failure?
+    options:
+      - text: About once every 1,000 seconds.
+        correct: true
+        why: "Right. There is one failure every 10 s, and 1% of those are kept, so about one every 1,000 s. Tail sampling, or a rule that always keeps errors, fixes it without storing everything."
+      - text: About once every 10 seconds, since failures are always interesting.
+        why: That is how often failures happen. Head sampling decides at the start of the request, when nobody knows it will fail.
+      - text: Never, because sampling drops errors.
+        why: It treats all requests alike, so failures are kept at the same 1%. They are rare in the store because they are rare in traffic.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Counter
+      example: { go: "prometheus.Histogram, /proc/net/dev", python: "prometheus_client.Histogram, /proc/net/dev", typescript: "prom-client Histogram, /proc/net/dev", rust: "metrics::histogram!, /proc/net/dev" }
+      job: How many, how often, since when. Always on. Its size does not depend on traffic.
+    - role: Profile
+      example: { go: "net/http/pprof", python: "py-spy record", typescript: "node --cpu-prof", rust: "perf record -F 99" }
+      job: Where the CPU time goes, by code. Its cost follows the sample rate and the CPUs in use.
+    - role: Trace
+      example: { go: "otel tracer.Start", python: "start_as_current_span", typescript: "tracer.startActiveSpan", rust: "tracing #[instrument]" }
+      job: What happened to one request, in what order, and how long each step took. Its cost follows the number of events.
+  useWhen:
+    - "Counters: always, for every service. They are what alerts and dashboards read."
+    - "A profile: CPU use is high or has changed, and you need the function."
+    - "Traces: a request is slow or wrong and you need its steps, above all across services."
+  avoidWhen:
+    - Do not log or trace inside a hot loop. The recording can cost more than the work.
+    - Do not use an on-CPU profile to explain a request that waits. Trace it, or profile off-CPU time.
+    - Do not put an order or user id in a metric label. Each distinct value becomes its own series, and the counter loses its fixed size.
+  tradeoffs:
+    - Counters are the cheapest and drop identity. Link them to traces with exemplars, which attach one trace id to a histogram bucket.
+    - Profiles need no code changes in most languages, and drop order, call counts and waiting.
+    - Traces keep the most, so they need sampling. Head sampling is simple and misses rare events. Tail sampling keeps them and has to buffer every span first.
+  lookalikes:
+    - name: Structured logs
+      how: Events you chose to write. With a trace id and durations they can be turned into a trace; without them they are a list of unconnected facts.
+    - name: Tracing profiler
+      how: Records every function call and return, such as cProfile. Exact call counts, with a cost that follows the number of calls.
+    - name: In-kernel aggregation
+      how: Tools such as bcc's runqlat hook every event and keep only a histogram, so events never travel to user space one by one.
+---
+
+## [concept] Counters, tracing and profiling
+
+**A <Term id="metric-counter">counter</Term> says how much. A <Term id="sampling-profiler">sampling profile</Term> says where the CPU time goes. <Term id="event-tracing">Event tracing</Term> says what happened to one request, in what order.**
+
+A running service produces far more detail than anyone can store. Each tool stays affordable by keeping one part and dropping the rest, so the question comes first and the tool second.
+
+<Depth level={2}>
+A counter drops identity: it knows 30 requests were slow and has forgotten which. A profile drops order, counts and waiting: it knows which code was running. A trace keeps a <Term id="trace-span">span</Term> per step and pays for each one. A <Term id="latency-histogram">latency histogram</Term> is a set of counters, one per bucket.
+</Depth>
+
+<Depth level={3}>
+The costs grow with different things. A counter's storage is fixed at any traffic. A profile's grows with sample rate times CPUs in use, so it has a ceiling. A trace's grows with events. When an event is very frequent, such as a context switch, tools move the summing to the event itself: an eBPF program updates a histogram in the kernel and only totals reach user space.
+</Depth>
+
+## [problem] A checkout with one log line
+
+A checkout service applies 2,000 tax rules, charges the card, and retries once if the card provider times out. It writes one log line per order with the total time.
+
+Read it with the usual mental model: if something is slow, add more logging until the slow part shows itself.
+
+<Depth level={2}>
+The log line does hold useful data. It can tell you order 4817 took 1,108 ms. It cannot tell you that the time went to a first charge that timed out, because `charge` hides the retry from its caller.
+</Depth>
+
+<Depth level={3}>
+The retry returns success, so no error is counted either. From outside, a request that timed out once and a request that was slow for one second look the same.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** some checkouts have taken over a second since the 14:30 deploy. Find out how many, what is using the CPU, and what happened to order 4817.
+
+The tax loop looks expensive, so someone adds a log line inside it. That is 2,000 lines per order. In the model below, at 100 orders a second, it writes 1.4 GB a minute and adds 125% to the service's CPU. None of those lines mentions the card provider.
+
+<Depth level={2}>
+The log line changed what it was measuring. Every order now spends more time logging rules than applying them, so the tax step looks slow, which seems to confirm the guess.
+</Depth>
+
+<Depth level={3}>
+Cost per event times event rate decides whether a trace is affordable. A few microseconds is nothing for a card charge, once per order. In a loop that runs 200,000 times a second it is a whole CPU.
+</Depth>
+
+## [morph] Three questions, three tools
+
+Drag the slider. The single log line splits into three tools. A histogram counts, a profiler samples the running stacks, and spans follow each request. The log line in the loop goes away.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The spans go around the steps that wait on something else, the card charge above all, with the attempt number as an attribute. The tax loop gets none. It is pure CPU, so the profiler covers it with no code at all.
+</Depth>
+
+<Depth level={3}>
+In production you would sample the traces. <Term id="head-sampling">Head sampling</Term> decides at the start of a request, so a 1% rate keeps 1% of the slow ones too. <Term id="tail-sampling">Tail sampling</Term> decides after the spans arrive and can keep every slow or failed request, at the price of collecting all spans first.
+</Depth>
+
+## [walk] One bad minute, seen three ways
+
+The same 6,000 requests pass every tool. Follow what each one keeps. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`Observe` on a Prometheus histogram finds the bucket and does a few atomic adds. The context carries the current span, which is how `chargeOnce` finds its parent. Forgetting to pass `ctx` down is the usual cause of broken traces.</Lang>
+<Lang only="python">`start_as_current_span` stores the span in a context variable, and records an exception and an error status when the block raises. Context variables follow asyncio tasks. They do not follow work handed to a thread pool unless you copy the context.</Lang>
+<Lang only="typescript">`startActiveSpan` makes the span current for everything the callback awaits, using Node's `AsyncLocalStorage`. It does not end the span for you, so `span.end()` belongs in a `finally`.</Lang>
+<Lang only="rust">`#[instrument]` on an `async fn` enters the span each time the future is polled and leaves it when the future yields, so other tasks on the same thread are not credited to it. Holding `span.enter()` across an `.await` breaks that.</Lang>
+</Depth>
+
+## [again] The same report, answered
+
+The same three questions, now with the right data. The histogram shows how many and since when, a profile names the tax rules, and the trace of order 4817 shows a timeout and then a retry. The test above fails a checkout's first card call and checks that the evidence is recorded.
+
+<Depth level={2}>
+The answers lead to different work. The slow orders need a fix in the card call, and the deploy that caused it. The tax rules cost CPU on every order, and making them faster would not change one of the 30 slow ones.
+</Depth>
+
+<Depth level={3}>
+It is worth testing instrumentation. A span that is never ended, or a retry that leaves no mark, goes unnoticed until the incident that needs it.
+</Depth>
+
+## [play] Look at one minute through three tools
+
+A simulated minute of checkout traffic, recorded by every tool at once. You choose the question and the tool, and see what that tool kept and what it cost.
+
+## [lens] How each language does it
+
+All four have a counter library, a sampling profiler and OpenTelemetry spans. The difference is how much ships with the runtime, and how a span finds its parent across async code.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Agree on names across services: one trace header, one set of metric names. A trace that stops at a service boundary answers only half of the question it was meant for.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-counters-tracing-profiling" />
+
+### The same choice on a Linux host
+
+| Question | Kind | Tool |
+| --- | --- | --- |
+| How busy are the CPUs, and how many tasks are runnable? | counter | `vmstat 1` |
+| Which code is running? | profile | `perf record -F 99 -a -g -- sleep 30` |
+| Which system calls does this process make, in order? | trace | `perf trace -p PID` |
+| How long do tasks wait for a CPU? | events, summed in the kernel | `runqlat` |
