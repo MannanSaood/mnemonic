@@ -1,0 +1,571 @@
+---
+title: Mutex and RWMutex
+track: go-internals
+group: Channels and goroutines
+order: 12
+summary: "sync.Mutex lets a running goroutine take the lock ahead of the queue, because that is fast. When a waiter has waited more than 1 ms, it switches to handing the lock over in order."
+intent: Predict who gets a contended lock and how long the others wait, and shape critical sections so that nobody is passed over for a millisecond.
+changeRequest: The rate-limit table keeps growing. Sweep out expired windows every second, not every hour.
+languages: [go, python, typescript, rust]
+glossary: [mutual-exclusion, critical-section, lock-contention, lock-barging, mutex-starvation-mode, lock-spinning, lock-sharding, goroutine-park, starvation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/mutual-exclusion]
+skills: [concurrency, go-runtime]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-mutex-internals
+  scenarios:
+    - try: "By hand, press Leave it open 12 times."
+      notice: "G1 takes all 13 turns. G2 has waited 1.3 ms and has never had the lock, although it was first in the queue all along."
+    - try: "Make a prediction. With 2 µs turns, press Always leave it open, then Always hand it over."
+      notice: "Open: 3,334 turns, and one goroutine gets none in 10 ms. Handed over: only 1,429 turns, and nobody waits more than 25 µs."
+    - try: "Press Go's rule and compare the three rows."
+      notice: "3,286 turns, almost as many as the open lock, and the longest wait is 1.0 ms. It took 36 handovers."
+    - try: "Set Away before asking again to 10 µs and run all three."
+      notice: "The open lock is now fair by itself, and Go's rule never hands over. The goroutine that let go was not back in time to jump the queue."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: sweeper
+      kind: client
+      before: { x: 12, y: 30, w: 130, h: 52, title: sweeper, sub: batch after batch }
+      after:  { x: 12, y: 24, w: 136, h: 52, title: sweeper, sub: running now }
+    - id: request
+      kind: client
+      before: { x: 12, y: 188, w: 130, h: 52, title: request, sub: one quick look }
+      after:  { x: 12, y: 190, w: 136, h: 52, title: request, sub: asks and sleeps }
+    - id: lock
+      kind: context
+      before: { x: 214, y: 22, w: 334, h: 226, title: the lock, sub: "you think: first come, first served" }
+      after:  { x: 212, y: 24, w: 136, h: 52, title: lock, sub: quickest takes it }
+    - id: queue
+      kind: concrete
+      appears: after
+      before: { x: 212, y: 190, w: 136, h: 52, title: "" }
+      after:  { x: 212, y: 190, w: 136, h: 52, title: queue, sub: asleep in order }
+    - id: handoff
+      kind: strategy
+      appears: after
+      before: { x: 412, y: 107, w: 136, h: 52, title: "" }
+      after:  { x: 412, y: 107, w: 136, h: 52, title: hand over, sub: { go: "after 1 ms", python: "not promised", typescript: "event loop turn", rust: "not promised" } }
+  edges:
+    - { from: sweeper, to: lock }
+    - { from: request, to: queue }
+    - { from: queue, to: lock }
+    - { from: queue, to: handoff }
+    - { from: handoff, to: lock }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: usage.go
+      source: |
+        // usage.go
+        type Usage struct {
+            mu     sync.Mutex
+            tokens map[string]*window // one per API token, about a million
+        }
+
+        func (u *Usage) Allow(token string, now time.Time) bool { // every request
+            u.mu.Lock()
+            defer u.mu.Unlock()
+            return u.window(token).take(now)
+        }
+
+        func (u *Usage) Run() { // background goroutine
+            for now := range time.Tick(time.Hour) {
+                for _, batch := range u.batches(1000) {
+                    u.mu.Lock()
+                    u.expire(batch, now) // about 100 µs
+                    u.mu.Unlock()
+                }
+            }
+        }
+      roles: { sweeper: [13, 21], request: [7, 11], lock: [3, 3] }
+      change:
+        - { line: 14, replace: "    for now := range time.Tick(time.Second) {" }
+        - { line: 16, replace: "            u.mu.Lock() // back here before a sleeping request can wake" }
+    after:
+      file: usage.go
+      source: |
+        // usage.go
+        type shard struct {
+            mu     sync.Mutex
+            tokens map[string]*window // about a thousand
+        }
+
+        type Usage struct {
+            seed   maphash.Seed
+            shards [1024]shard
+        }
+
+        func (u *Usage) shard(token string) *shard {
+            return &u.shards[maphash.String(u.seed, token)%1024]
+        }
+
+        func (u *Usage) Allow(token string, now time.Time) bool { // every request
+            s := u.shard(token)
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            return s.window(token).take(now)
+        }
+
+        func (u *Usage) Run() { // background goroutine
+            for now := range time.Tick(time.Second) {
+                for i := range u.shards {
+                    s := &u.shards[i]
+                    s.mu.Lock()
+                    s.expire(now) // about 100 µs
+                    s.mu.Unlock() // the next Lock is on another mutex
+                }
+            }
+        }
+      roles: { sweeper: [23, 32], request: [16, 21], lock: [3, 3], queue: [18, 18], handoff: [29, 29], ask: [18, 18], retake: [27, 29], lose: [18, 18], switch: [29, 29], leave: [18, 20] }
+    again:
+      file: the next sweep
+      source: |
+        // a request meets the sweeper only in its own shard
+        // it waits for one batch at most: about 100 µs
+        // the sweeper moves on, so the request is next
+    cost:
+      before: { text: "over 1 ms added during each sweep", value: 0.8 }
+      after: { text: "at most one 100 µs batch, 1 shard in 1024", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Every day
+      note: '`sync.Mutex` is the default way to guard state that several goroutines change. The zero value is ready to use. It is not re-entrant, so a goroutine that locks it twice blocks itself. Do not copy a struct that contains one; `go vet` reports that.'
+      seenIn: '`sync.Mutex`, `sync.RWMutex`, the mutex profile in `net/http/pprof` (set `runtime.SetMutexProfileFraction` first), and `/sync/mutex/wait/total:seconds` in `runtime/metrics`.'
+
+  python:
+    before:
+      file: usage.py
+      source: |
+        # usage.py
+        class Usage:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._tokens: dict[str, Window] = {}  # one per API token
+
+            def allow(self, token: str, now: float) -> bool:  # every request
+                with self._lock:
+                    return self._window(token).take(now)
+
+            def run(self) -> None:  # background thread
+                while True:
+                    time.sleep(3600)
+                    for batch in self._batches(1000):
+                        with self._lock:
+                            self._expire(batch, time.time())
+      roles: { sweeper: [11, 16], request: [7, 9], lock: [4, 4] }
+      change:
+        - { line: 13, replace: "            time.sleep(1)" }
+        - { line: 15, replace: "                with self._lock:  # taken again at once; who is next is not defined" }
+    after:
+      file: usage.py
+      source: |
+        # usage.py
+        class Shard:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.tokens: dict[str, Window] = {}
+
+        class Usage:
+            def __init__(self) -> None:
+                self._shards = [Shard() for _ in range(1024)]
+
+            def allow(self, token: str, now: float) -> bool:  # every request
+                shard = self._shards[hash(token) % 1024]
+                with shard.lock:
+                    return shard.window(token).take(now)
+
+            def run(self) -> None:  # background thread
+                while True:
+                    time.sleep(1)
+                    for shard in self._shards:
+                        with shard.lock:  # a different lock each time
+                            shard.expire(time.time())
+      roles: { sweeper: [16, 21], request: [11, 14], lock: [4, 4], queue: [13, 13], handoff: [20, 20], ask: [13, 13], retake: [20, 21], lose: [13, 13], switch: [20, 20], leave: [13, 14] }
+    again:
+      file: the next sweep
+      source: |
+        # a request meets the sweeper only in its own shard
+        # it waits for one shard's sweep, not for a run of them
+    cost:
+      before: { text: "waits with no stated limit during a sweep", value: 0.8 }
+      after: { text: "waits for one shard at most", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: With threads
+      note: '`threading.Lock` makes no promise about order. The docs say that which waiting thread goes next is not defined. The GIL does not replace the lock, since it can change hands between any two steps of your code. Sharding keeps a sweeper from coming straight back to a lock that others want.'
+      seenIn: '`threading.Lock` and `RLock`, which may be taken twice by one thread. The standard library has no reader/writer lock.'
+
+  typescript:
+    before:
+      file: usage.ts
+      source: |
+        // usage.ts: one thread, so the event loop plays the part of the lock
+        class Usage {
+          private tokens = new Map<string, Window>(); // one per API token
+
+          allow(token: string, now: number): boolean { // every request
+            return this.window(token).take(now);
+          }
+
+          async run(): Promise<void> { // background task
+            for (;;) {
+              await setTimeout(3_600_000);
+              for (const batch of this.batches(1000)) {
+                this.expire(batch, Date.now()); // about 100 µs
+                await null; // let requests in between batches
+              }
+            }
+          }
+        }
+      roles: { sweeper: [9, 17], request: [5, 7], lock: [1, 1] }
+      change:
+        - { line: 11, replace: "      await setTimeout(1000);" }
+        - { line: 14, replace: "        await null; // resumes before any waiting request" }
+    after:
+      file: usage.ts
+      source: |
+        // usage.ts: one thread, so the event loop plays the part of the lock
+        import { setImmediate, setTimeout } from "node:timers/promises";
+
+        class Usage {
+          private tokens = new Map<string, Window>(); // one per API token
+
+          allow(token: string, now: number): boolean { // every request
+            return this.window(token).take(now);
+          }
+
+          async run(): Promise<void> { // background task
+            for (;;) {
+              await setTimeout(1000);
+              for (const batch of this.batches(1000)) {
+                this.expire(batch, Date.now()); // about 100 µs
+                await setImmediate(); // waiting requests go first
+              }
+            }
+          }
+        }
+      roles: { sweeper: [11, 19], request: [7, 9], lock: [1, 1], queue: [16, 16], handoff: [16, 16], ask: [7, 9], retake: [15, 16], lose: [16, 16], switch: [16, 16], leave: [7, 9] }
+    again:
+      file: the next sweep
+      source: |
+        // the event loop gets a turn after every batch
+        // a request waits for one batch, about 100 µs
+    cost:
+      before: { text: "requests wait for the whole sweep", value: 0.85 }
+      after: { text: "requests wait for one batch", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Same shape
+      note: 'With one thread there is no mutex to fight over, but there is a queue. Promise callbacks run before the event loop takes the next I/O event, so a loop that awaits a finished promise keeps jumping ahead of every request. `setImmediate` gives the loop back. Only worker threads that share memory need a real lock, built from `Atomics`.'
+      seenIn: '`setImmediate` from `node:timers/promises`, and `Atomics.wait` and `Atomics.notify` for locks between workers.'
+
+  rust:
+    before:
+      file: usage.rs
+      source: |
+        // usage.rs
+        pub struct Usage {
+            tokens: Mutex<HashMap<String, Window>>, // one per API token
+        }
+
+        impl Usage {
+            pub fn allow(&self, token: &str, now: Instant) -> bool { // every request
+                let mut tokens = self.tokens.lock().unwrap();
+                tokens.entry(token.to_owned()).or_default().take(now)
+            }
+
+            pub fn run(&self) { // background thread
+                loop {
+                    thread::sleep(Duration::from_secs(3600));
+                    for batch in self.batches(1000) {
+                        let mut tokens = self.tokens.lock().unwrap();
+                        expire(&mut tokens, &batch, Instant::now()); // about 100 µs
+                    } // unlocked here
+                }
+            }
+        }
+      roles: { sweeper: [12, 20], request: [7, 10], lock: [3, 3] }
+      change:
+        - { line: 14, replace: "            thread::sleep(Duration::from_secs(1));" }
+        - { line: 16, replace: "                let mut tokens = self.tokens.lock().unwrap(); // back at once" }
+    after:
+      file: usage.rs
+      source: |
+        // usage.rs
+        type Shard = Mutex<HashMap<String, Window>>;
+
+        pub struct Usage {
+            hasher: RandomState,
+            shards: Vec<Shard>, // 1024 of them
+        }
+
+        impl Usage {
+            fn shard(&self, token: &str) -> &Shard {
+                &self.shards[self.hasher.hash_one(token) as usize % self.shards.len()]
+            }
+
+            pub fn allow(&self, token: &str, now: Instant) -> bool { // every request
+                let mut tokens = self.shard(token).lock().unwrap();
+                tokens.entry(token.to_owned()).or_default().take(now)
+            }
+
+            pub fn run(&self) { // background thread
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    for shard in &self.shards {
+                        let now = Instant::now();
+                        shard.lock().unwrap().retain(|_, w| !w.expired(now));
+                    } // the next lock is another shard's
+                }
+            }
+        }
+      roles: { sweeper: [19, 27], request: [14, 17], lock: [2, 2], queue: [15, 15], handoff: [24, 25], ask: [15, 15], retake: [22, 25], lose: [15, 15], switch: [24, 25], leave: [15, 16] }
+    again:
+      file: the next sweep
+      source: |
+        // a request meets the sweeper only in its own shard
+        // it waits for one shard's sweep, not for a run of them
+    cost:
+      before: { text: "waits with no stated limit during a sweep", value: 0.8 }
+      after: { text: "waits for one shard at most", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The lock owns the data, so you cannot reach the map without it. The documentation of `std::sync::Mutex` does not say which waiter goes next. The `parking_lot` crate spells the choice out: unlocking is unfair by default for speed, and `MutexGuard::unlock_fair` hands the lock over.'
+      seenIn: '`std::sync::Mutex` and `RwLock`, and `parking_lot::Mutex`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "This is one lock, before the fix. A request calls Lock while the sweeper holds it. The quick attempt fails. The request may spin for a moment, then joins the queue and goes to sleep."
+    nodes: [request, queue]
+    edges: [request>queue]
+    role: ask
+  - text: "The sweeper unlocks and wakes the request. Waking takes a few microseconds. The sweeper is already running, finds the lock free, and takes it for the next batch."
+    nodes: [sweeper, lock]
+    edges: [sweeper>lock]
+    role: retake
+  - text: "The request wakes up and finds the lock taken. It goes back to sleep at the front of the queue. This can repeat for batch after batch."
+    nodes: [queue, lock]
+    edges: [queue>lock]
+    role: lose
+  - text: "The request wakes once more and sees that it has waited more than 1 ms. It marks the mutex as starving. The next Unlock gives the lock straight to it, and the sweeper has to queue."
+    nodes: [queue, handoff]
+    edges: [queue>handoff]
+    role: switch
+  - text: "The request owns the lock and does its work. A new owner that waited 1 ms or less, or that is last in the queue, switches the mutex back to normal. Then the fast rule applies again."
+    nodes: [handoff, lock]
+    edges: [handoff>lock]
+    role: leave
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A goroutine has waited 200 µs for a sync.Mutex and is first in the queue. The lock is released, and another goroutine calls Lock at that moment. Who gets it?"
+    options:
+      - text: Quite possibly the newcomer. It is already running, and the first in the queue still has to wake up.
+        correct: true
+        why: Right. In normal mode a woken waiter competes with newcomers and often loses. After 1 ms of waiting the rule changes.
+      - text: The one that waited, because the queue is first in, first out.
+        why: The queue decides who is woken next. In normal mode, being woken does not mean owning the lock.
+      - text: Neither. The runtime picks one at random.
+        why: Random choice is how select works. A mutex goes to whoever takes it first.
+  engineer:
+    question: "A background job loops over Lock, 100 µs of work, Unlock. Requests that need the same lock now take about 1 ms longer. What helps most?"
+    options:
+      - text: Make sure the job does not come straight back to the same lock, for example with one lock per shard.
+        correct: true
+        why: Right. The job wins each time because it is running. If its next Lock is on another mutex, the woken request finds this one free.
+      - text: Change it to an RWMutex, so requests can go ahead of the job.
+        why: Requests and the job both write here, so they still exclude each other.
+      - text: Call Unlock and Lock more often inside the job.
+        why: Shorter turns help a little, but the job still retakes the lock before a sleeper wakes. The wait still ends only after about 1 ms.
+  deep:
+    question: "While a mutex is in starvation mode, a new goroutine calls Lock at an instant when the locked bit is clear. What does it do?"
+    options:
+      - text: It joins the tail of the queue. The lock has been promised to the waiter at the front.
+        correct: true
+        why: Right. During a handover the locked bit is not set yet, but the starving bit makes the mutex count as taken. Newcomers neither take it nor spin.
+      - text: It takes the lock with one compare-and-swap.
+        why: The quick attempt works only when the whole state word is 0. Here the starving bit and the waiter count are set.
+      - text: It spins until the handover is finished.
+        why: Spinning is skipped in this mode, because the lock would go to a waiter anyway.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: State word
+      example: "locked, woken, starving, waiter count"
+      job: One 32-bit value that Lock and Unlock change atomically. All zero means free, with nobody waiting.
+    - role: Running goroutine
+      example: the sweeper
+      job: Takes a free lock at once, even when others are waiting.
+    - role: Queue
+      example: goroutines asleep on the mutex's semaphore
+      job: Keeps waiters in order. A waiter that wakes and loses returns to the front.
+    - role: Starvation mode
+      example: "a waiter has waited more than 1 ms"
+      job: Hands the lock to the front of the queue at every Unlock until the queue has caught up.
+  useWhen:
+    - Several goroutines change the same state, and the state stays where it is.
+    - The work under the lock is short and does no I/O.
+    - "RWMutex: reads far outnumber writes and hold the lock long enough to matter."
+  avoidWhen:
+    - You hand data from one goroutine to another. A channel says that better.
+    - One word is all you guard. An atomic counter or an atomic pointer is simpler.
+    - You need strict order. Go's mutex limits the wait and does not promise first come, first served.
+  tradeoffs:
+    - Letting running goroutines go first keeps the lock busy. The price is a few very long waits.
+    - Handing over in order limits the wait. The price is idle time at every handover.
+    - RWMutex lets readers overlap, but every RLock still updates a shared counter. For very short reads it can be no faster than a Mutex.
+    - Sharding removes waiting and makes any operation over all the data harder, since no single lock covers it.
+  lookalikes:
+    - name: Buffered channel as a lock
+      how: A channel of capacity 1 can guard a section, and waiting senders are served in order. It is slower under heavy contention, because every turn is a handover.
+    - name: sync.RWMutex
+      how: Many readers or one writer. Once a writer is waiting, new readers wait behind it, so writers are not starved.
+    - name: Spinlock
+      how: A waiter keeps checking and never sleeps. Go spins for a few rounds only, then sleeps.
+---
+
+## [concept] Fast first, fair after a millisecond
+
+**A `sync.Mutex` lets one goroutine in at a time. When it is released, whichever goroutine takes it first gets it, even if others have waited longer. Once one of them has waited more than 1 ms, the lock is handed over in order.**
+
+Why let anyone jump the queue? The waiters are asleep, and waking one takes time. A goroutine that is already running can use the lock during that time.
+
+<Depth level={2}>
+Taking a free lock ahead of the queue is called <Term id="lock-barging">barging</Term>. It keeps the lock busy, and it is why a contended mutex is still fast. It also means that a goroutine which unlocks and locks in a tight loop can win every time.
+
+The second rule limits that. It is called <Term id="mutex-starvation-mode">starvation mode</Term>, and Go has had it since version 1.9. So no waiter is passed over forever, but Go does not serve strictly first come, first served.
+</Depth>
+
+<Depth level={3}>
+The mutex is two 32-bit fields: a state word and a semaphore on which waiters sleep. The state word holds a locked bit, a woken bit, a starving bit and the number of waiters. If the whole word is 0, `Lock` is one compare-and-swap, and the compiler can inline it.
+
+[Mutual exclusion](/concurrency/mutual-exclusion/) covers what any lock must promise. This lesson is about how Go keeps those promises.
+</Depth>
+
+## [problem] One lock around the rate limits
+
+An API keeps a usage window per token in one map, guarded by one mutex. Every request locks it, looks at its window, and unlocks. That takes well under a microsecond.
+
+Once an hour a background goroutine sweeps out expired windows. A sweep of a million tokens takes about 100 ms. The author was careful: the sweep works in batches of 1,000 and releases the lock after each one, so that requests can get in.
+
+<Depth level={2}>
+The picture behind it is a queue at a counter. The sweeper finishes a batch and goes to the back of the line, and the waiting request is served. A request should wait for one batch, about 100 µs.
+</Depth>
+
+<Depth level={3}>
+The sweeper does not go to the back of any line. It calls `Unlock` and then `Lock` again within nanoseconds, on a thread that is already running. A request asleep in the queue needs to be scheduled first.
+</Depth>
+
+## [pain] A millisecond on every tenth request
+
+**Change request:** the table keeps growing. Sweep every second, not every hour.
+
+Now a sweep is running a tenth of the time, so about one request in ten meets it. In Go such a request can wait more than 1 ms, which is ten times the length of a batch.
+
+<Depth level={2}>
+<Lang only="go">The number gives it away. A wait of a little over 1 ms on a lock whose holder works in short turns is the starvation limit. Before Go 1.9 there was no such limit. The report that led to it describes a waiter that commonly needed 100 seconds or more to get the lock once. After the change the same program took about 1.2 ms.</Lang>
+<Lang only="python">Python states no limit at all. Its documentation leaves the order of waiting threads undefined, so the wait can be as long as the whole sweep.</Lang>
+<Lang only="typescript">In Node the wait is the whole sweep. `await null` continues from the microtask queue, and Node empties that queue before it looks at the next request.</Lang>
+<Lang only="rust">The standard library states no limit. The lock may go back to the sweeper as often as the operating system's scheduler and the timing allow.</Lang>
+</Depth>
+
+<Depth level={3}>
+CPU profiles show nothing, because the requests are asleep. A mutex profile shows the wait, attributed to the `Unlock` that ended it. The runtime metric `/sync/mutex/wait/total:seconds` shows that the total is rising.
+</Depth>
+
+## [morph] From a line at a counter to a race
+
+Drag the slider. The polite line becomes the real thing. The running goroutine goes straight to the lock, the sleepers wait in a queue beside it, and the handover steps in after a millisecond.
+
+The code does not fight the rule. It gives each part of the table its own lock, so the sweeper's next `Lock` is on another mutex. The request that it woke finds its lock free.
+
+<Depth level={2}>
+<Term id="lock-sharding">Sharding</Term> helps twice. Requests rarely meet each other, and the sweeper never comes straight back.
+
+Other cures are worth trying first when they fit. Do less under the lock. Copy what you need, unlock, then do the slow work. Never hold a lock during a network call or a disk write.
+</Depth>
+
+<Depth level={3}>
+`sync.RWMutex` would not help here, since requests and the sweeper all write. Where reads dominate, it allows readers to overlap. A waiting writer blocks new readers, so writers are not starved. That has a trap: a goroutine that holds a read lock and asks for a second one can deadlock with a writer that arrived in between.
+</Depth>
+
+## [walk] Follow one unlucky request
+
+One request, one sweeper, one lock. Step through how the request loses, and how it finally wins.
+
+<Depth level={3}>
+<Lang only="go">Before sleeping, `Lock` may <Term id="lock-spinning">spin</Term> for up to four short rounds. It does so only on a multicore machine, when another P is running and its own run queue is empty. A spinner sets the woken bit so that `Unlock` does not wake a sleeper as well. In a handover, `Unlock` also yields the P, so the new owner starts at once. The code is in `internal/sync/mutex.go`.</Lang>
+<Lang only="python">There is no starvation step in this walk for Python. A thread that wakes and loses simply waits again.</Lang>
+<Lang only="typescript">The same roles exist in the event loop. The microtask queue is the goroutine that is already running, and I/O events are the sleepers. `setImmediate` is the handover.</Lang>
+<Lang only="rust">Dropping the guard unlocks. The next `lock` in the loop competes with the thread that was just woken, and it has a head start.</Lang>
+</Depth>
+
+## [again] The sweep, every second
+
+The sweeper locks a shard, clears it, and moves on to the next. A request that arrives in that shard waits for the rest of one batch, at most about 100 µs. When the sweeper lets go, its next lock is somewhere else, and the request is served.
+
+<Depth level={2}>
+The chance of meeting the sweeper falls too. It is in one shard out of 1,024 at any moment. Shards must be about the same size, so hash the token, and keep the number of shards fixed.
+</Depth>
+
+<Depth level={3}>
+Neighbouring mutexes in the array share cache lines, so cores working on different shards can still slow each other down. If a profile shows it, pad each shard to its own cache line.
+</Depth>
+
+## [play] Decide at every unlock
+
+First be the unlock yourself. Leave the lock open or hand it over, 12 times, and watch the wait at the front of the queue.
+
+Then predict what strict order costs when turns are short, and let the rules run. Finish with a longer pause between turns to see when the problem goes away.
+
+## [lens] What each lock promises
+
+Go limits the wait to about a millisecond before it hands over. Python and Rust's standard locks make no promise about order. Node has no lock here, and the same queue-jumping happens between promises and I/O.
+
+<Depth level={2}>
+The habit that carries across all four: a loop that takes a shared resource again and again should not come straight back to it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-mutex-internals" />
+
+### The two modes of sync.Mutex
+
+| | Normal | Starvation |
+|---|---|---|
+| Starts when | It is the default | A woken waiter has waited more than 1 ms and finds the lock taken |
+| On `Unlock` | Wakes the front waiter, which must compete | Hands the lock to the front waiter |
+| A newcomer | May take the lock, or spin briefly | Joins the tail of the queue |
+| A waiter that wakes | May lose, and goes back to the front | Owns the lock |
+| Good for | Throughput | The longest wait |
+| Ends when | A waiter passes 1 ms | The new owner waited 1 ms or less, or is the last waiter |
+
+### Mutex or RWMutex
+
+| Situation | Choose |
+|---|---|
+| Short sections, mixed reads and writes | `Mutex` |
+| Long reads, rare writes | `RWMutex` |
+| Read-only snapshot, replaced now and then | `atomic.Pointer` to a value nobody changes |
+| Many independent keys | One `Mutex` per shard |
