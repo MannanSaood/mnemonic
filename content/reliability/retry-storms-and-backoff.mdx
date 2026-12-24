@@ -1,0 +1,613 @@
+---
+title: "Retries, timeouts and backoff budgets"
+track: reliability
+group: Overload
+order: 17
+summary: Retries multiply through layers, so three tries at each of three layers can turn one request into 27 calls and keep a database down after its own fault is gone. Retry in one layer, wait a random and growing time, and cap retries with a budget.
+intent: A five-second fault should cost your users about five seconds, and a random blip should cost them nothing.
+changeRequest: Price quotes failed for 40 minutes after a five-second database failover. Make quotes ride out a failover.
+languages: [go, python, typescript, rust]
+glossary: [retry-storm, retry-amplification, retry-budget, exponential-backoff, jitter, idempotency-key, deadline-propagation, metastable-failure]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [reliability/handling-overload]
+skills: [resilience]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: reliability-retry-storms-and-backoff
+  scenarios:
+    - try: "Predict, then press Stall the database. Every layer makes 3 tries."
+      notice: "The stall lasts 5 seconds and the outage does not end. The database gets 2,700 calls a second and can do 400."
+    - try: "Set the gateway and orders to 1 try."
+      notice: "The tree shrinks from 27 calls to 3, and users are back 6 seconds after the database. Random blips are still hidden."
+    - try: "Set all three layers back to 3 tries and turn the budget on."
+      notice: "The busiest second falls from 2,700 calls to 160, and users are back after 1 second."
+    - try: "In the lower card, compare Doubling with Doubling + jitter."
+      notice: "Without randomness all 600 clients return in one burst. With it the biggest burst is about a tenth of that."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 24, w: 116, h: 52, title: Gateway, sub: 3 tries }
+      after:  { x: 12, y: 24, w: 116, h: 52, title: Gateway, sub: 1 try }
+    - id: orders
+      kind: concrete
+      before: { x: 12, y: 116, w: 116, h: 52, title: Orders, sub: 3 tries }
+      after:  { x: 12, y: 116, w: 116, h: 52, title: Orders, sub: 1 try }
+    - id: context
+      kind: context
+      before: { x: 200, y: 24, w: 160, h: 216, title: Pricing, sub: 3 tries }
+      after:  { x: 206, y: 114, w: 134, h: 56, title: Pricing, sub: 3 tries at most }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 20, w: 134, h: 52, title: "" }
+      after:  { x: 206, y: 20, w: 134, h: 52, title: Budget, sub: 10% of calls }
+    - id: loop
+      kind: concrete
+      before: { x: 216, y: 120, w: 128, h: 52, title: Retry loop, sub: no wait }
+      after:  { x: 206, y: 208, w: 134, h: 52, title: Backoff, sub: random wait }
+    - id: db
+      kind: concrete
+      before: { x: 436, y: 116, w: 112, h: 52, title: Database, sub: 27 calls }
+      after:  { x: 436, y: 116, w: 112, h: 52, title: Database, sub: 1.1 calls }
+    - id: stall
+      kind: concrete
+      appears: change
+      before: { x: 436, y: 24, w: 112, h: 50, title: Failover, sub: 5 seconds }
+      after:  { x: 436, y: 24, w: 112, h: 50, title: Failover, sub: 5 seconds }
+  edges:
+    - { from: client, to: orders }
+    - { from: orders, to: context, label: calls }
+    - { from: context, to: strategy }
+    - { from: context, to: loop }
+    - { from: context, to: db, label: calls }
+    - { from: stall, to: db }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: quotes.go
+      source: |
+        // quotes.go, in the pricing service. Gateway and orders have the same loop around their calls.
+        func (p *Pricing) Quote(ctx context.Context, sku string) (Quote, error) {
+            var err error
+            for range 3 { // try three times
+                attempt, cancel := context.WithTimeout(ctx, time.Second)
+                var q Quote
+                q, err = p.db.LoadQuote(attempt, sku)
+                cancel()
+                if err == nil {
+                    return q, nil
+                }
+            }
+            return Quote{}, err
+        }
+      roles: { client: [2, 2], context: [2, 14], loop: [4, 12], db: [7, 7] }
+      change:
+        - { line: 4, replace: "    for range 5 { // ride out the failover" }
+    after:
+      file: quotes.go
+      source: |
+        // quotes.go, in the pricing service: the only layer that retries
+        func (p *Pricing) Quote(ctx context.Context, sku string) (Quote, error) {
+            p.retries.Deposit()
+            for try := 0; ; try++ {
+                attempt, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+                q, err := p.db.LoadQuote(attempt, sku)
+                cancel()
+                if err == nil || try == 2 || !transient(err) || !p.retries.Withdraw() {
+                    return q, err
+                }
+                // full jitter: anywhere between now and 100 ms, 200 ms, ...
+                select {
+                case <-time.After(rand.N(100 * time.Millisecond << try)):
+                case <-ctx.Done(): // the caller gave up
+                    return Quote{}, ctx.Err()
+                }
+            }
+        }
+
+        // Budget lets about one call in ten be a retry. It starts with 10 tokens.
+        type Budget struct {
+            mu     sync.Mutex
+            tokens float64
+        }
+
+        func (b *Budget) Deposit() {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            b.tokens = min(b.tokens+0.1, 10)
+        }
+
+        func (b *Budget) Withdraw() bool {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            if b.tokens < 1 {
+                return false
+            }
+            b.tokens--
+            return true
+        }
+      roles: { client: [2, 2], orders: [2, 2], context: [2, 18], strategy: [20, 40], loop: [11, 16], db: [5, 7], call: [3, 7], decide: [8, 10], wait: [11, 16], stall: [5, 5] }
+    again:
+      file: quotes_test.go
+      source: |
+        // quotes_test.go: with the database down, 1,000 quotes cause little more than 1,000 calls
+        func TestStallDoesNotMultiplyCalls(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) { // waits pass instantly
+                db := &stalledDB{} // counts calls and never answers
+                p := &Pricing{db: db, retries: &Budget{tokens: 10}}
+                for range 1000 {
+                    p.Quote(t.Context(), "sku-1")
+                }
+                if db.calls > 1110 { // 10 tokens to start with, then 1 retry in 10
+                    t.Errorf("%d database calls for 1000 quotes", db.calls)
+                }
+            })
+        }
+    cost:
+      before: { text: "5 s stall · no recovery", value: 0.95 }
+      after: { text: "5 s stall · back in 1 s", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: "`rand.N` from `math/rand/v2` accepts a `time.Duration` directly, so full jitter is one call. The `select` matters: a plain `time.Sleep` would keep a goroutine waiting for a caller that has already left. In the test, `synctest` (Go 1.25) gives the code a fake clock, so 1,000 timeouts take no real time."
+      seenIn: "gRPC service config: `retryPolicy` per method and `retryThrottling`, a token budget per server. `retry.NewStandard` in the AWS SDK for Go v2."
+  python:
+    before:
+      file: quotes.py
+      source: |
+        # quotes.py, in the pricing service. Gateway and orders have the same loop around their calls.
+        class Pricing:
+            def __init__(self, db: QuoteDB) -> None:
+                self.db = db
+
+            async def quote(self, sku: str) -> Quote:
+                for attempt in range(3):  # try three times
+                    try:
+                        async with asyncio.timeout(1):
+                            return await self.db.load_quote(sku)
+                    except (TimeoutError, ConnectionError) as err:
+                        failure = err
+                raise failure
+      roles: { client: [6, 6], context: [2, 13], loop: [7, 12], db: [10, 10] }
+      change:
+        - { line: 7, replace: "        for attempt in range(5):  # ride out the failover" }
+    after:
+      file: quotes.py
+      source: |
+        # quotes.py, in the pricing service: the only layer that retries
+        class Budget:
+            """Lets about one call in ten be a retry."""
+
+            def __init__(self) -> None:
+                self.tokens = 10.0
+
+            def deposit(self) -> None:
+                self.tokens = min(self.tokens + 0.1, 10.0)
+
+            def withdraw(self) -> bool:
+                if self.tokens < 1:
+                    return False
+                self.tokens -= 1
+                return True
+
+
+        class Pricing:
+            def __init__(self, db: QuoteDB) -> None:
+                self.db = db
+                self.retries = Budget()
+
+            async def quote(self, sku: str) -> Quote:
+                self.retries.deposit()
+                for attempt in range(3):
+                    try:
+                        async with asyncio.timeout(0.5):
+                            return await self.db.load_quote(sku)
+                    except (TimeoutError, ConnectionError):
+                        if attempt == 2 or not self.retries.withdraw():
+                            raise
+                    # full jitter: anywhere between now and 100 ms, 200 ms, ...
+                    await asyncio.sleep(random.uniform(0, 0.1 * 2**attempt))
+                raise AssertionError("unreachable")
+      roles: { client: [23, 23], orders: [23, 23], context: [18, 34], strategy: [2, 15], loop: [32, 33], db: [27, 28], call: [24, 28], decide: [29, 31], wait: [32, 33], stall: [27, 27] }
+    again:
+      file: test_quotes.py
+      source: |
+        # test_quotes.py: with the database down, 1,000 quotes cause little more than 1,000 calls
+        class DownDB:
+            calls = 0
+
+            async def load_quote(self, sku: str) -> Quote:
+                self.calls += 1
+                raise ConnectionError("connection refused")
+
+
+        async def test_an_outage_does_not_multiply_calls():
+            pricing = Pricing(DownDB())
+            quotes = (pricing.quote("sku-1") for _ in range(1000))
+            await asyncio.gather(*quotes, return_exceptions=True)
+            assert pricing.db.calls <= 1110  # 10 tokens to start with, then 1 retry in 10
+    cost:
+      before: { text: "5 s stall · no recovery", value: 0.95 }
+      after: { text: "5 s stall · back in 1 s", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: "In asyncio the budget needs no lock, because no other task runs between the check and the subtraction. Each worker process has its own budget, which is fine for a ratio: 10% per process is 10% overall. `tenacity` gives you the waits but has no shared budget, so add one in its `retry` condition."
+      seenIn: "`tenacity.wait_random_exponential`, which is full jitter. botocore with `retries={\"mode\": \"standard\"}`, which includes a retry quota."
+  typescript:
+    before:
+      file: quotes.ts
+      source: |
+        // quotes.ts, in the pricing service. Gateway and orders have the same loop around their calls.
+        export class Pricing {
+          constructor(private db: QuoteDB) {}
+
+          async quote(sku: string): Promise<Quote> {
+            let failure: unknown;
+            for (let attempt = 0; attempt < 3; attempt++) { // try three times
+              try {
+                return await this.db.loadQuote(sku, { signal: AbortSignal.timeout(1000) });
+              } catch (err) {
+                failure = err;
+              }
+            }
+            throw failure;
+          }
+        }
+      roles: { client: [5, 5], context: [2, 16], loop: [7, 13], db: [9, 9] }
+      change:
+        - { line: 7, replace: "    for (let attempt = 0; attempt < 5; attempt++) { // ride out the failover" }
+    after:
+      file: quotes.ts
+      source: |
+        // quotes.ts, in the pricing service: the only layer that retries
+        /** Lets about one call in ten be a retry. */
+        class Budget {
+          private tokens = 10;
+          deposit() { this.tokens = Math.min(this.tokens + 0.1, 10); }
+          withdraw() {
+            if (this.tokens < 1) return false;
+            this.tokens -= 1;
+            return true;
+          }
+        }
+
+        export class Pricing {
+          private retries = new Budget();
+          constructor(private db: QuoteDB) {}
+
+          async quote(sku: string): Promise<Quote> {
+            this.retries.deposit();
+            for (let attempt = 0; ; attempt++) {
+              try {
+                return await this.db.loadQuote(sku, { signal: AbortSignal.timeout(500) });
+              } catch (err) {
+                if (attempt === 2 || !isTransient(err) || !this.retries.withdraw()) throw err;
+              }
+              // full jitter: anywhere between now and 100 ms, 200 ms, ...
+              await setTimeout(Math.random() * 100 * 2 ** attempt);
+            }
+          }
+        }
+      roles: { client: [17, 17], orders: [17, 17], context: [13, 29], strategy: [2, 11], loop: [25, 26], db: [21, 21], call: [18, 21], decide: [22, 23], wait: [25, 26], stall: [21, 21] }
+    again:
+      file: quotes.test.ts
+      source: |
+        // quotes.test.ts: with the database down, 1,000 quotes cause little more than 1,000 calls
+        test("an outage does not multiply calls", async () => {
+          let calls = 0;
+          const down: QuoteDB = {
+            async loadQuote() {
+              calls++;
+              throw new ConnectionRefused();
+            },
+          };
+          const pricing = new Pricing(down);
+          await Promise.allSettled(Array.from({ length: 1000 }, () => pricing.quote("sku-1")));
+          assert.ok(calls <= 1110, `${calls} calls`); // 10 tokens to start with, then 1 retry in 10
+        });
+    cost:
+      before: { text: "5 s stall · no recovery", value: 0.95 }
+      after: { text: "5 s stall · back in 1 s", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: "`setTimeout` here is the promise version from `node:timers/promises`. The budget is a plain field, safe because nothing else runs between the check and the subtraction. Check what your HTTP client and queue library already retry, or their attempts multiply with yours."
+      seenIn: "`p-retry` with `randomize: true`. The AWS SDK for JavaScript v3, which makes 3 attempts by default and keeps a retry quota."
+  rust:
+    before:
+      file: quotes.rs
+      source: |
+        // quotes.rs, in the pricing service. Gateway and orders have the same loop around their calls.
+        impl<D: QuoteDb> Pricing<D> {
+            pub async fn quote(&self, sku: &str) -> Result<Quote, DbError> {
+                let mut failure = DbError::Timeout;
+                for _ in 0..3 { // try three times
+                    match timeout(Duration::from_secs(1), self.db.load_quote(sku)).await {
+                        Ok(Ok(quote)) => return Ok(quote),
+                        Ok(Err(err)) => failure = err,
+                        Err(_elapsed) => failure = DbError::Timeout,
+                    }
+                }
+                Err(failure)
+            }
+        }
+      roles: { client: [3, 3], context: [2, 14], loop: [5, 11], db: [6, 6] }
+      change:
+        - { line: 5, replace: "        for _ in 0..5 { // ride out the failover" }
+    after:
+      file: quotes.rs
+      source: |
+        // quotes.rs, in the pricing service: the only layer that retries
+        /// Lets about one call in ten be a retry.
+        pub struct Budget(Mutex<f64>);
+
+        impl Budget {
+            fn deposit(&self) {
+                let mut tokens = self.0.lock().unwrap();
+                *tokens = (*tokens + 0.1).min(10.0);
+            }
+
+            fn withdraw(&self) -> bool {
+                let mut tokens = self.0.lock().unwrap();
+                if *tokens < 1.0 {
+                    return false;
+                }
+                *tokens -= 1.0;
+                true
+            }
+        }
+
+        impl<D: QuoteDb> Pricing<D> {
+            pub async fn quote(&self, sku: &str) -> Result<Quote, DbError> {
+                self.retries.deposit();
+                let mut attempt = 0;
+                loop {
+                    let call = timeout(Duration::from_millis(500), self.db.load_quote(sku));
+                    let err = match call.await {
+                        Ok(Ok(quote)) => return Ok(quote),
+                        Ok(Err(err)) => err,
+                        Err(_elapsed) => DbError::Timeout,
+                    };
+                    if attempt == 2 || !err.is_transient() || !self.retries.withdraw() {
+                        return Err(err);
+                    }
+                    // full jitter: anywhere between now and 100 ms, 200 ms, ...
+                    sleep(Duration::from_millis(random_range(0..100 << attempt))).await;
+                    attempt += 1;
+                }
+            }
+        }
+      roles: { client: [22, 22], orders: [22, 22], context: [21, 40], strategy: [2, 19], loop: [35, 37], db: [26, 31], call: [23, 31], decide: [32, 34], wait: [35, 37], stall: [26, 26] }
+    again:
+      file: tests/quotes.rs
+      source: |
+        // with the database down, 1,000 quotes cause little more than 1,000 calls
+        #[tokio::test(start_paused = true)] // waits pass instantly
+        async fn a_stall_does_not_multiply_calls() {
+            let pricing = Pricing::new(StalledDb::default()); // counts calls and never answers
+            for _ in 0..1000 {
+                let _ = pricing.quote("sku-1").await;
+            }
+            let calls = pricing.db.calls.load(Ordering::Relaxed);
+            assert!(calls <= 1110, "{calls} calls"); // 10 tokens to start with, then 1 retry in 10
+        }
+    cost:
+      before: { text: "5 s stall · no recovery", value: 0.95 }
+      after: { text: "5 s stall · back in 1 s", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: "Dropping the future that `timeout` returns cancels the call on your side. If the caller drops `quote`, the backoff sleep goes with it, so nobody retries for a request that has ended. `start_paused` gives the test a fake clock. Tower offers the same parts as a middleware layer."
+      seenIn: "`tower::retry` with its `budget` and `backoff` modules. `reqwest::retry`, whose policies allow 20% extra requests by default. `backon` for wrapping one async call."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A quote request comes down from the gateway through orders. Both call once and pass any error up, so only pricing can repeat the work. Pricing adds a tenth of a token to its budget and calls the database.
+    nodes: [client, orders, context, db]
+    edges: [client>orders, orders>context, context>db]
+    role: call
+  - text: The database is in the middle of a failover and does not answer. After 500 ms the attempt ends, and pricing stops waiting for it.
+    nodes: [stall, db]
+    edges: [stall>db]
+    role: stall
+  - text: Before trying again, pricing asks three questions. Are there tries left, is this an error that can pass, and is there a whole token in the budget? A no to any of them returns the error at once.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: decide
+  - text: With a token in hand it waits a random time, up to 100 ms before the first retry and up to 200 ms before the second. Quotes that failed together come back spread out.
+    nodes: [context, loop]
+    edges: [context>loop]
+    role: wait
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A database was unavailable for five seconds and the site was down for forty minutes. Every service retries failed calls three times. What kept the site down?
+    options:
+      - text: The retries. They multiplied the traffic so much that the healthy database could not catch up.
+        correct: true
+        why: Right. Slow answers cause more retries, and more retries cause slow answers. The first fault only started the loop.
+      - text: The database took forty minutes to repair itself.
+        why: It was healthy after five seconds. What changed was the number of calls it received.
+      - text: Three tries were too few to get through.
+        why: More tries send more calls to a database that already has too many.
+  engineer:
+    question: A gateway calls orders, orders calls pricing, and pricing calls a database that sometimes drops a connection. Where should the retry be?
+    options:
+      - text: In pricing, the layer that calls the database. The others pass the error up.
+        correct: true
+        why: Right. It repeats the least work and can tell a dropped connection from a bad query. The load is then at most 3 calls per request.
+      - text: In every layer, so a failure has more chances to recover.
+        why: That allows 27 calls per request, and one layer already hides random failures well.
+      - text: In the gateway only, because it is closest to the user.
+        why: The load on the database would be the same as with pricing alone, but each retry repeats the work of orders and pricing too.
+  deep:
+    question: Your clients use exponential backoff with jitter and at most 3 tries. The backend is overloaded by steady new traffic, and retries still nearly triple its load. Why did backoff not help?
+    options:
+      - text: Backoff moves each retry to a later moment. New requests keep arriving, so the retries of older requests still add up to the same rate.
+        correct: true
+        why: Right. Delay changes when, and only a cap changes how many. A budget of 10% holds the total near 1.1 times normal traffic.
+      - text: The jitter is too small to spread the clients out.
+        why: Steady traffic is already spread out. Jitter helps when many clients failed at the same moment.
+      - text: The cap on the wait is too low.
+        why: A longer wait postpones the retries. After that delay they arrive at the same rate as before.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Retrying layer
+      example: pricing, directly above the database
+      job: The only place that repeats a failed call. All others pass the error on.
+    - role: Attempt timeout
+      example: 500 ms, inside the caller's deadline
+      job: Ends a call that will not answer, so its resources are free again.
+    - role: Backoff with jitter
+      example: "random(0, 100 ms × 2^attempt)"
+      job: Gives the backend time and breaks up crowds that failed together.
+    - role: Retry budget
+      example: 0.1 token per call, 1 token per retry
+      job: Caps retries as a share of traffic, so they cannot multiply load in an outage.
+  useWhen:
+    - The failure is likely to be brief and to hit one call at random, such as a dropped connection or a restarting pod.
+    - The call is safe to repeat, either by nature or because it carries an idempotency key.
+    - There is time left before the caller's deadline.
+  avoidWhen:
+    - The error is permanent, such as a validation or permission error. A retry gives the same answer.
+    - The backend says it is overloaded and asks you not to retry.
+    - A layer below you already retries the same call.
+  tradeoffs:
+    - A budget gives up some requests that a retry could have saved during a partial outage. In return the outage does not grow.
+    - Each retry adds latency. Three tries of 500 ms plus waits can take 1.8 s, which must fit inside the caller's deadline.
+    - Retries hide faults. Count them, or a backend that fails one call in twenty will look healthy.
+    - A layer that stops retrying depends on the layer below to do it. Write down which layer owns the retry for each dependency.
+  lookalikes:
+    - name: Circuit breaker
+      how: Stops all calls for a while once too many fail. A budget only stops the retries, so first tries keep testing the backend.
+    - name: Hedged request
+      how: Sends a second copy when the first is slow, to cut tail latency. It needs a budget for the same reason.
+    - name: Load shedding
+      how: The server refuses work it cannot do. Budgets keep the refused work from coming straight back.
+---
+
+## [concept] Retries multiply
+
+**A retry is new load, sent at the moment the backend is least able to take it. When every layer in a chain retries, the tries multiply, and a short fault can become a long outage.**
+
+If the gateway, orders and pricing each try three times, one user request can cause 3 × 3 × 3 = 27 database calls. This is <Term id="retry-amplification">retry amplification</Term>. The extra calls make answers slow, slow answers time out, and timeouts cause more retries. That loop is a <Term id="retry-storm">retry storm</Term>.
+
+<Depth level={2}>
+Three rules keep retries useful. Retry in one layer, normally the one directly above the fault. Wait before each retry with <Term id="exponential-backoff">exponential backoff</Term> and <Term id="jitter">jitter</Term>. Limit all retries together with a <Term id="retry-budget">retry budget</Term>, a small share of normal traffic.
+</Depth>
+
+<Depth level={3}>
+With `k` tries in each of `n` layers, the worst case is `k` to the power `n`. The SRE book counts 64 calls for four tries at three layers. An AWS article counts 243 times the load for a five-deep stack with three tries in each. Nobody chose those numbers. They come from sensible local settings that were never looked at together.
+</Depth>
+
+## [problem] Three tries, in the pricing service
+
+Pricing loads a quote from its database. If the call fails or takes longer than a second, it tries again, up to three times. The loop has hidden dropped connections for months.
+
+<Depth level={2}>
+The first line holds the problem. Gateway and orders have the same loop around their own calls. Each team reviewed its own service and saw three tries.
+</Depth>
+
+<Depth level={3}>
+Some loops are not in your code at all. The AWS SDKs make up to three attempts by default. Proxies, service meshes and HTTP clients can also be set to retry. Count those as layers too.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** price quotes failed for 40 minutes after a five-second database failover. Make quotes ride out a failover.
+
+The marked line is the obvious answer, five tries instead of three. The next failover is worse. One request can now cause 3 × 3 × 5 = 45 database calls, and the database has to work through all of them before it can answer anyone in time.
+
+<Depth level={2}>
+Compare load with capacity. At 100 requests a second, 27 calls each is 2,700 calls a second. A database that can do 400 looks comfortable on a normal day, with four times the capacity it needs. It has no chance against its own callers.
+</Depth>
+
+<Depth level={3}>
+This is a <Term id="metastable-failure">metastable failure</Term>: the system has two stable states, healthy and overloaded, and a short push moves it from one to the other. In the playground the tipping point is between a 2 s and a 3 s stall. The first leaves no trace, and the second never ends.
+</Depth>
+
+## [morph] One layer, a random wait and a budget
+
+Drag the slider. Gateway and orders go down to a single try. Pricing keeps its three, but now waits a random time between them and pays for each retry from a budget.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Choose the layer directly above the fault. It repeats the least work, and it knows most about the error. When pricing gives up, it should return an error that tells orders not to try again, for example a status that your clients treat as final.
+</Depth>
+
+<Depth level={3}>
+The budget is a token bucket. Each call adds 0.1 token and each retry takes 1, so in the long run retries are at most 10% of calls. The bucket holds 10, which allows a short burst. The SRE book uses the same two limits, three attempts per request and 10% per client. It gives the worst case as about 3 times normal traffic with the first alone and about 1.1 times with both.
+</Depth>
+
+## [walk] Follow one quote through the failover
+
+One quote arrives while the database is not answering. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`rand.N(d)` returns a value from zero up to, but not including, `d`. The attempt's context is cancelled right after the call and not with `defer`, because a deferred cancel would only run when the whole function returns.</Lang>
+<Lang only="python">`asyncio.timeout` cancels the database call and raises `TimeoutError` outside the block. The `raise` keeps the original error, so callers see what really went wrong.</Lang>
+<Lang only="typescript">`AbortSignal.timeout` only asks the database client to stop. The client has to honour the signal, so check that yours does. The first `attempt` is 0, so the first wait is at most 100 ms.</Lang>
+<Lang only="rust">`_elapsed` is the timeout error of tokio, turned into `DbError::Timeout` so that one check covers both kinds of failure. The lock on the budget is never held across an `.await`.</Lang>
+</Depth>
+
+## [again] The same failover again
+
+The database fails over once more. Pricing spends its ten tokens in the first moments and then returns errors quickly, so the database never sees much more than its normal traffic. When it is back, the next quotes succeed. The failover costs users about five seconds. The test calls a dead database 1,000 times and allows 110 retries.
+
+<Depth level={2}>
+Only retry what is safe to repeat. Loading a quote is. Charging a card needs an <Term id="idempotency-key">idempotency key</Term>, because a timeout does not tell you whether the first charge went through. See [reliable links and idempotency](/distributed-systems/reliable-links-and-idempotency/).
+</Depth>
+
+<Depth level={3}>
+Keep the attempts inside the caller's deadline and pass that deadline down (<Term id="deadline-propagation">deadline propagation</Term>). In the playground the database wastes its capacity on calls whose callers have gone. A server that can see the deadline drops those calls unread. [Cascading failures](/reliability/cascading-failures/) shows what that saves.
+</Depth>
+
+## [play] Stall the database for five seconds
+
+Three services call each other above one database. Decide which of them retry, stall the database, and see how long the outage really lasts.
+
+## [lens] How each language does it
+
+The loop is the same everywhere. What differs is how a wait is cancelled when the caller leaves, and how a counter is shared between requests.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Put the loop in one client wrapper per dependency. A budget only works when all calls to that dependency share it, so create it once and not once per request.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-retry-storms-and-backoff" />
+
+### What each control changes
+
+| Control | Changes | Helps when | Does not help when |
+|---|---|---|---|
+| Fewer retrying layers | the worst case, from 27 to 3 | always | one layer alone can still triple the load |
+| Backoff | when a retry is sent | the fault is brief | new traffic keeps arriving |
+| Jitter | which clients retry together | many clients failed at once | traffic is already spread out |
+| Budget | how many retries there are | a long or wide outage | the fault is in your own request |
+
+[Timeouts, retries, circuit breakers](/distributed-systems/resiliency-patterns/) compares these with a circuit breaker for a single caller.
