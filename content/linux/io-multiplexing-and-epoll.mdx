@@ -1,0 +1,502 @@
+---
+title: I/O multiplexing and epoll
+track: linux
+group: Files and memory
+order: 19
+summary: One thread can watch thousands of connections because it asks the kernel which ones are ready. In edge-triggered mode the kernel reports new data once, so a handler has to read until the socket is empty.
+intent: Wait for many connections with one thread, and never leave data behind that nobody will tell you about again.
+changeRequest: "The gateway has to hold 10,000 agents, and nearly all of them are silent at any moment."
+languages: [go, python, typescript, rust]
+glossary: [epoll-instance, epoll-level-triggered, epoll-edge-triggered, eagain-error, event-loop, netpoller, file-descriptor]
+
+prerequisites: [linux/vfs-and-file-descriptors, linux/signals-exit-and-reaping]
+skills: [linux, os, networking]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-io-multiplexing-and-epoll
+  scenarios:
+    - try: "Predict, send 10 KB to one connection and run the loop."
+      notice: "The thread goes back to sleep with 6 KB unread. No event is due, so running it again would do nothing."
+    - try: "Send 2 KB to the same connection and run the loop again."
+      notice: "New data is a new event, so the handler reads 4 KB more. It is still behind, and always answers late."
+    - try: "Choose the other three loops, one after another, for the same messages."
+      notice: "Level-triggered epoll finishes with one read per event, because it reports again. Edge-triggered epoll finishes when you read until empty."
+    - try: "With every connection tried in turn, change 1,000 open connections to 10,000."
+      notice: "The cost of trying grows ten times. The cost of epoll does not move."
+
+# before: the loop asks every connection. after: the kernel keeps the list and hands over the ready ones.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: agents
+      kind: client
+      before: { x: 8, y: 108, w: 122, h: 50, title: Agents, sub: send reports }
+      after:  { x: 8, y: 108, w: 122, h: 50, title: Agents, sub: send reports }
+    - id: loop
+      kind: context
+      before: { x: 200, y: 18, w: 352, h: 236, title: Loop, sub: tries every connection }
+      after:  { x: 424, y: 108, w: 128, h: 50, title: Loop, sub: one thread }
+    - id: epoll
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 108, w: 140, h: 50, title: "" }
+      after:  { x: 206, y: 108, w: 140, h: 50, title: epoll, sub: watches 10000 }
+    - id: idle
+      kind: concrete
+      before: { x: 226, y: 92, w: 300, h: 46, title: silent agents, sub: asked on every pass }
+      after:  { x: 206, y: 14, w: 140, h: 50, title: Silent agents, sub: cost no calls }
+    - id: ready
+      kind: concrete
+      before: { x: 226, y: 164, w: 300, h: 46, title: agents with data, sub: found by trying }
+      after:  { x: 206, y: 206, w: 140, h: 50, title: Ready list, sub: 3 connections }
+  edges:
+    - { from: agents, to: epoll, label: data }
+    - { from: loop, to: epoll, label: wait }
+    - { from: epoll, to: idle }
+    - { from: epoll, to: ready }
+    - { from: loop, to: ready }
+
+code:
+  go:
+    before:
+      file: gateway.go
+      source: |
+        // gateway.go: read the reports of every connected agent on one goroutine
+        const maxAgents = 200
+
+        func Serve(agents []net.Conn, handle func(net.Conn, []byte)) {
+            buf := make([]byte, 4096)
+            for {
+                for _, c := range agents { // ask each connection in turn
+                    c.SetReadDeadline(time.Now().Add(time.Millisecond))
+                    n, err := c.Read(buf)
+                    if err != nil {
+                        continue // nothing there
+                    }
+                    handle(c, buf[:n])
+                }
+            }
+        }
+      roles: { agents: [2, 2], loop: [4, 16], idle: [7, 8], ready: [9, 13] }
+      change:
+        - { line: 2, replace: "const maxAgents = 10_000 // one silent pass now takes at least 10 s" }
+    after:
+      file: gateway.go
+      source: |
+        // Serve gives each agent a goroutine. The runtime watches the sockets with epoll.
+        func Serve(ln net.Listener, handle func(net.Conn, []byte)) error {
+            for {
+                c, err := ln.Accept()
+                if err != nil {
+                    return err
+                }
+                go readAgent(c, handle) // 10,000 goroutines, few threads
+            }
+        }
+
+        func readAgent(c net.Conn, handle func(net.Conn, []byte)) {
+            defer c.Close()
+            buf := make([]byte, 4096)
+            for { // keeps reading, so nothing is left behind
+                n, err := c.Read(buf) // parks this goroutine when the socket is empty
+                if n > 0 {
+                    handle(c, buf[:n])
+                }
+                if err != nil {
+                    return
+                }
+            }
+        }
+      roles: { loop: [2, 10], agents: [4, 4], register: [4, 8], idle: [8, 8], drain: [12, 24], ready: [15, 19], epoll: [16, 16], wait: [16, 16] }
+    again:
+      file: shell
+      source: |
+        # 10,000 agents connected, about 3 send a report at any moment
+        # $ strace -c -f -p $(pidof gateway)
+        # one wait per batch of events, then reads on the ready sockets only
+    cost:
+      before: { text: "10,000 agents: 10 s for one pass", value: 0.92 }
+      after: { text: "only agents with data cost work", value: 0.07 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: "The runtime does all of this for you. It registers sockets with epoll in edge-triggered mode, tries the read first, and parks the goroutine when the kernel says `EAGAIN`. You write plain blocking code. Direct use of `unix.EpollWait` is for programs that want to avoid one goroutine stack per connection."
+      seenIn: "The `net` package and the runtime's netpoller. `golang.org/x/sys/unix` has the raw calls."
+
+  python:
+    before:
+      file: gateway.py
+      source: |
+        # gateway.py: read the reports of every connected agent on one thread
+        MAX_AGENTS = 200
+
+        def serve(agents: list[socket.socket], handle: Handler) -> None:
+            for sock in agents:
+                sock.setblocking(False)
+            while True:
+                for sock in agents:  # ask each connection in turn
+                    try:
+                        data = sock.recv(4096)
+                    except BlockingIOError:
+                        continue  # nothing there
+                    if data:
+                        handle(sock, data)
+      roles: { agents: [2, 2], loop: [4, 14], idle: [8, 12], ready: [10, 10] }
+      change:
+        - { line: 2, replace: "MAX_AGENTS = 10_000  # one pass is now 10,000 system calls, nearly all empty" }
+    after:
+      file: gateway.py
+      source: |
+        def serve(agents: dict[int, socket.socket], handle: Handler) -> None:
+            ep = select.epoll()
+            for fd, sock in agents.items():
+                sock.setblocking(False)
+                ep.register(fd, select.EPOLLIN | select.EPOLLET)
+            while True:
+                for fd, _ in ep.poll():  # sleeps until something changed
+                    drain(ep, agents[fd], handle)
+
+        def drain(ep: select.epoll, sock: socket.socket, handle: Handler) -> None:
+            while True:  # the event will not repeat, so read until empty
+                try:
+                    data = sock.recv(4096)
+                except BlockingIOError:
+                    return  # EAGAIN: empty now, go back to waiting
+                except ConnectionError:
+                    data = b""
+                if not data:
+                    ep.unregister(sock)
+                    sock.close()
+                    return
+                handle(sock, data)
+      roles: { loop: [1, 8], agents: [1, 1], epoll: [2, 5], register: [2, 5], idle: [5, 5], wait: [7, 7], drain: [10, 22], ready: [10, 22] }
+    again:
+      file: shell
+      source: |
+        # 10,000 agents connected, about 3 send a report at any moment
+        # $ strace -c -f -p $(pidof gateway)
+        # one wait per batch of events, then reads on the ready sockets only
+    cost:
+      before: { text: "10,000 agents: 10,000 calls a pass", value: 0.92 }
+      after: { text: "only agents with data cost work", value: 0.07 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: "`asyncio` is the usual choice, and it waits through the `selectors` module, which picks epoll on Linux. That module is level-triggered, so a handler that reads once is safe there. Use `select.epoll` directly when you want edge-triggered mode."
+      seenIn: "`asyncio`, `selectors.DefaultSelector`, `select.epoll`."
+
+  typescript:
+    before:
+      file: gateway.ts
+      source: |
+        // gateway.ts: read the reports of every connected agent
+        const MAX_AGENTS = 200;
+
+        export function serve(agents: Socket[], handle: Handler): void {
+          setInterval(() => {
+            for (const socket of agents) { // ask each connection in turn
+              const data: Buffer | null = socket.read();
+              if (data === null) continue; // nothing there
+              handle(socket, data);
+            }
+          }, 10);
+        }
+      roles: { agents: [2, 2], loop: [4, 12], idle: [6, 8], ready: [7, 9] }
+      change:
+        - { line: 2, replace: "const MAX_AGENTS = 10_000; // 10,000 empty reads every 10 ms" }
+    after:
+      file: gateway.ts
+      source: |
+        export function serve(server: Server, handle: Handler): void {
+          server.on("connection", (socket) => {
+            // Node watches the socket with epoll. The event says: something new is here.
+            socket.on("readable", () => drain(socket, handle));
+            socket.on("error", () => socket.destroy());
+          });
+        }
+
+        function drain(socket: Socket, handle: Handler): void {
+          let data: Buffer | null;
+          while ((data = socket.read()) !== null) { // the event will not repeat
+            handle(socket, data);
+          }
+        }
+      roles: { loop: [1, 7], agents: [1, 2], register: [2, 4], idle: [2, 2], epoll: [3, 4], wait: [4, 4], drain: [9, 14], ready: [9, 14] }
+    again:
+      file: shell
+      source: |
+        # 10,000 agents connected, about 3 send a report at any moment
+        # $ strace -c -f -p $(pidof gateway)
+        # one wait per batch of events, then reads on the ready sockets only
+    cost:
+      before: { text: "10,000 empty reads every 10 ms", value: 0.92 }
+      after: { text: "only agents with data cost work", value: 0.07 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: "Node.js is built on this. libuv waits with epoll on Linux and calls your handlers. The `readable` event behaves like an edge: if a handler takes 4 KB of a 10 KB buffer and returns, the rest waits until more data arrives. A `data` handler or `for await` drains the stream for you."
+      seenIn: "`net.Socket`, the `readable` event, and libuv underneath."
+
+  rust:
+    before:
+      file: gateway.rs
+      source: |
+        // gateway.rs: read the reports of every connected agent on one thread
+        const MAX_AGENTS: usize = 200;
+
+        pub fn serve(agents: &mut [TcpStream], handle: fn(usize, &[u8])) -> io::Result<()> {
+            let mut buf = [0; 4096]; // the sockets are non-blocking
+            loop {
+                for (i, s) in agents.iter_mut().enumerate() { // ask each one in turn
+                    match s.read(&mut buf) {
+                        Ok(n) => handle(i, &buf[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => continue, // nothing there
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+      roles: { agents: [2, 2], loop: [4, 15], idle: [7, 10], ready: [8, 9] }
+      change:
+        - { line: 2, replace: "const MAX_AGENTS: usize = 10_000; // 10,000 system calls a pass, nearly all empty" }
+    after:
+      file: gateway.rs
+      source: |
+        pub fn serve(agents: &mut [TcpStream], handle: fn(usize, &[u8])) -> io::Result<()> {
+            let mut poll = Poll::new()?; // mio
+            for (i, s) in agents.iter_mut().enumerate() {
+                poll.registry().register(s, Token(i), Interest::READABLE)?;
+            }
+            let mut events = Events::with_capacity(1024);
+            loop {
+                poll.poll(&mut events, None)?; // sleeps until something changed
+                for event in &events {
+                    let i = event.token().0;
+                    drain(&mut agents[i], |data| handle(i, data))?;
+                }
+            }
+        }
+
+        fn drain(s: &mut TcpStream, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+            let mut buf = [0; 4096];
+            loop { // the event will not repeat, so read until empty
+                match s.read(&mut buf) {
+                    Ok(0) => return Ok(()), // closed by the agent
+                    Ok(n) => each(&buf[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+      roles: { loop: [1, 14], agents: [1, 1], epoll: [2, 5], register: [2, 5], idle: [4, 4], wait: [8, 8], drain: [16, 26], ready: [16, 26] }
+    again:
+      file: shell
+      source: |
+        # 10,000 agents connected, about 3 send a report at any moment
+        # $ strace -c -f -p $(pidof gateway)
+        # one wait per batch of events, then reads on the ready sockets only
+    cost:
+      before: { text: "10,000 agents: 10,000 calls a pass", value: 0.92 }
+      after: { text: "only agents with data cost work", value: 0.07 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: "`mio` uses edge-triggered epoll. Its documentation tells you to repeat the operation after an event until it returns `WouldBlock`, because otherwise another event is not guaranteed. With `tokio` you write `read().await` and the library keeps track."
+      seenIn: "`mio::Poll`, and `tokio`, which is built on it."
+
+walk:
+  - text: Each socket is registered once. The kernel keeps the list, so the program does not have to hand over 10,000 descriptors every time it waits.
+    nodes: [agents, epoll, idle]
+    edges: [agents>epoll, epoll>idle]
+    role: register
+  - text: The thread asks which connections have news and sleeps. Silent agents cost no system calls while it sleeps.
+    nodes: [loop, epoll]
+    edges: [loop>epoll]
+    role: wait
+  - text: A 10 KB report arrives. The kernel puts that socket on the ready list and wakes the thread, which gets a list with one entry.
+    nodes: [agents, epoll, ready]
+    edges: [agents>epoll, epoll>ready]
+    role: wait
+  - text: The handler reads 4 KB, 4 KB and 2 KB. The next read says the socket is empty. Only now is it safe to go back to waiting, because an edge-triggered event for this data will not come again.
+    nodes: [loop, ready]
+    edges: [loop>ready]
+    role: drain
+
+checks:
+  overview:
+    question: How can one thread serve 10,000 open connections?
+    options:
+      - text: It asks the kernel which connections are ready, sleeps until some are, and works on those only.
+        correct: true
+        why: Right. The work follows the number of ready connections, and the silent ones wait at no cost.
+      - text: It reads from each connection for a very short time.
+        why: That asks 10,000 connections to find three with data. The cost grows with every silent one.
+      - text: The kernel starts a hidden thread for each connection.
+        why: No threads are needed. When data arrives, the kernel marks that one connection as ready.
+  engineer:
+    question: After a switch to edge-triggered epoll, small reports work and large ones are answered only when the agent sends its next report. What is wrong?
+    options:
+      - text: The handler reads once per event. The rest of a large report stays in the socket, and no event comes until more data arrives.
+        correct: true
+        why: Right. Read until EAGAIN, or go back to level-triggered mode, which reports the socket again while data is left.
+      - text: The socket's receive buffer is too small.
+        why: The data is in the buffer. Nobody was told to read it a second time.
+      - text: epoll_wait needs a shorter timeout.
+        why: Waking up more often does not help. The wait would return with no events, because nothing changed on that socket.
+  deep:
+    question: A handler with edge-triggered epoll reads until EAGAIN, and the sockets are in blocking mode. What happens?
+    options:
+      - text: The last read of the loop never returns EAGAIN. It blocks, and every other connection waits with it.
+        correct: true
+        why: Right. EAGAIN exists only on non-blocking descriptors. The manual asks for them with edge-triggered mode for this reason.
+      - text: epoll_ctl refuses to register a blocking socket.
+        why: The kernel accepts it. The trouble starts at the first read on an empty socket.
+      - text: Nothing changes, because epoll makes the sockets non-blocking.
+        why: epoll only reports. Whether a read blocks is a setting on the open socket, and you have to set it.
+
+reference:
+  roles:
+    - role: epoll instance
+      example: "epoll_create1(), select.epoll(), mio::Poll"
+      job: Holds the list of watched descriptors and the list of ready ones, in the kernel.
+    - role: Interest list
+      example: "epoll_ctl(ep, EPOLL_CTL_ADD, fd, ...)"
+      job: Says which descriptors to watch and for what. You change it only when connections come and go.
+    - role: Ready list
+      example: "epoll_wait(ep, events, ...)"
+      job: What the wait returns. It is as long as the number of ready connections, up to the size you ask for.
+    - role: Handler
+      example: "read until EAGAIN"
+      job: Takes what is there without blocking and returns to the wait.
+  useWhen:
+    - Many connections are open and few are active at a moment. Gateways, chat servers, proxies and databases look like this.
+    - You need to wait for different things together, such as sockets, timers (timerfd) and signals (signalfd).
+    - Choose level-triggered mode unless you have a reason. It forgives a handler that stops early.
+  avoidWhen:
+    - A runtime does it already. Go, Node.js, asyncio and tokio all wait with epoll on Linux.
+    - The descriptors are regular files. epoll refuses them, and select and poll always call them ready, even when the read waits for the disk.
+    - You have a handful of connections and simple code. A thread for each is easier to read.
+  tradeoffs:
+    - One slow handler delays every connection on that thread. Move heavy work to other threads.
+    - Reading until empty lets one fast sender occupy the thread. Set a limit per turn, and remember which sockets still have data.
+    - Edge-triggered mode saves repeated events, and makes a missed read a bug that shows up only with large messages.
+  lookalikes:
+    - name: select and poll
+      how: You pass the whole list on every call and the kernel checks all of it. select also stops at descriptor 1023.
+    - name: io_uring
+      how: You ask for the read itself and get told when it is finished. epoll tells you when a read would not have to wait.
+    - name: Level-triggered in Kubernetes
+      how: The same idea in another place. A controller acts on the current state and not on the events that led to it.
+---
+
+## [concept] I/O multiplexing and epoll
+
+**One thread can watch thousands of connections, because it asks the kernel which ones are ready. With <Term id="epoll-instance">epoll</Term> the kernel keeps the list, and the thread sleeps until something on it has news.**
+
+There are two ways to get that news. <Term id="epoll-level-triggered">Level-triggered</Term> mode reports a connection as long as data is waiting in it. <Term id="epoll-edge-triggered">Edge-triggered</Term> mode reports once when new data comes in. After that it is up to you to read all of it.
+
+<Depth level={2}>
+Three system calls do the work. `epoll_create1` makes the instance. `epoll_ctl` adds, changes or removes a <Term id="file-descriptor">descriptor</Term>, and is needed only when connections come and go. `epoll_wait` returns the ready ones. The cost of waiting follows the number of ready connections and does not depend on how many are open.
+</Depth>
+
+<Depth level={3}>
+The instance holds a tree of watched descriptors and a linked list of ready ones. When you add a socket, the kernel puts a callback on the socket's wait queue. Arriving data runs that callback, which appends the socket to the ready list and wakes the waiting thread. `epoll_wait` walks only that list.
+</Depth>
+
+## [problem] A gateway that asks everyone
+
+A gateway collects reports from the agents on a company's servers. Each agent opens one TCP connection and keeps it. One thread goes round all connections, tries to read, and handles what it finds.
+
+With 50 agents this is fast, and the code has no threads and no locks.
+
+<Depth level={2}>
+Trying is cheap when you do it a few times. Every try is a call that has to ask one socket whether it has data, and the answer is nearly always no. The loop also has no way to rest. Without a pause it uses a full core for nothing, and with a pause it answers late.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Go has no direct way to ask a socket without waiting, so the code sets a deadline of one millisecond. Each silent connection costs that millisecond.</Lang>
+<Lang only="python">The sockets are non-blocking, so `recv` on an empty one fails with <Term id="eagain-error">`EAGAIN`</Term>, which Python raises as `BlockingIOError`.</Lang>
+<Lang only="typescript">Node.js has already asked epoll and filled its own buffers. The loop here goes round those buffers in JavaScript, so it repeats a question that was answered before.</Lang>
+<Lang only="rust">The sockets are non-blocking, so `read` on an empty one fails with <Term id="eagain-error">`EAGAIN`</Term>, which Rust reports as `ErrorKind::WouldBlock`.</Lang>
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the gateway has to hold 10,000 agents, and nearly all of them are silent at any moment.
+
+Someone raises the limit. Now each pass asks 10,000 connections to find the three that have a report. The work grows with the agents that say nothing.
+
+<Depth level={2}>
+A thread per connection would fix the waiting and bring other costs. 10,000 threads need 10,000 stacks and kernel records, and the scheduler has to switch between them. The older calls `select` and `poll` let one thread wait, but you hand them the whole list each time and the kernel checks every entry.
+</Depth>
+
+<Depth level={3}>
+`select` has a harder limit. Its set is a fixed array of 1024 bits, and using a descriptor of 1024 or more is undefined behaviour, which in practice means memory next to the array gets overwritten. The manual tells new programs to use `poll` or `epoll`.
+</Depth>
+
+## [morph] Let the kernel keep the list
+
+Drag the slider. The list of connections moves out of the loop and into the kernel. The loop now has two short jobs. It waits for news, and it reads what is there.
+
+Look at the reading part. It goes on until the socket is empty.
+
+<Depth level={2}>
+In edge-triggered mode the `while` around the read is required. The kernel told you that data arrived, and it will not tell you again about data you left behind. In level-triggered mode one read per event is enough, because the next wait returns the same socket while something is in it. Level-triggered is the default.
+</Depth>
+
+<Depth level={3}>
+In the kernel the difference is small. After reporting a level-triggered descriptor, `epoll_wait` puts it back on the ready list, and the next call asks it again whether it is ready. An edge-triggered descriptor is taken off the list and returns only when its callback runs, which happens when more data arrives.
+</Depth>
+
+## [walk] Follow one report
+
+One agent sends 10 KB while 9,999 are silent. Step through it with the numbered buttons.
+
+<Depth level={3}>
+What if data arrives between the last read and the wait? Nothing is lost. The callback runs for the new data and puts the socket on the ready list, so the next `epoll_wait` returns at once. The same holds when you add a socket that already has data, because `epoll_ctl` checks it as it is added.
+</Depth>
+
+## [again] The same 10,000 agents
+
+Three agents send reports. The thread wakes, reads from three sockets and sleeps again. The other 9,997 connections take some memory in the kernel and no processor time.
+
+<Depth level={2}>
+Now the limit is somewhere else. Every open connection uses a descriptor, so raise the process's limit on open files. And all handlers share one thread, so a handler that computes for 200 ms makes every other agent wait 200 ms.
+</Depth>
+
+<Depth level={3}>
+With several worker processes that each have an epoll instance on the same listening socket, one new connection can wake all of them, and only one gets it. `EPOLLEXCLUSIVE` (Linux 4.5) lets the kernel wake one or more of them and leave the others asleep. Several listening sockets with `SO_REUSEPORT` avoid the shared queue altogether.
+</Depth>
+
+## [play] Leave some data behind
+
+Send messages to a few connections and let one thread handle them. Change how the loop finds its work, and compare the system calls and what stays unread.
+
+## [lens] How each language waits
+
+In most languages you use this mechanism without seeing it. The rule about reading until empty comes back as soon as you use the lower-level interface.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+Two lessons continue from here. [asyncio](/python/asyncio/) shows an <Term id="event-loop">event loop</Term> built on this. [Blocking and handoff](/go-internals/blocking-and-handoff/) shows what Go does with a goroutine that waits for a socket, and what it does with one that waits for a disk.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-io-multiplexing-and-epoll" />
+
+### Things that surprise people
+
+- **Files on disk.** `epoll_ctl` fails with `EPERM` for a regular file. libuv therefore reads files on a pool of threads.
+- **Duplicated descriptors.** epoll watches the open file description. After `dup` or `fork`, closing one descriptor does not stop the events while another copy is open.
+- **Ready is a hint.** Another thread may have taken the data in the meantime. Use non-blocking sockets in both modes and accept an `EAGAIN`.
+- **Writing.** A socket is nearly always writable. Ask for `EPOLLOUT` only after a write returned `EAGAIN`, or a level-triggered loop will never sleep.
