@@ -1,0 +1,738 @@
+---
+title: A notification pipeline
+track: system-design
+group: Building blocks
+order: 13
+summary: Accepting a message and delivering it are different jobs. Give each channel its own queue and workers, so one slow provider delays only its own messages, and send every message with a key the provider checks, so that trying again never sends a second copy.
+intent: A slow or failing provider should delay its own messages and nobody else's, and a customer should get each message once.
+changeRequest: The SMS provider was slow last night. Push messages arrived minutes late, and some customers got the same text twice. Neither may happen again.
+languages: [go, python, typescript, rust]
+glossary: [notification-channel, channel-queue-isolation, provider-idempotency-key, dead-letter-queue, visibility-timeout, at-least-once-delivery, idempotency-key]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/scale-from-zero, system-design/rate-limiter-algorithms]
+skills: [messaging, system-design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-notification-pipeline
+  scenarios:
+    - try: "Predict, then set the SMS provider to slow and run 30 seconds."
+      notice: "In the shared pool nearly every worker holds a text, and pushes wait more than 20 seconds. With a queue per channel, push and email are on time and only texts are late."
+    - try: "Kill every worker mid-call, then run on."
+      notice: "The queue hands the cut-off messages out again. Some had already gone out, so those customers get a second text."
+    - try: "Choose Mark before the call. Your run is replayed."
+      notice: "Now nobody gets two texts and some get none. The order of the two steps only chose the mistake."
+    - try: "Choose Key checked by the provider, and kill the workers as often as you like."
+      notice: "Every message arrives once. The provider recognises the second try."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 107, w: 92, h: 56, title: Payments, sub: "\"paid\"" }
+      after:  { x: 8, y: 107, w: 92, h: 56, title: Payments, sub: "\"paid\"" }
+    - id: context
+      kind: context
+      before: { x: 142, y: 16, w: 236, h: 238, title: Worker pool, sub: 12 for all channels }
+      after:  { x: 134, y: 107, w: 104, h: 56, title: Accept, sub: queues it }
+    - id: push
+      kind: concrete
+      before: { x: 164, y: 78, w: 192, h: 44, title: push call, sub: 0.2 s }
+      after:  { x: 276, y: 16, w: 116, h: 60, title: Push lane, sub: 4 workers }
+    - id: email
+      kind: concrete
+      before: { x: 164, y: 134, w: 192, h: 44, title: email call, sub: 0.2 s }
+      after:  { x: 276, y: 105, w: 116, h: 60, title: Email lane, sub: 4 workers }
+    - id: sms
+      kind: concrete
+      before: { x: 164, y: 190, w: 192, h: 44, title: sms call, sub: 5 s tonight }
+      after:  { x: 276, y: 194, w: 116, h: 60, title: SMS lane, sub: 4 workers }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 436, y: 16, w: 116, h: 238, title: "" }
+      after:  { x: 436, y: 16, w: 116, h: 238, title: Providers, sub: 1 key = 1 send }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: push }
+    - { from: context, to: email }
+    - { from: context, to: sms }
+    - { from: push, to: strategy, label: key }
+    - { from: email, to: strategy, label: key }
+    - { from: sms, to: strategy, label: key }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: worker.go
+      source: |
+        // worker.go
+        const workers = 12
+
+        func (w *Worker) Run(ctx context.Context) {
+            var wg sync.WaitGroup
+            for range workers {
+                wg.Go(func() { w.loop(ctx) })
+            }
+            wg.Wait()
+        }
+
+        func (w *Worker) loop(ctx context.Context) {
+            for {
+                d, err := w.queue.Receive(ctx) // hidden from other workers for 2 minutes
+                if err != nil {
+                    return // only when ctx ends
+                }
+                if w.send(ctx, d.Msg) == nil {
+                    d.Ack(ctx) // without it, the queue hands the message out again
+                }
+            }
+        }
+
+        func (w *Worker) send(ctx context.Context, m Message) error {
+            switch m.Channel {
+            case "push":
+                return w.push.Send(ctx, m.To, m.Text)
+            case "email":
+                return w.email.Send(ctx, m.To, m.Text)
+            case "sms":
+                return w.sms.Send(ctx, m.To, m.Text)
+            }
+            return fmt.Errorf("unknown channel %q", m.Channel)
+        }
+      roles: { context: [4, 34], client: [14, 17], push: [26, 27], email: [28, 29], sms: [30, 31] }
+      change:
+        - { line: 2, replace: 'const workers = 64 // so that slow texts leave some free' }
+    after:
+      file: accept.go · lane.go
+      source: |
+        // accept.go
+        func (s *Service) Notify(ctx context.Context, n Notification) error {
+            for channel, to := range n.To {
+                key := n.EventID + ":" + n.User + ":" + channel
+                m := Message{Key: key, To: to, Text: n.Text}
+                if err := s.queues[channel].Publish(ctx, m); err != nil {
+                    return err // the caller asks again, with the same keys
+                }
+            }
+            return nil // accepted, not delivered
+        }
+
+        // lane.go: one for each channel
+        type Lane struct {
+            queue   Queue
+            sender  Sender // push, email or SMS
+            workers int
+            timeout time.Duration
+        }
+
+        func (l *Lane) Run(ctx context.Context) {
+            var wg sync.WaitGroup
+            for range l.workers {
+                wg.Go(func() { l.loop(ctx) })
+            }
+            wg.Wait()
+        }
+
+        func (l *Lane) loop(ctx context.Context) {
+            for {
+                d, err := l.queue.Receive(ctx) // hidden from other workers for 2 minutes
+                if err != nil {
+                    return // only when ctx ends
+                }
+                if l.send(ctx, d.Msg) == nil {
+                    d.Ack(ctx)
+                }
+            }
+        }
+
+        func (l *Lane) send(ctx context.Context, m Message) error {
+            ctx, cancel := context.WithTimeout(ctx, l.timeout)
+            defer cancel()
+            return l.sender.Send(ctx, m.Key, m.To, m.Text) // the provider skips a key it knows
+        }
+      roles: { context: [2, 11], client: [2, 11], key: [4, 4], push: [14, 19], email: [14, 19], sms: [14, 19], take: [29, 39], ack: [35, 37], strategy: [41, 45] }
+    again:
+      file: lane_test.go
+      source: |
+        // lane_test.go
+        func TestHangingSMSDoesNotDelayPush(t *testing.T) {
+            push, sms := newFakeProvider(), newFakeProvider()
+            sms.hang()
+            svc := startLanes(t, map[string]Sender{"push": push, "sms": sms})
+            for i := range 100 {
+                if err := svc.Notify(t.Context(), receipt(i)); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            push.waitFor(t, 100, time.Second)
+        }
+
+        func TestLostAnswerSendsOneText(t *testing.T) {
+            sms := newFakeProvider() // remembers keys, as the real one does
+            lane := &Lane{sender: sms, timeout: time.Second}
+            m := Message{Key: "pay_81:u7:sms", To: "+15550100", Text: "Payment received"}
+
+            sms.loseNextAnswer() // the text goes out, then the connection drops
+            if lane.send(t.Context(), m) == nil {
+                t.Fatal("want an error, so that the queue tries again")
+            }
+            if err := lane.send(t.Context(), m); err != nil {
+                t.Fatal(err)
+            }
+            if n := sms.textsTo(m.To); n != 1 {
+                t.Errorf("%d texts, want 1", n)
+            }
+        }
+    cost:
+      before: { text: "push 23 s late · some texts twice", value: 0.9 }
+      after: { text: "only SMS late · 1 copy each", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'A lane is a struct and a few goroutines. Goroutines are cheap, so it is tempting to start one per message. Then the number of open calls to a provider has no limit, and the provider starts to refuse you. Keep a fixed count per lane.'
+      seenIn: '`context.WithTimeout` for each call. `sync.WaitGroup.Go`, new in Go 1.25. `Idempotency-Key` as a request header.'
+
+  python:
+    before:
+      file: worker.py
+      source: |
+        # worker.py
+        WORKERS = 12
+
+        async def run(queue: Queue, providers: Providers) -> None:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(WORKERS):
+                    group.create_task(work(queue, providers))
+
+        async def work(queue: Queue, providers: Providers) -> None:
+            while True:
+                d = await queue.receive()  # hidden from other workers for 2 minutes
+                try:
+                    await send(providers, d.msg)
+                except SendError:
+                    continue  # not acknowledged, so the queue hands it out again
+                await d.ack()
+
+        async def send(providers: Providers, m: Message) -> None:
+            match m.channel:
+                case "push":
+                    await providers.push.send(m.to, m.text)
+                case "email":
+                    await providers.email.send(m.to, m.text)
+                case "sms":
+                    await providers.sms.send(m.to, m.text)
+                case other:
+                    raise ValueError(f"unknown channel {other!r}")
+      roles: { context: [4, 27], client: [11, 11], push: [20, 21], email: [22, 23], sms: [24, 25] }
+      change:
+        - { line: 2, replace: 'WORKERS = 64  # so that slow texts leave some free' }
+    after:
+      file: accept.py · lane.py
+      source: |
+        # accept.py
+        async def notify(queues: Mapping[str, Queue], n: Notification) -> None:
+            for channel, to in n.to.items():
+                key = f"{n.event_id}:{n.user}:{channel}"
+                # if this fails, the caller asks again, with the same keys
+                await queues[channel].publish(Message(key=key, to=to, text=n.text))
+            # returning means accepted, not delivered
+
+        # lane.py: one for each channel
+        @dataclass
+        class Lane:
+            queue: Queue
+            sender: Sender  # push, email or SMS
+            workers: int
+            timeout: float
+
+            async def run(self) -> None:
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(self.workers):
+                        group.create_task(self.work())
+
+            async def work(self) -> None:
+                while True:
+                    d = await self.queue.receive()  # hidden from other workers for 2 minutes
+                    try:
+                        await self.send(d.msg)
+                    except (SendError, TimeoutError):
+                        continue
+                    await d.ack()
+
+            async def send(self, m: Message) -> None:
+                async with asyncio.timeout(self.timeout):
+                    await self.sender.send(m.key, m.to, m.text)  # the provider skips a key it knows
+      roles: { context: [2, 7], client: [2, 7], key: [4, 4], push: [11, 15], email: [11, 15], sms: [11, 15], take: [22, 29], ack: [29, 29], strategy: [31, 33] }
+    again:
+      file: test_lane.py
+      source: |
+        # test_lane.py
+        async def test_hanging_sms_does_not_delay_push():
+            push, sms = FakeProvider(), FakeProvider()
+            sms.hang()
+            async with running_lanes(push=push, sms=sms) as queues:
+                for i in range(100):
+                    await notify(queues, receipt(i))
+                async with asyncio.timeout(1):
+                    await push.wait_for(100)
+
+        async def test_lost_answer_sends_one_text():
+            sms = FakeProvider()  # remembers keys, as the real one does
+            lane = Lane(queue=FakeQueue(), sender=sms, workers=1, timeout=1)
+            m = Message(key="pay_81:u7:sms", to="+15550100", text="Payment received")
+
+            sms.lose_next_answer()  # the text goes out, then the connection drops
+            with pytest.raises(SendError):
+                await lane.send(m)
+            await lane.send(m)  # the queue hands it out again
+            assert sms.texts_to(m.to) == 1
+    cost:
+      before: { text: "push 23 s late · some texts twice", value: 0.9 }
+      after: { text: "only SMS late · 1 copy each", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'With Celery you get lanes by routing each task to a named queue and starting a separate worker for each queue. One worker that listens to all the queues shares its pool again. In a `TaskGroup`, an exception that is not caught cancels all the other tasks, so catch the send errors inside the loop.'
+      seenIn: '`asyncio.TaskGroup` and `asyncio.timeout`. Celery''s `task_routes` with `celery worker -Q sms`.'
+
+  typescript:
+    before:
+      file: worker.ts
+      source: |
+        // worker.ts
+        const WORKERS = 12;
+
+        export async function run(queue: Queue, providers: Providers): Promise<void> {
+          await Promise.all(Array.from({ length: WORKERS }, () => work(queue, providers)));
+        }
+
+        async function work(queue: Queue, providers: Providers): Promise<void> {
+          for await (const d of queue) { // hidden from other workers for 2 minutes
+            try {
+              await send(providers, d.msg);
+            } catch {
+              continue; // not acknowledged, so the queue hands it out again
+            }
+            await d.ack();
+          }
+        }
+
+        async function send(providers: Providers, m: Message): Promise<void> {
+          switch (m.channel) {
+            case "push":
+              return providers.push.send(m.to, m.text);
+            case "email":
+              return providers.email.send(m.to, m.text);
+            case "sms":
+              return providers.sms.send(m.to, m.text);
+          }
+        }
+      roles: { context: [4, 28], client: [9, 9], push: [21, 22], email: [23, 24], sms: [25, 26] }
+      change:
+        - { line: 2, replace: 'const WORKERS = 64; // so that slow texts leave some free' }
+    after:
+      file: accept.ts · lane.ts
+      source: |
+        // accept.ts
+        export async function notify(queues: Record<Channel, Queue>, n: Notification): Promise<void> {
+          for (const { channel, to } of n.targets) {
+            const key = `${n.eventId}:${n.user}:${channel}`;
+            // if this fails, the caller asks again, with the same keys
+            await queues[channel].publish({ key, to, text: n.text });
+          }
+          // returning means accepted, not delivered
+        }
+
+        // lane.ts: one for each channel
+        export interface Lane {
+          queue: Queue;
+          sender: Sender; // push, email or SMS
+          workers: number;
+          timeoutMs: number;
+        }
+
+        export async function runLane(lane: Lane): Promise<void> {
+          await Promise.all(Array.from({ length: lane.workers }, () => work(lane)));
+        }
+
+        async function work(lane: Lane): Promise<void> {
+          for await (const d of lane.queue) { // hidden from other workers for 2 minutes
+            try {
+              await sendOnce(lane, d.msg);
+            } catch {
+              continue;
+            }
+            await d.ack();
+          }
+        }
+
+        export function sendOnce(lane: Lane, m: Message): Promise<void> {
+          const signal = AbortSignal.timeout(lane.timeoutMs);
+          return lane.sender.send(m, { signal }); // the provider skips a key it knows
+        }
+      roles: { context: [2, 9], client: [2, 9], key: [4, 4], push: [12, 17], email: [12, 17], sms: [12, 17], take: [23, 32], ack: [30, 30], strategy: [34, 37] }
+    again:
+      file: lane.test.ts
+      source: |
+        // lane.test.ts
+        test("a hanging SMS provider does not delay push", async () => {
+          const push = new FakeProvider(), sms = new FakeProvider();
+          sms.hang();
+          const queues = startLanes({ push, sms });
+          for (let i = 0; i < 100; i++) await notify(queues, receipt(i));
+          await push.waitFor(100, { signal: AbortSignal.timeout(1_000) });
+        });
+
+        test("a lost answer sends one text", async () => {
+          const sms = new FakeProvider(); // remembers keys, as the real one does
+          const lane: Lane = { queue: new FakeQueue(), sender: sms, workers: 1, timeoutMs: 1_000 };
+          const m: Message = { key: "pay_81:u7:sms", to: "+15550100", text: "Payment received" };
+
+          sms.loseNextAnswer(); // the text goes out, then the connection drops
+          await assert.rejects(sendOnce(lane, m));
+          await sendOnce(lane, m); // the queue hands it out again
+          assert.equal(sms.textsTo(m.to), 1);
+        });
+    cost:
+      before: { text: "push 23 s late · some texts twice", value: 0.9 }
+      after: { text: "only SMS late · 1 copy each", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'In BullMQ each channel is its own `Queue` with its own `Worker`, and `concurrency` sets how many jobs that worker handles at once. All lanes can live in one Node process, because waiting for a provider does not block the event loop. What runs out is the concurrency you allowed.'
+      seenIn: '`new Worker(name, handler, { concurrency })` in BullMQ. `AbortSignal.timeout`. `Idempotency-Key` as a request header.'
+
+  rust:
+    before:
+      file: worker.rs
+      source: |
+        // worker.rs
+        const WORKERS: usize = 12;
+
+        impl Worker {
+            pub async fn run(self: Arc<Self>) {
+                let mut tasks = JoinSet::new();
+                for _ in 0..WORKERS {
+                    let worker = Arc::clone(&self);
+                    tasks.spawn(async move { worker.work().await });
+                }
+                tasks.join_all().await;
+            }
+
+            async fn work(&self) {
+                while let Some(d) = self.queue.receive().await { // hidden from others for 2 minutes
+                    if self.send(&d.msg).await.is_ok() {
+                        d.ack().await; // without it, the queue hands the message out again
+                    }
+                }
+            }
+
+            async fn send(&self, m: &Message) -> Result<(), SendError> {
+                match m.channel {
+                    Channel::Push => self.push.send(&m.to, &m.text).await,
+                    Channel::Email => self.email.send(&m.to, &m.text).await,
+                    Channel::Sms => self.sms.send(&m.to, &m.text).await,
+                }
+            }
+        }
+      roles: { context: [4, 29], client: [15, 15], push: [24, 24], email: [25, 25], sms: [26, 26] }
+      change:
+        - { line: 2, replace: 'const WORKERS: usize = 64; // so that slow texts leave some free' }
+    after:
+      file: accept.rs · lane.rs
+      source: |
+        // accept.rs
+        pub async fn notify(queues: &HashMap<Channel, Queue>, n: &Notification) -> Result<(), QueueError> {
+            for (channel, to) in &n.to {
+                let key = format!("{}:{}:{}", n.event_id, n.user, channel);
+                let m = Message { key, to: to.clone(), text: n.text.clone() };
+                queues[channel].publish(m).await?; // on an error the caller asks again, with the same keys
+            }
+            Ok(()) // accepted, not delivered
+        }
+
+        // lane.rs: one for each channel
+        pub struct Lane<S> {
+            pub queue: Queue,
+            pub sender: S, // push, email or SMS
+            pub workers: usize,
+            pub timeout: Duration,
+        }
+
+        impl<S: Sender> Lane<S> {
+            pub async fn run(self: Arc<Self>) {
+                let mut tasks = JoinSet::new();
+                for _ in 0..self.workers {
+                    let lane = Arc::clone(&self);
+                    tasks.spawn(async move { lane.work().await });
+                }
+                tasks.join_all().await;
+            }
+
+            async fn work(&self) {
+                while let Some(d) = self.queue.receive().await { // hidden from others for 2 minutes
+                    if self.send(&d.msg).await.is_ok() {
+                        d.ack().await;
+                    }
+                }
+            }
+
+            async fn send(&self, m: &Message) -> Result<(), SendError> {
+                let call = self.sender.send(&m.key, &m.to, &m.text); // the provider skips a key it knows
+                tokio::time::timeout(self.timeout, call).await.map_err(|_| SendError::Timeout)?
+            }
+        }
+      roles: { context: [2, 9], client: [2, 9], key: [4, 4], push: [12, 17], email: [12, 17], sms: [12, 17], take: [29, 35], ack: [31, 33], strategy: [37, 40] }
+    again:
+      file: lane.rs
+      source: |
+        // lane.rs, at the end of the file
+        #[tokio::test]
+        async fn hanging_sms_does_not_delay_push() {
+            let (push, sms) = (FakeProvider::default(), FakeProvider::default());
+            sms.hang();
+            let queues = start_lanes(&push, &sms);
+            for i in 0..100 {
+                notify(&queues, &receipt(i)).await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), push.wait_for(100)).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn lost_answer_sends_one_text() {
+            let sms = FakeProvider::default(); // remembers keys, as the real one does
+            let lane = lane_with(sms.clone());
+            let m = Message { key: "pay_81:u7:sms".into(), to: "+15550100".into(), text: "Payment received".into() };
+
+            sms.lose_next_answer(); // the text goes out, then the connection drops
+            assert!(lane.send(&m).await.is_err());
+            lane.send(&m).await.unwrap(); // the queue hands it out again
+            assert_eq!(sms.texts_to(&m.to), 1);
+        }
+    cost:
+      before: { text: "push 23 s late · some texts twice", value: 0.9 }
+      after: { text: "only SMS late · 1 copy each", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'The lane is generic over its sender, so each channel becomes its own type and the compiler can inline the call. When `timeout` fires it drops the future. That closes your side of the call and says nothing about whether the provider sent the text.'
+      seenIn: '`tokio::task::JoinSet`. `tokio::time::timeout`. `tokio::sync::Semaphore` when you want a limit without fixed workers.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Payments reports that a payment went through. The accept step makes one message per channel. Each gets a key built from the event, the user and the channel, so the same event always gives the same keys.
+    nodes: [client, context]
+    edges: [client>context]
+    role: key
+  - text: Each message goes into the queue of its channel, and the call returns. Payments now knows that the message is accepted. It does not wait for a provider, and does not know whether one is slow.
+    nodes: [context, push, email, sms]
+    edges: [context>push, context>email, context>sms]
+    role: context
+  - text: An SMS worker takes the message. The queue hides it from the others and does not delete it yet. The four push workers have their own queue and never see it.
+    nodes: [sms]
+    edges: []
+    role: take
+  - text: The worker calls the provider with the key. If the answer is lost, the worker cannot know whether the text went out. It gives up after the time limit and leaves the message in the queue.
+    nodes: [sms, strategy]
+    edges: [sms>strategy]
+    role: strategy
+  - text: The message comes back, and another worker sends it with the same key. The provider finds the key, returns the first answer and sends nothing. Now the worker acknowledges, and the queue deletes the message.
+    nodes: [sms, strategy]
+    edges: [sms>strategy]
+    role: ack
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: Push, email and SMS share one queue and 12 workers. The SMS provider becomes slow. Why are push messages late?
+    options:
+      - text: Nearly all workers are waiting for the SMS provider, so none is free to take a push.
+        correct: true
+        why: Right. The push provider is healthy. What ran out is workers, and they are shared.
+      - text: The push provider slows down when the SMS provider does.
+        why: They are separate companies and systems. A push call takes as long as ever, once a worker gets to it.
+      - text: The queue sends the oldest messages last.
+        why: It hands them out in order. The order is fine, and there is nobody to hand them to.
+  engineer:
+    question: To stop double texts, a worker writes "sent" in your database before it calls the provider. What goes wrong now?
+    options:
+      - text: If the worker stops between the write and the call, the text is never sent and the record says it was.
+        correct: true
+        why: Right. Writing first turns possible copies into possible losses. Neither order is safe on its own, because your database and the provider cannot commit together.
+      - text: Two workers can still send the same message.
+        why: If the write is conditional, only the first worker gets through. That part works. The trouble is what happens when that worker stops.
+      - text: The database becomes slower than the provider.
+        why: One small write is far cheaper than a call over the internet. Speed is not the issue here.
+  deep:
+    question: The provider remembers a key for 24 hours. During a long outage, some messages stay in your queue for two days. What can happen?
+    options:
+      - text: A message whose first try went out unnoticed is sent again after the key has been forgotten.
+        correct: true
+        why: Right. The key protects only as long as the provider keeps it. Drop messages, or ask a person, before they get that old. A receipt from two days ago is rarely worth a risk.
+      - text: The provider refuses all messages with old keys.
+        why: It does not know that a key is old. To the provider, a forgotten key looks like a new one.
+      - text: Nothing. The key is stored in the message, so it never expires.
+        why: Your half of the key never expires. The provider's memory of it does, and that is the half that stops copies.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Accept step
+      example: "Notify(event) returns when the messages are queued"
+      job: Checks the request, makes one message per channel with a stable key, and stores them. Never calls a provider.
+    - role: Lane
+      example: "the sms queue and its 4 workers"
+      job: Delivers one channel. Has its own worker count, time limit and retry rule.
+    - role: Provider
+      example: an email, SMS or push service
+      job: Sends the message. When it accepts a key, it also recognises repeats.
+    - role: Dead-letter queue
+      example: "messages that failed 5 times"
+      job: Holds what keeps failing, so that a person can look and the lane can go on.
+  useWhen:
+    - One event leads to messages on several channels, sent by providers you do not run.
+    - The request that causes a message must not wait for its delivery.
+    - A second copy is annoying or harmful, as with payment texts.
+  avoidWhen:
+    - You send a few emails a day through one provider. One queue with a key is enough.
+    - The caller needs to know the outcome before it goes on. Call the provider directly, with a time limit and a key.
+  tradeoffs:
+    - Fixed workers per lane stand idle while another lane is busy. That spare capacity is the price of keeping lanes apart.
+    - Accepted is not delivered. You need a status that the caller can look up, and an alert on the age of the oldest message.
+    - More queues mean more to deploy, watch and tune.
+    - Provider keys differ in name and lifetime, and some providers have none.
+  lookalikes:
+    - name: Transactional outbox
+      how: Makes sure a message is queued if and only if the order was saved. It covers the way into this pipeline, and the key covers the way out.
+    - name: Bulkhead
+      how: The general form of the lane idea. It gives each dependency its own workers or connections, also for calls that have no queue.
+    - name: Publish and subscribe
+      how: Gives every subscriber its own copy of an event. A lane per channel is one subscriber per channel.
+---
+
+## [concept] A notification pipeline
+
+**Accepting a message and delivering it are two jobs. Accepting is quick and is yours. Delivering depends on companies you do not control, and each of them can be slow or down on its own.**
+
+So the pipeline puts a queue between the two, and one for each <Term id="notification-channel">channel</Term>. Push, email and SMS each get their own queue and their own workers (<Term id="channel-queue-isolation">queue isolation</Term>). A slow SMS provider then delays texts and nothing else. Queues also try again after a failure, so the same message can be sent twice. A key that travels with the message to the provider prevents that.
+
+<Depth level={2}>
+Other steps sit between accepting and sending, such as picking a template, checking whether the user has opted out, and limiting how many messages one person gets. Check opt-outs and limits just before sending. A message can wait for a while, and the user may have changed their mind.
+</Depth>
+
+<Depth level={3}>
+Nothing here gives you exactly one delivery to the phone. The key makes sure the provider accepts the message once. What happens between the provider and the device is outside your system, and you learn about it only from the provider's status reports.
+</Depth>
+
+## [problem] One pool for every channel
+
+A payments product tells customers when money arrives. Each event becomes a push, an email or a text. All messages go through one queue to twelve workers, and a worker calls the right provider. A call takes 0.2 seconds, so twelve workers can send 60 messages a second. There are 30.
+
+<Depth level={2}>
+The queue is already a good decision. The payment itself does not wait for a text. The worker acknowledges only after a successful call, so a crash loses nothing.
+</Depth>
+
+<Depth level={3}>
+The queue hides a message while a worker has it, and shows it again if no acknowledgement comes in time. In Amazon SQS this is the <Term id="visibility-timeout">visibility timeout</Term>, 30 seconds by default. It is what makes delivery <Term id="at-least-once-delivery">at least once</Term>.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the SMS provider was slow last night. Push messages arrived minutes late, and some customers got the same text twice. Neither may happen again.
+
+The marked line is the usual first try, more workers. A slow text now holds a worker for 5 seconds. With 10 texts a second, 50 workers are busy with texts alone, so 64 are just enough for last night. When the provider stops answering and every call runs into a 30-second limit, texts need 300. The double texts are not touched at all.
+
+<Depth level={2}>
+The copies come from the restart that somebody tried during the incident. It stopped twelve workers in the middle of twelve calls. The provider had already sent some of those texts. No worker had acknowledged them, so the queue handed them out again.
+</Depth>
+
+<Depth level={3}>
+A timeout does the same without a crash. The provider sends the text and answers after 31 seconds. The worker has given up after 30, and the queue tries again. So a provider that is slow can cause copies, and one that is down cannot.
+</Depth>
+
+## [morph] A lane per channel, a key per message
+
+Drag the slider. The pool splits into three lanes, each with its own queue and four workers. The accept step only fills the queues. Every message has a key made from the event, the user and the channel, and the worker passes it to the provider.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Build the key from what the message means. "Payment 81, user 7, SMS" is the same however often the event is reported. A random ID made for each call is new on every repeat and protects nothing.
+
+Set the queue's hiding time well above the time limit of the call. If it is shorter, a second worker takes the message while the first is still sending it.
+</Depth>
+
+<Depth level={3}>
+Not every provider takes a key. Then you have to choose. Mark the message before the call and you may lose it. Mark it after and you may send it twice. Choose for each kind of message. A login code can go out twice without harm, and one that never arrives locks a customer out. If the provider lets you search for sent messages, look there before the second try.
+</Depth>
+
+## [walk] Follow one payment message
+
+From the event to the acknowledgement, with one lost answer on the way. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">Cancelling the context ends your side of the call. It does not call the text back. Treat a deadline error as "unknown", and never as "not sent".</Lang>
+<Lang only="python">`asyncio.timeout` turns the cancellation into `TimeoutError`, which means "unknown" and not "not sent". The loop treats it like any failure, because the key makes a repeat safe.</Lang>
+<Lang only="typescript">An aborted `fetch` rejects on your side. The provider may still finish the work. Treat a timeout as "unknown", and never as "not sent".</Lang>
+<Lang only="rust">The final `?` unwraps the timeout, and what remains is the sender's own `Result`. Dropping the call's future ends your side only, so `SendError::Timeout` means "unknown" and not "not sent".</Lang>
+</Depth>
+
+## [again] The same slow night again
+
+The first test hangs the SMS provider and expects 100 pushes within a second. The second one loses an answer. The provider sent the text, the worker saw an error, and the repeat carries the same key. One text arrives.
+
+<Depth level={2}>
+The texts are still late, and the pipeline cannot change that. Decide what a late message is worth. A login code that has expired should be dropped. A receipt can wait. Give each message a time after which it is not sent any more, and check it in the worker.
+</Depth>
+
+<Depth level={3}>
+Some messages fail every time, for example because of an invalid number. After a few tries, move them to a <Term id="dead-letter-queue">dead-letter queue</Term>. Otherwise they come back again and again and take workers from messages that could be sent. Watch the age of the oldest message in each lane. It shows trouble earlier than the number of errors does, because a slow provider produces no errors.
+</Depth>
+
+## [play] Slow down one provider
+
+The same messages run through one shared queue and through a queue per channel. Slow the SMS provider down and watch the workers. Then stop them in the middle of their calls and find out who gets two texts, and who gets none.
+
+## [lens] How each language does it
+
+The lanes are the same everywhere. What differs is how you start a fixed number of workers, and what a time limit really stops.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Lanes can share a process or have one each. Separate processes also keep a crash or a memory leak in one lane away from the others, and you can scale them separately.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-notification-pipeline" />
+
+### Two more lanes you may need
+
+One lane per channel does not help when a single channel has two kinds of traffic. A campaign with a million emails goes into the email queue, and the password reset behind it waits for hours. Give urgent and bulk messages separate queues, even on the same channel. Leave a few workers for bulk, or it will never be sent while urgent messages keep coming.
+
+### Where a copy can start
+
+| What happens | Same key again? | What stops the copy |
+|---|---|---|
+| The caller reports the same event twice | Yes, the key comes from the event | The provider's check |
+| A worker stops after the call | Yes, the key is in the message | The provider's check |
+| The answer comes after the time limit | Yes | The provider's check |
+| Two different events for one payment | No | A rule of your own, such as one text per payment |
+
+A <Term id="provider-idempotency-key">provider key</Term> has a lifetime. The email service Resend, for example, keeps keys for 24 hours. Push services have something similar with another purpose. In Firebase Cloud Messaging, a newer message with the same collapse key replaces an older one that has not reached the device yet. One that has arrived stays.
+
+To be sure that an event reaches the accept step at all, store it together with the payment. [Outbox and idempotent consumers](/distributed-systems/sagas-and-outbox/) shows how.
