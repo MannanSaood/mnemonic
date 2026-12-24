@@ -1,0 +1,779 @@
+---
+title: "Raft: log replication and safety"
+track: distributed-systems
+group: Consensus
+order: 18
+summary: The leader copies each entry to its followers and counts it as committed once a majority has it. Below a majority, a crash can still erase it.
+intent: Confirm a write to the client only when no crash of the leader can undo it, and bring every other log back in line with the leader's.
+changeRequest: A payout we confirmed was missing after last week's failover. A confirmed payout must survive a leader crash.
+languages: [go, python, typescript, rust]
+glossary: [append-entries, log-matching, raft-commit-index, leader-completeness, replicated-state-machine, log-compaction, raft-term, majority-quorum]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/raft-leader-election]
+skills: [consensus]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-raft-log-replication
+  scenarios:
+    - try: "Send payout 2 and copy the log to S2 only. Crash S1 and let S3 stand. Send another payout, copy it to everyone, then restart S1."
+      notice: "S3 never had payout 2, and it won with the votes of S4 and S5. S2 deleted payout 2 to match S3. On S1 it turns red, and it goes when you copy the log there."
+    - try: "Reset and do the same, but let S2 stand instead of S3."
+      notice: "S2 has payout 2, so it survives and commits together with S2's first own entry. Its client never got an answer. Two copies left the result to the election."
+    - try: "Reset. Copy payout 2 to S2 and S3 before you crash S1, then let S4 stand."
+      notice: "Payout 2 was committed at the third copy. S2 and S3 refuse S4, because its log is behind theirs, and it cannot reach three votes."
+    - try: "Open the steps for the hard one and follow them."
+      notice: "Three servers hold payout 2 and it is still overwritten, because the leader that copied it the third time was in a later term. That is why a leader only counts copies of its own term's entries."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 100, h: 52, title: Payout API, sub: one payout }
+      after:  { x: 12, y: 30, w: 100, h: 52, title: Payout API, sub: waits }
+    - id: context
+      kind: context
+      before: { x: 184, y: 18, w: 190, h: 236, title: Leader, sub: its log decides }
+      after:  { x: 184, y: 30, w: 120, h: 52, title: Leader, sub: appends first }
+    - id: commit
+      kind: concrete
+      before: { x: 204, y: 110, w: 150, h: 48, title: Answer now, sub: after 1 copy }
+      after:  { x: 184, y: 190, w: 120, h: 52, title: Commit index, sub: then answer }
+    - id: followers
+      kind: concrete
+      before: { x: 446, y: 110, w: 104, h: 52, title: Followers, sub: append blindly }
+      after:  { x: 384, y: 30, w: 166, h: 52, title: Followers, sub: "check, repair, store" }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 384, y: 190, w: 166, h: 52, title: "" }
+      after:  { x: 384, y: 190, w: 166, h: 52, title: Majority, sub: 3 of 5 hold it }
+  edges:
+    - { from: client, to: context, label: send }
+    - { from: context, to: followers, label: copy }
+    - { from: followers, to: strategy, label: acks }
+    - { from: strategy, to: commit, label: commit }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: ledger.go
+      source: |
+        // ledger.go: the leader's payout log, copied to four followers
+        func (n *Node) Append(ctx context.Context, p Payout) error {
+            n.mu.Lock()
+            e := Entry{Term: n.term, Payout: p}
+            n.log = append(n.log, e)
+            n.persist()
+            n.mu.Unlock()
+            for _, f := range n.peers {
+                go f.Append(context.WithoutCancel(ctx), e) // they catch up soon
+            }
+            return nil // the client is told "accepted"
+        }
+
+        // HandleAppend runs on a follower.
+        func (n *Node) HandleAppend(e Entry) {
+            n.mu.Lock()
+            defer n.mu.Unlock()
+            n.log = append(n.log, e)
+            n.persist()
+        }
+      roles: { client: [2, 2], context: [3, 7], commit: [11, 11], followers: [14, 19] }
+      change:
+        - { line: 8, replace: '    acks := make(chan error, len(n.peers))' }
+        - { after: 8, add: ['    for _, f := range n.peers {'] }
+        - { line: 9, replace: '        go func() { acks <- f.Append(context.WithoutCancel(ctx), e) }()' }
+        - { line: 11, replace: '    return <-acks // one follower has it too' }
+    after:
+      file: node.go
+      source: |
+        // node.go: the replication half of Raft. log[0] is an empty entry of term 0.
+        func (n *Node) Append(ctx context.Context, p Payout) error {
+            n.mu.Lock()
+            if n.role != Leader {
+                n.mu.Unlock()
+                return ErrNotLeader
+            }
+            n.log = append(n.log, Entry{Term: n.term, Payout: p})
+            index, term := len(n.log)-1, n.term
+            n.persist()
+            n.mu.Unlock()
+            n.wakeReplicators() // one goroutine per follower runs replicate
+            return n.waitCommitted(ctx, index, term)
+        }
+
+        // replicate sends one follower everything from the point where its log agrees.
+        func (n *Node) replicate(ctx context.Context, f *Peer) error {
+            n.mu.Lock()
+            term, prev := n.term, f.next-1
+            entries := slices.Clone(n.log[f.next:])
+            req := AppendRequest{Term: term, PrevIndex: prev, PrevTerm: n.log[prev].Term, Entries: entries, Commit: n.commit}
+            n.mu.Unlock()
+
+            reply, err := f.Append(ctx, req)
+            if err != nil {
+                return err // the caller retries
+            }
+            n.mu.Lock()
+            defer n.mu.Unlock()
+            switch {
+            case reply.Term > n.term:
+                n.becomeFollower(reply.Term)
+            case n.term != term || n.role != Leader:
+                // an old reply; ignore it
+            case !reply.OK:
+                f.next = max(1, prev) // no match there: try one entry earlier
+            default:
+                f.match = max(f.match, prev+len(entries))
+                f.next = f.match + 1
+                n.advanceCommit()
+            }
+            return nil
+        }
+
+        // advanceCommit counts copies, and only of entries from this leader's own term.
+        func (n *Node) advanceCommit() {
+            for i := len(n.log) - 1; i > n.commit && n.log[i].Term == n.term; i-- {
+                copies := 1 // the leader itself
+                for _, f := range n.peers {
+                    if f.match >= i {
+                        copies++
+                    }
+                }
+                if copies > (len(n.peers)+1)/2 {
+                    n.commit = i
+                    n.committed.Broadcast() // wakes waitCommitted and the apply loop
+                    return
+                }
+            }
+        }
+
+        // HandleAppend runs on a follower.
+        func (n *Node) HandleAppend(req AppendRequest) AppendReply {
+            n.mu.Lock()
+            defer n.mu.Unlock()
+            if req.Term < n.term {
+                return AppendReply{Term: n.term}
+            }
+            n.becomeFollower(req.Term)
+            if req.PrevIndex >= len(n.log) || n.log[req.PrevIndex].Term != req.PrevTerm {
+                return AppendReply{Term: n.term} // my log does not reach there or differs there
+            }
+            for i, e := range req.Entries {
+                at := req.PrevIndex + 1 + i
+                if at < len(n.log) && n.log[at].Term != e.Term {
+                    n.log = n.log[:at] // conflict: the leader's log wins from here on
+                }
+                if at == len(n.log) {
+                    n.log = append(n.log, e)
+                }
+            }
+            n.persist()
+            n.commit = max(n.commit, min(req.Commit, req.PrevIndex+len(req.Entries)))
+            return AppendReply{Term: n.term, OK: true}
+        }
+      roles: { client: [2, 13], context: [8, 10], copy: [17, 24], check: [70, 79], followers: [62, 84], strategy: [46, 54], commit: [55, 56] }
+    again:
+      file: replication_test.go
+      source: |
+        // replication_test.go: crash the leader after every possible number of copies
+        func TestConfirmedPayoutSurvivesLeaderCrash(t *testing.T) {
+            for copies := 1; copies <= 5; copies++ {
+                c := newTestCluster(t, 5)
+                confirmed := c.appendThenCrashLeader("payout-812", copies)
+                if confirmed != (copies >= 3) {
+                    t.Fatalf("%d copies: confirmed = %v", copies, confirmed)
+                }
+                leader := c.waitForLeader()
+                if confirmed && !leader.Has("payout-812") {
+                    t.Fatalf("%d copies: the new leader lost a confirmed payout", copies)
+                }
+            }
+        }
+    cost:
+      before: { text: a confirmed payout can vanish, value: 0.9 }
+      after: { text: 0 confirmed payouts lost · 1 majority round trip, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'With `hashicorp/raft` you call `Apply(cmd, timeout)` and wait on the future it returns. Your `FSM.Apply` runs once the entry is committed, and it must be deterministic. If leadership is lost while you wait you get `ErrLeadershipLost`, and the docs say the write may or may not survive.'
+      seenIn: '`raft.Apply` and the `FSM` interface in `hashicorp/raft`. `Propose` and `Ready.CommittedEntries` in `etcd-io/raft`.'
+
+  python:
+    before:
+      file: ledger.py
+      source: |
+        # ledger.py: the leader's payout log, copied to four followers
+        async def append(self, payout: Payout) -> None:
+            entry = Entry(self.term, payout)
+            self.log.append(entry)
+            self.persist()
+            for peer in self.peers:
+                self.tasks.create_task(peer.append(entry))  # they catch up soon
+            # returning tells the client "accepted"
+
+        def handle_append(self, entry: Entry) -> None:
+            """Runs on a follower."""
+            self.log.append(entry)
+            self.persist()
+      roles: { client: [2, 2], context: [3, 5], commit: [8, 8], followers: [10, 13] }
+      change:
+        - { line: 6, replace: '    copies = [self.tasks.create_task(p.append(entry)) for p in self.peers]' }
+        - { line: 7, replace: '    await asyncio.wait(copies, return_when=asyncio.FIRST_COMPLETED)' }
+        - { line: 8, replace: '    # one follower has it too: tell the client "accepted"' }
+    after:
+      file: node.py
+      source: |
+        # node.py: the replication half of Raft. log[0] is an empty entry of term 0.
+        async def append(self, payout: Payout) -> None:
+            if self.role != Role.LEADER:
+                raise NotLeader
+            self.log.append(Entry(self.term, payout))
+            index, term = len(self.log) - 1, self.term
+            self.persist()
+            self.wake_replicators()  # one task per follower runs replicate
+            await self.wait_committed(index, term)
+
+        async def replicate(self, peer: Peer) -> None:
+            """Send one follower everything from the point where its log agrees."""
+            term, prev = self.term, peer.next - 1
+            entries = self.log[peer.next:]
+            ok, peer_term = await peer.append(AppendRequest(term, prev, self.log[prev].term, entries, self.commit))
+            if peer_term > self.term:
+                self.become_follower(peer_term)
+            elif self.term != term or self.role != Role.LEADER:
+                pass  # an old reply; ignore it
+            elif not ok:
+                peer.next = max(1, prev)  # no match there: try one entry earlier
+            else:
+                peer.match = max(peer.match, prev + len(entries))
+                peer.next = peer.match + 1
+                self.advance_commit()
+
+        def advance_commit(self) -> None:
+            """Count copies, and only of entries from this leader's own term."""
+            for i in range(len(self.log) - 1, self.commit, -1):
+                if self.log[i].term != self.term:
+                    return
+                copies = 1 + sum(peer.match >= i for peer in self.peers)
+                if copies > (len(self.peers) + 1) // 2:
+                    self.commit = i
+                    self.committed.set()  # wakes wait_committed and the apply loop
+                    return
+
+        def handle_append(self, req: AppendRequest) -> tuple[bool, int]:
+            """Runs on a follower."""
+            if req.term < self.term:
+                return False, self.term
+            self.become_follower(req.term)
+            if req.prev_index >= len(self.log) or self.log[req.prev_index].term != req.prev_term:
+                return False, self.term  # my log does not reach there or differs there
+            for at, entry in enumerate(req.entries, start=req.prev_index + 1):
+                if at < len(self.log) and self.log[at].term != entry.term:
+                    del self.log[at:]  # conflict: the leader's log wins from here on
+                if at == len(self.log):
+                    self.log.append(entry)
+            self.persist()
+            self.commit = max(self.commit, min(req.commit, req.prev_index + len(req.entries)))
+            return True, self.term
+      roles: { client: [2, 9], context: [5, 7], copy: [11, 15], check: [43, 49], followers: [38, 52], strategy: [27, 33], commit: [34, 35] }
+    again:
+      file: test_replication.py
+      source: |
+        # test_replication.py: crash the leader after every possible number of copies
+        @pytest.mark.parametrize("copies", [1, 2, 3, 4, 5])
+        async def test_confirmed_payout_survives_leader_crash(copies):
+            cluster = await FakeCluster.start(5)
+
+            confirmed = await cluster.append_then_crash_leader("payout-812", copies)
+            leader = await cluster.wait_for_leader()
+
+            assert confirmed == (copies >= 3)
+            if confirmed:
+                assert leader.has("payout-812")
+    cost:
+      before: { text: a confirmed payout can vanish, value: 0.9 }
+      after: { text: 0 confirmed payouts lost · 1 majority round trip, value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: 'Most Python services write to a store that runs this for them, such as etcd. `PySyncObj` puts Raft inside your process. You inherit from `SyncObj` and mark each method that changes state with `@replicated`, and those methods must give the same result on every server.'
+      seenIn: '`@replicated` and `ReplDict` in `PySyncObj`. `put` and transactions in the `etcd3` package, which return after the write is committed.'
+
+  typescript:
+    before:
+      file: ledger.ts
+      source: |
+        // ledger.ts: the leader's payout log, copied to four followers
+        async append(payout: Payout): Promise<void> {
+          const entry: Entry = { term: this.term, payout };
+          this.log.push(entry);
+          await this.persist();
+          for (const peer of this.peers) {
+            peer.append(entry).catch(() => {}); // they catch up soon
+          }
+          // resolving tells the client "accepted"
+        }
+
+        /** Runs on a follower. */
+        async handleAppend(entry: Entry): Promise<void> {
+          this.log.push(entry);
+          await this.persist();
+        }
+      roles: { client: [2, 2], context: [3, 5], commit: [9, 9], followers: [12, 15] }
+      change:
+        - { line: 6, replace: '  const copies = this.peers.map((peer) => {' }
+        - { line: 7, replace: '    return peer.append(entry);' }
+        - { line: 8, replace: '  });' }
+        - { line: 9, replace: '  await Promise.any(copies); // one follower has it too' }
+    after:
+      file: node.ts
+      source: |
+        // node.ts: the replication half of Raft. log[0] is an empty entry of term 0.
+        async append(payout: Payout): Promise<void> {
+          if (this.role !== "leader") throw new NotLeader();
+          this.log.push({ term: this.term, payout });
+          const index = this.log.length - 1, term = this.term;
+          await this.persist();
+          this.wakeReplicators(); // one loop per follower runs replicate
+          await this.waitCommitted(index, term);
+        }
+
+        /** Send one follower everything from the point where its log agrees. */
+        private async replicate(peer: Peer): Promise<void> {
+          const term = this.term, prev = peer.next - 1;
+          const entries = this.log.slice(peer.next);
+          const reply = await peer.append({ term, prevIndex: prev, prevTerm: this.log[prev].term, entries, commit: this.commit });
+          if (reply.term > this.term) return this.becomeFollower(reply.term);
+          if (this.term !== term || this.role !== "leader") return; // an old reply; ignore it
+          if (!reply.ok) {
+            peer.next = Math.max(1, prev); // no match there: try one entry earlier
+            return;
+          }
+          peer.match = Math.max(peer.match, prev + entries.length);
+          peer.next = peer.match + 1;
+          this.advanceCommit();
+        }
+
+        /** Count copies, and only of entries from this leader's own term. */
+        private advanceCommit(): void {
+          for (let i = this.log.length - 1; i > this.commit && this.log[i].term === this.term; i--) {
+            const copies = 1 + this.peers.filter((p) => p.match >= i).length;
+            if (copies > (this.peers.length + 1) / 2) {
+              this.commit = i;
+              this.events.emit("committed", i); // wakes waitCommitted and the apply loop
+              return;
+            }
+          }
+        }
+
+        /** Runs on a follower. The server handles one request at a time. */
+        async handleAppend(req: AppendRequest): Promise<AppendReply> {
+          if (req.term < this.term) return { term: this.term, ok: false };
+          this.becomeFollower(req.term);
+          if (this.log[req.prevIndex]?.term !== req.prevTerm) {
+            return { term: this.term, ok: false }; // my log does not reach there or differs there
+          }
+          req.entries.forEach((entry, i) => {
+            const at = req.prevIndex + 1 + i;
+            if (at < this.log.length && this.log[at].term !== entry.term) {
+              this.log.length = at; // conflict: the leader's log wins from here on
+            }
+            if (at === this.log.length) this.log.push(entry);
+          });
+          await this.persist(); // on disk before the reply leaves
+          this.commit = Math.max(this.commit, Math.min(req.commit, req.prevIndex + req.entries.length));
+          return { term: this.term, ok: true };
+        }
+      roles: { client: [2, 8], context: [4, 6], copy: [12, 15], check: [43, 51], followers: [39, 55], strategy: [28, 31], commit: [32, 33] }
+    again:
+      file: replication.test.ts
+      source: |
+        // replication.test.ts: crash the leader after every possible number of copies
+        for (const copies of [1, 2, 3, 4, 5]) {
+          test(`leader crash after ${copies} copies`, async () => {
+            const cluster = await FakeCluster.start(5);
+
+            const confirmed = await cluster.appendThenCrashLeader("payout-812", copies);
+            const leader = await cluster.waitForLeader();
+
+            assert.equal(confirmed, copies >= 3);
+            if (confirmed) assert.ok(leader.has("payout-812"));
+          });
+        }
+    cost:
+      before: { text: a confirmed payout can vanish, value: 0.9 }
+      after: { text: 0 confirmed payouts lost · 1 majority round trip, value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: 'A Node service normally writes to a store built on a replicated log and lets it do this work. What stays your job is the retry. When a write times out you do not know whether it was committed, so send the same idempotency key again.'
+      seenIn: '`put` and `if(...).then(...)` transactions in the `etcd3` package, which resolve after etcd has committed the write.'
+
+  rust:
+    before:
+      file: ledger.rs
+      source: |
+        // ledger.rs: the leader's payout log, copied to four followers
+        pub async fn append(&self, payout: Payout) -> Result<(), AppendError> {
+            let entry = {
+                let mut s = self.state.lock().unwrap();
+                let entry = Entry { term: s.term, payout };
+                s.log.push(entry.clone());
+                s.persist();
+                entry
+            };
+            for peer in self.peers.iter().cloned() {
+                let entry = entry.clone();
+                tokio::spawn(async move { peer.append(entry).await }); // they catch up soon
+            }
+            Ok(()) // the client is told "accepted"
+        }
+
+        /// Runs on a follower.
+        pub fn handle_append(&self, entry: Entry) {
+            let mut s = self.state.lock().unwrap();
+            s.log.push(entry);
+            s.persist();
+        }
+      roles: { client: [2, 2], context: [3, 5], commit: [14, 14], followers: [17, 21] }
+      change:
+        - { line: 10, replace: '    let mut copies = JoinSet::new();' }
+        - { after: 10, add: ['    for peer in self.peers.iter().cloned() {'] }
+        - { line: 12, replace: '        copies.spawn(async move { peer.append(entry).await });' }
+        - { line: 14, replace: '    copies.join_next().await; // one follower has it too' }
+        - { after: 14, add: ['    copies.detach_all();', '    Ok(())'] }
+    after:
+      file: node.rs
+      source: |
+        // node.rs: the replication half of Raft. log[0] is an empty entry of term 0.
+        pub async fn append(&self, payout: Payout) -> Result<(), AppendError> {
+            let (index, term) = {
+                let mut s = self.state.lock().unwrap();
+                if s.role != Role::Leader {
+                    return Err(AppendError::NotLeader);
+                }
+                let term = s.term;
+                s.log.push(Entry { term, payout });
+                s.persist();
+                (s.log.len() - 1, term)
+            };
+            self.wake_replicators(); // one task per follower runs replicate
+            self.wait_committed(index, term).await
+        }
+
+        /// Sends follower `f` everything from the point where its log agrees.
+        async fn replicate(&self, f: usize) -> Result<(), RpcError> {
+            let req = {
+                let s = self.state.lock().unwrap();
+                let next = s.progress[f].next;
+                AppendRequest {
+                    term: s.term,
+                    prev_index: next - 1,
+                    prev_term: s.log[next - 1].term,
+                    entries: s.log[next..].to_vec(),
+                    commit: s.commit,
+                }
+            };
+            let (term, prev, sent) = (req.term, req.prev_index, req.entries.len());
+            let reply = self.peers[f].append(req).await?; // the caller retries on an error
+
+            let mut s = self.state.lock().unwrap();
+            if reply.term > s.term {
+                s.become_follower(reply.term);
+            } else if s.term != term || s.role != Role::Leader {
+                // an old reply; ignore it
+            } else if !reply.ok {
+                s.progress[f].next = prev.max(1); // no match there: try one entry earlier
+            } else {
+                let matched = s.progress[f].matched.max(prev + sent);
+                s.progress[f] = Progress { matched, next: matched + 1 };
+                s.advance_commit();
+            }
+            Ok(())
+        }
+
+        impl State {
+            /// Counts copies, and only of entries from this leader's own term.
+            fn advance_commit(&mut self) {
+                for i in (self.commit + 1..self.log.len()).rev() {
+                    if self.log[i].term != self.term {
+                        return;
+                    }
+                    let copies = 1 + self.progress.iter().filter(|p| p.matched >= i).count();
+                    if copies > (self.progress.len() + 1) / 2 {
+                        self.commit = i;
+                        self.committed.notify_waiters(); // wakes wait_committed and the apply loop
+                        return;
+                    }
+                }
+            }
+
+            /// Runs on a follower.
+            fn handle_append(&mut self, req: AppendRequest) -> AppendReply {
+                if req.term < self.term {
+                    return AppendReply { term: self.term, ok: false };
+                }
+                self.become_follower(req.term);
+                if self.log.get(req.prev_index).map(|e| e.term) != Some(req.prev_term) {
+                    return AppendReply { term: self.term, ok: false }; // too short, or different there
+                }
+                let last = req.prev_index + req.entries.len();
+                for (at, entry) in (req.prev_index + 1..).zip(req.entries) {
+                    if self.log.get(at).is_some_and(|e| e.term != entry.term) {
+                        self.log.truncate(at); // conflict: the leader's log wins from here on
+                    }
+                    if at == self.log.len() {
+                        self.log.push(entry);
+                    }
+                }
+                self.persist();
+                self.commit = self.commit.max(req.commit.min(last));
+                AppendReply { term: self.term, ok: true }
+            }
+        }
+      roles: { client: [2, 14], context: [4, 10], copy: [18, 31], check: [70, 79], followers: [64, 84], strategy: [50, 56], commit: [57, 58] }
+    again:
+      file: tests/replication.rs
+      source: |
+        // tests/replication.rs: crash the leader after every possible number of copies
+        #[tokio::test]
+        async fn confirmed_payout_survives_leader_crash() {
+            for copies in 1..=5 {
+                let c = TestCluster::new(5).await;
+                let confirmed = c.append_then_crash_leader("payout-812", copies).await;
+                assert_eq!(confirmed, copies >= 3, "{copies} copies");
+
+                let leader = c.wait_for_leader().await;
+                if confirmed {
+                    assert!(leader.has("payout-812"), "{copies} copies: lost");
+                }
+            }
+        }
+    cost:
+      before: { text: a confirmed payout can vanish, value: 0.9 }
+      after: { text: 0 confirmed payouts lost · 1 majority round trip, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'With `openraft` you call `client_write` on the leader and await it. The state machine is a trait you implement, and it receives committed entries in order. Keep clocks, random numbers and `HashMap` iteration order out of it, because every server must compute the same result.'
+      seenIn: '`Raft::client_write` in `openraft`. `RawNode::propose` in `raft-rs`, the library TiKV uses.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A payout reaches the leader of term 5. The leader adds it to its own log as entry 812, with the term, and writes it to disk. The client waits.
+    nodes: [client, context]
+    edges: [client>context]
+    role: context
+  - text: The leader sends the entry to all four followers. Each message also names the entry just before it, here entry 811 and its term.
+    nodes: [context, followers]
+    edges: [context>followers]
+    role: copy
+  - text: Each follower checks that it has the same entry 811. If so it stores 812. If not it refuses, the leader steps back one entry and tries again, and the follower deletes whatever conflicts.
+    nodes: [followers]
+    edges: [context>followers]
+    role: check
+  - text: Two followers confirm. With the leader that makes 3 of 5, so any future leader must get a vote from at least one server that has the entry.
+    nodes: [followers, strategy]
+    edges: [followers>strategy]
+    role: strategy
+  - text: The leader moves its commit index to 812, applies the payout and answers the client. Followers learn the new index from the next message.
+    nodes: [strategy, commit]
+    edges: [strategy>commit]
+    role: commit
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: In a five-server Raft cluster the leader has written an entry to its own log and one follower has stored it. The leader crashes. What happens to the entry?
+    options:
+      - text: It may survive or be deleted. It depends on whether the next leader has it.
+        correct: true
+        why: Right. Two copies are not a majority. Three servers without the entry can elect one of their own, and that leader's log replaces the rest.
+      - text: It survives, because it is on two disks.
+        why: Disks keep it, but the logs must agree with the leader's. If the next leader does not have the entry, the two servers that do will delete it.
+      - text: It is always deleted, because it was not committed.
+        why: Not committed means undecided. If the one follower that has it wins the election, the entry stays and is committed later.
+  engineer:
+    question: A client's write times out, because the leader crashed. What should the client do?
+    options:
+      - text: Send the same request again with the same id, because the first one may or may not have been committed.
+        correct: true
+        why: Right. A timeout does not tell which. The state machine remembers the ids it has applied, so a repeated command changes nothing the second time.
+      - text: Treat the write as failed and tell the user so.
+        why: The entry may have been on a majority already, or the next leader may have it and commit it. The user would then pay twice after trying again.
+      - text: Treat the write as done, because the leader had stored it.
+        why: The leader's own copy is one of five. Without a majority the next leader can erase it.
+  deep:
+    question: A new leader in term 4 finds an entry from term 2 and copies it until three of five servers have it. Why does it not commit the entry yet?
+    options:
+      - text: A server whose last entry is from term 3 could still win an election and overwrite it. Committing an entry of term 4 rules that out.
+        correct: true
+        why: Right. Votes compare the term of the last entry first, so three copies of a term 2 entry do not stop a log that ends in term 3. Once a term 4 entry is on a majority, that log loses, and everything before the entry is safe with it.
+      - text: The three copies might not have reached the disk.
+        why: A follower writes entries to disk before it confirms them. The copies are durable, and they can still be replaced.
+      - text: The client that sent it is gone, so nobody needs the entry.
+        why: The leader keeps the entry and will commit it. It has to stay in the log, because the leader never deletes entries of its own.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Log
+      example: entries 1 to 812, each with a term
+      job: The order of all commands. An entry is identified by its index and term.
+    - role: AppendEntries
+      example: replicate and HandleAppend
+      job: Copies entries, checks the entry before them, and repairs a follower that differs. Empty, it is the heartbeat.
+    - role: Commit index
+      example: advanceCommit
+      job: Marks how far the log is final. Entries up to it are applied and answered.
+    - role: State machine
+      example: the payout ledger
+      job: Applies committed entries in order. The same log gives the same state on every server.
+  useWhen:
+    - A write that was confirmed must survive the loss of any minority of the servers, with no human choosing the new leader.
+    - Several servers must apply the same commands in the same order, for example a configuration store, a lock service or a shard of a database.
+  avoidWhen:
+    - A single primary with backups is enough and a short manual failover is acceptable.
+    - The data can be merged, or losing the last few writes is harmless. Every Raft commit costs a round trip to a majority.
+  tradeoffs:
+    - A commit is as fast as the majority. One or two slow servers of five do not hold it up.
+    - A cluster that has lost its majority stops committing. It keeps what was committed and waits.
+    - Every write goes through one leader and into one order. To write more, databases run many Raft groups, one for each range of data.
+    - The log grows forever unless it is replaced by snapshots from time to time.
+  lookalikes:
+    - name: Semi-synchronous replication
+      how: The leader waits for one follower, or a few, and somebody else picks the next leader. The write survives only if that choice is right. Raft's voting rule makes the choice.
+    - name: Leaderless quorums
+      how: A write to W of N replicas puts no order on writes and never repairs a conflict by itself. Raft's majority agrees on one order.
+    - name: Two-phase commit
+      how: Needs a yes from every participant, because each holds different data. Raft needs a majority, because all servers hold the same data.
+---
+
+## [concept] Raft: log replication and safety
+
+**The Raft leader writes each command to its log, copies it to the followers, and counts it as committed once a <Term id="majority-quorum">majority</Term> has stored it. From then on no crash can undo it. Before that, a crash might.**
+
+The leader answers the client only after the commit. The followers apply the same entries in the same order, so every server reaches the same state. This is a <Term id="replicated-state-machine">replicated state machine</Term>.
+
+<Depth level={2}>
+"On a majority" is safe because of how the next leader is chosen. A candidate needs votes from a majority too, and a server refuses to vote for a candidate whose log is behind its own. Any two majorities share a server. So at least one voter has the committed entry, and only a candidate that has it can win.
+
+An entry on fewer servers is undecided. The next leader might have it, and keep it, or might not, and erase it.
+</Depth>
+
+<Depth level={3}>
+Raft proves two properties and gets the rest from them. <Term id="log-matching">Log matching</Term>: if two logs hold an entry with the same index and <Term id="raft-term">term</Term>, everything before it is the same in both. <Term id="leader-completeness">Leader completeness</Term>: a leader's log contains every entry that was committed in earlier terms.
+
+"Behind" has an exact meaning in the vote. The log whose last entry has the higher term is ahead. If the terms are equal, the longer log is ahead.
+</Depth>
+
+## [problem] A leader that answers too early
+
+A payout ledger runs on five servers. An election picks the leader, so there is only one at a time. The leader appends each payout to its log, sends it to the followers and answers "accepted".
+
+Read it once. The followers get every entry in the end. The client gets its answer before any of them has it.
+
+<Depth level={2}>
+Two assumptions are hidden here. The first is that written by the leader means saved. The second is on the follower's side: it appends whatever arrives, so it assumes that its own log already equals the leader's.
+</Depth>
+
+<Depth level={3}>
+Electing a leader correctly does not help with either. The new leader is legitimate, in a higher term, and simply has a different log. An election decides who speaks. The log rules decide what has been said.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** a payout we confirmed was missing after last week's failover. A confirmed payout must survive a leader crash.
+
+The marked lines are the first fix. The leader now waits until one follower has the entry. The next crash loses a payout again, because a different follower became leader. And two servers now disagree about entry 812 for good.
+
+<Depth level={2}>
+One confirmation means two copies out of five. The other three servers are a majority without the entry, and they are free to elect one of their own. The fix made the loss rarer, which made it harder to find.
+
+The disagreement is the second hidden assumption breaking. The old leader comes back with an entry 812 that nobody else has, and the new leader's 812 is appended after it. From there on every index is off by one.
+</Depth>
+
+<Depth level={3}>
+Waiting for all four followers would prevent the loss, and a single stopped server would then block every payout. A majority is the smallest number that always overlaps with the voters of the next election, so it is the cheapest rule that is safe.
+</Depth>
+
+## [morph] Wait for a majority, and repair what differs
+
+Drag the slider. The answer moves behind the majority, and the followers stop appending blindly. Each one checks the entry before the new ones and deletes what conflicts.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The two halves belong together. Counting copies only means something if a copy at index 812 implies the same entries at 1 to 811. The check on the previous entry guarantees that. A follower that fails it refuses, the leader steps back one entry at a time, and once they agree the leader's version replaces the rest.
+
+So yes, Raft overwrites log entries. It overwrites undecided ones on followers. It never touches a committed one, and a leader never deletes from its own log.
+</Depth>
+
+<Depth level={3}>
+Look at the condition on the term in the commit rule. A leader counts copies only for entries of its own term. An entry from an earlier term can sit on three of five servers and still lose to a server whose last entry has a higher term. When an entry of the current term reaches a majority, all entries before it are committed with it. A new leader therefore adds a blank entry at once, so that older entries do not wait for the next client.
+</Depth>
+
+## [walk] Follow one payout
+
+The leader of term 5 receives payout 812. Follow it into the log, across the cluster and back to the client. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`waitCommitted` must check two things when it wakes: that the <Term id="raft-commit-index">commit index</Term> has passed the entry, and that the entry at that index still has the same term. If another leader replaced it, the caller gets an error.</Lang>
+<Lang only="python">On one event loop, the code between two `await`s runs without interruption, so there is no lock. After the `await` in `replicate` the node may have lost its role, which is why the term and role are checked again before the reply is used.</Lang>
+<Lang only="typescript">`handleAppend` awaits the disk in the middle, so a second message could run in between. Queue the requests of one node and handle them one at a time. Without that, a later message could shorten the log that an earlier one is still saving.</Lang>
+<Lang only="rust">`replicate` copies the entries out while it holds the lock, drops the lock for the network call and takes it again for the reply. A `std::sync::Mutex` guard is not `Send`, so a version that held it across the `.await` could not be spawned on tokio's multi-thread runtime.</Lang>
+</Depth>
+
+## [again] The same crash, with a majority
+
+The leader crashes again in the middle of a payout. If three servers had it, the client was told "accepted" and the next leader has it. If fewer had it, the client got no answer and must ask again. No client was told something that later turned out to be false.
+
+<Depth level={2}>
+The case in the middle needs care. A leader can commit an entry and crash before it answers. The client sees a timeout, sends the payout again, and the new leader would apply it twice. So each command carries an id, and the state machine skips ids it has already applied. The idempotency keys from the lesson on reliable links are the same idea.
+</Depth>
+
+<Depth level={3}>
+The log cannot grow forever. Each server takes a snapshot of its state from time to time and drops the entries the snapshot covers, which is called <Term id="log-compaction">log compaction</Term>. If a follower is so far behind that the leader no longer has the entries it needs, the leader sends the snapshot instead.
+</Depth>
+
+## [play] Crash the leader at the worst moment
+
+Five servers, one log each. You decide who gets which entry, when the leader dies and who stands next. The panel under the servers tells you, before each crash, who could win and what that would do to the newest payout.
+
+## [lens] How each language does it
+
+You will rarely write this yourself. What reaches your code is the interface around it: submit a command, wait for the commit, and apply committed commands in a way that gives the same result on every server.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+The code shown leaves out elections, snapshots, membership changes and batching. It steps back one entry per refusal, as the paper describes. A follower can also report which term conflicts, so the leader can skip that whole term in one step.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-raft-log-replication" />
+
+### When the leader of five crashes
+
+| Copies of the entry, leader included | Client was told | After the crash |
+|---|---|---|
+| 1 | nothing | Lost as soon as one of the other four leads and writes. Only the old leader winning again would save it. |
+| 2 | nothing | Undecided. It depends on who wins. |
+| 3 or more | "accepted", or nothing if the crash came first | Safe. Only a server that has it can win. |
+
+The table is for entries of the crashed leader's own term. A copy that a later leader made of an older entry does not count until an entry of that leader's term is on a majority.
