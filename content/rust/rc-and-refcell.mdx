@@ -1,0 +1,634 @@
+---
+title: Rc, RefCell and interior mutability
+track: rust
+group: Ownership
+order: 15
+summary: Rc lets several parts of a thread own one value, and RefCell checks the borrowing rules at runtime. Owners in a loop are never freed, and a second borrow_mut panics. Weak and shorter borrows fix them.
+intent: Before you clone an Rc into a value, ask whether that value is already owned by the thing you are pointing at. Before you call out of a function, ask which borrows you still hold.
+changeRequest: Gateway memory climbs with every client that disconnects, and one slow client can take a worker down.
+languages: [go, python, typescript, rust]
+glossary: [rust-rc, rust-refcell, rust-weak, rust-interior-mutability, rust-reference-cycle, reference-counting, cycle-collector, rust-panic]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [rust/ownership, rust/borrowing, rust/box-deref-drop]
+skills: [rust, memory]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: rust-rc-and-refcell
+  scenarios:
+    - try: "Predict, then disconnect session 1."
+      notice: "The strong count stops at 2. The session's own subscriptions are what keeps it in memory."
+    - try: "Switch the back pointer to Weak and disconnect."
+      notice: "The count goes from 1 to 0, and the session and both subscriptions are dropped at once."
+    - try: "Publish, then publish to a slow client, with the borrow held for the whole loop."
+      notice: "The normal publish works every time. The slow client makes deliver borrow the list again, and the worker crashes."
+    - try: "Switch publish to copy the list first, and repeat it with the slow client."
+      notice: "The RefCell is free while messages go out, so unsubscribe can borrow it."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: table
+      kind: client
+      before: { x: 12, y: 109, w: 92, h: 52, title: table, sub: open clients }
+      after:  { x: 12, y: 40, w: 92, h: 52, title: table, sub: open clients }
+    - id: session
+      kind: context
+      before: { x: 182, y: 24, w: 170, h: 222, title: Session, sub: "you think: table owns it" }
+      after:  { x: 182, y: 40, w: 150, h: 52, title: Session, sub: { go: subs and outbox, python: subs and outbox, typescript: subs and outbox, rust: "RefCell<Vec<..>>" } }
+    - id: subs
+      kind: concrete
+      before: { x: 436, y: 109, w: 112, h: 52, title: Sub, sub: one per topic }
+      after:  { x: 436, y: 40, w: 112, h: 52, title: Sub, sub: one per topic }
+    - id: back
+      kind: strategy
+      appears: after
+      before: { x: 182, y: 184, w: 150, h: 52, title: "" }
+      after:  { x: 182, y: 184, w: 150, h: 52, title: { go: "*Session", python: weakref.ref, typescript: Session, rust: "Weak<Session>" }, sub: kept in each Sub }
+  edges:
+    - { from: table, to: session, label: owns }
+    - { from: session, to: subs, label: owns }
+    - { from: back, to: session, kind: implements }
+
+# ---------------------------------------------------------------- code
+code:
+  rust:
+    before:
+      file: session.rs
+      source: |
+        // session.rs
+        pub struct Session {
+            subs: RefCell<Vec<Rc<Sub>>>,
+            outbox: RefCell<Vec<u8>>, // up to 64 KiB
+        }
+        pub struct Sub { topic: String, session: Rc<Session> }
+
+        impl Session {
+            pub fn subscribe(self: &Rc<Self>, topic: &str) {
+                let sub = Sub { topic: topic.into(), session: Rc::clone(self) };
+                self.subs.borrow_mut().push(Rc::new(sub));
+            }
+            pub fn publish(&self, msg: &[u8]) {
+                for sub in self.subs.borrow_mut().iter() {
+                    sub.deliver(msg);
+                }
+            }
+            fn unsubscribe(&self, topic: &str) {
+                self.subs.borrow_mut().retain(|s| s.topic != topic);
+            }
+        }
+
+        impl Sub {
+            fn deliver(&self, msg: &[u8]) {
+                if !self.session.queue(msg) { // false: the outbox is full
+                    self.session.unsubscribe(&self.topic);
+                }
+            }
+        }
+      roles: { session: [2, 5], subs: [6, 6], table: [9, 12] }
+      change:
+        - { line: 6, replace: "pub struct Sub { topic: String, session: Rc<Session> } // owns its owner: never freed" }
+        - { line: 14, replace: "        for sub in self.subs.borrow_mut().iter() { // borrowed until the loop ends" }
+        - { line: 19, replace: "        self.subs.borrow_mut().retain(|s| s.topic != topic); // called from inside that loop: panic" }
+    after:
+      file: session.rs
+      source: |
+        // session.rs
+        pub struct Session {
+            subs: RefCell<Vec<Rc<Sub>>>,
+            outbox: RefCell<Vec<u8>>, // up to 64 KiB
+        }
+        pub struct Sub { topic: String, session: Weak<Session> }
+
+        impl Session {
+            pub fn subscribe(self: &Rc<Self>, topic: &str) {
+                let sub = Sub { topic: topic.into(), session: Rc::downgrade(self) };
+                self.subs.borrow_mut().push(Rc::new(sub));
+            }
+            pub fn publish(&self, msg: &[u8]) {
+                let subs = self.subs.borrow().clone(); // copies the Rcs; the borrow ends here
+                for sub in subs {
+                    sub.deliver(msg);
+                }
+            }
+            fn unsubscribe(&self, topic: &str) {
+                self.subs.borrow_mut().retain(|s| s.topic != topic);
+            }
+        }
+
+        impl Sub {
+            fn deliver(&self, msg: &[u8]) {
+                let Some(session) = self.session.upgrade() else { return }; // already closed
+                if !session.queue(msg) {
+                    session.unsubscribe(&self.topic);
+                }
+            }
+        }
+      roles: { session: [2, 5], table: [9, 12], subs: [6, 6], back: [6, 6], link: [9, 12], snapshot: [13, 18], reenter: [19, 21], upgrade: [24, 30], drop: [6, 6] }
+    again:
+      file: one hour of traffic
+      source: |
+        // 1,000 clients disconnect, each with a 64 KiB outbox
+        // sessions dropped    1,000
+        // memory kept         0
+        // slow clients        12 unsubscribed, 0 panics
+    cost:
+      before: { text: "62 MiB leaked an hour · a slow client is a crash", value: 0.9 }
+      after: { text: "0 leaked · 0 crashes", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: When you share
+      note: "Try plain ownership first. Reach for `Rc` when several values in one thread must own the same thing, and `RefCell` when it must also change. `Rc<RefCell<T>>` moves a compile-time rule to runtime, so its mistakes show up as panics and leaks. Across threads the pair is `Arc<Mutex<T>>`."
+      seenIn: "`Rc::new_cyclic` builds a value that holds a `Weak` to itself. `Cell` is `RefCell`'s simpler relative for values you can copy or swap, with no borrows and no panics. `Arc` has its own `Weak`."
+
+  go:
+    before:
+      file: session.go
+      source: |
+        // session.go
+        type Session struct {
+            subs   []*Sub
+            outbox []byte // up to 64 KiB
+        }
+
+        type Sub struct {
+            topic   string
+            session *Session
+        }
+
+        func (s *Session) Subscribe(topic string) {
+            s.subs = append(s.subs, &Sub{topic: topic, session: s})
+        }
+
+        func (s *Session) Publish(msg []byte) {
+            for _, sub := range s.subs {
+                sub.deliver(msg)
+            }
+        }
+
+        func (s *Session) unsubscribe(sub *Sub) {
+            s.subs = slices.DeleteFunc(s.subs, func(x *Sub) bool { return x == sub })
+        }
+
+        func (sub *Sub) deliver(msg []byte) {
+            if !sub.session.queue(msg) { // false: the outbox is full
+                sub.session.unsubscribe(sub)
+            }
+        }
+      roles: { session: [2, 5], subs: [7, 10], table: [12, 14] }
+      change:
+        - { line: 17, replace: "    for _, sub := range s.subs { // walks the array that unsubscribe edits" }
+        - { line: 23, replace: "    s.subs = slices.DeleteFunc(s.subs, func(x *Sub) bool { return x == sub }) // leaves a nil at the end" }
+    after:
+      file: session.go
+      source: |
+        // session.go
+        type Session struct {
+            subs   []*Sub
+            outbox []byte // up to 64 KiB
+        }
+
+        type Sub struct {
+            topic   string
+            session *Session // a cycle, which the garbage collector handles
+        }
+
+        func (s *Session) Subscribe(topic string) {
+            s.subs = append(s.subs, &Sub{topic: topic, session: s})
+        }
+
+        func (s *Session) Publish(msg []byte) {
+            for _, sub := range slices.Clone(s.subs) { // deliver may change s.subs
+                sub.deliver(msg)
+            }
+        }
+
+        func (s *Session) unsubscribe(sub *Sub) {
+            s.subs = slices.DeleteFunc(s.subs, func(x *Sub) bool { return x == sub })
+        }
+
+        func (sub *Sub) deliver(msg []byte) {
+            if !sub.session.queue(msg) {
+                sub.session.unsubscribe(sub)
+            }
+        }
+      roles: { session: [2, 5], table: [12, 14], subs: [7, 10], back: [9, 9], link: [12, 14], snapshot: [16, 20], reenter: [22, 24], upgrade: [26, 30], drop: [9, 9] }
+    again:
+      file: one hour of traffic
+      source: |
+        // 1,000 clients disconnect, each with a 64 KiB outbox
+        // sessions collected  all, by the garbage collector
+        // memory kept         0
+        // slow clients        12 unsubscribed, 0 panics
+    cost:
+      before: { text: "no leak · a slow client is a nil pointer panic", value: 0.6 }
+      after: { text: "no leak · 0 crashes", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Second half only
+      note: "Go's garbage collector starts from what the program can reach, so a cycle that nothing points at is freed. Leaks come from things that are still reachable, such as a map entry nobody deletes or a goroutine that never ends. Editing a slice while a caller ranges over it is still a bug."
+      seenIn: "`slices.Clone` before calling out. The `weak` package (Go 1.24) has weak pointers for caches. Ranging over a map while deleting from it is allowed by the language."
+
+  python:
+    before:
+      file: session.py
+      source: |
+        # session.py
+        class Session:
+            def __init__(self) -> None:
+                self.subs: list[Sub] = []
+                self.outbox = bytearray()  # up to 64 KiB
+
+            def subscribe(self, topic: str) -> None:
+                self.subs.append(Sub(topic, self))
+
+            def publish(self, msg: bytes) -> None:
+                for sub in self.subs:
+                    sub.deliver(msg)
+
+            def unsubscribe(self, sub: "Sub") -> None:
+                self.subs.remove(sub)
+
+
+        class Sub:
+            def __init__(self, topic: str, session: Session) -> None:
+                self.topic = topic
+                self.session = session
+
+            def deliver(self, msg: bytes) -> None:
+                if not self.session.queue(msg):  # False: the outbox is full
+                    self.session.unsubscribe(self)
+      roles: { session: [2, 5], subs: [18, 21], table: [7, 8] }
+      change:
+        - { line: 11, replace: "        for sub in self.subs:  # after a removal, the next sub is skipped" }
+        - { line: 21, replace: "        self.session = session  # a cycle: freed later, by the collector" }
+    after:
+      file: session.py
+      source: |
+        # session.py
+        class Session:
+            def __init__(self) -> None:
+                self.subs: list[Sub] = []
+                self.outbox = bytearray()  # up to 64 KiB
+
+            def subscribe(self, topic: str) -> None:
+                self.subs.append(Sub(topic, self))
+
+            def publish(self, msg: bytes) -> None:
+                for sub in list(self.subs):  # deliver may change self.subs
+                    sub.deliver(msg)
+
+            def unsubscribe(self, sub: "Sub") -> None:
+                self.subs.remove(sub)
+
+
+        class Sub:
+            def __init__(self, topic: str, session: Session) -> None:
+                self.topic = topic
+                self._session = weakref.ref(session)
+
+            def deliver(self, msg: bytes) -> None:
+                session = self._session()
+                if session is None:
+                    return  # already closed
+                if not session.queue(msg):
+                    session.unsubscribe(self)
+      roles: { session: [2, 5], table: [7, 8], subs: [18, 21], back: [21, 21], link: [18, 21], snapshot: [10, 12], reenter: [14, 15], upgrade: [23, 28], drop: [21, 21] }
+    again:
+      file: one hour of traffic
+      source: |
+        # 1,000 clients disconnect, each with a 64 KiB outbox
+        # sessions freed      1,000, each as soon as its last reference goes
+        # memory kept         0
+        # slow clients        12 unsubscribed, no subscription skipped
+    cost:
+      before: { text: "sessions freed late · every 2nd subscription skipped", value: 0.45 }
+      after: { text: "freed at once · none skipped", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Same counts, plus a collector
+      note: "CPython counts references as `Rc` does, and also runs a collector that finds cycles. A cycle is therefore freed late instead of never. `weakref` avoids the wait. A list changed inside its own `for` loop raises nothing and skips elements."
+      seenIn: "`weakref.WeakValueDictionary` for caches, `weakref.WeakMethod` for callbacks, and `gc.collect()` when you want to see what cycles were holding."
+
+  typescript:
+    before:
+      file: session.ts
+      source: |
+        // session.ts
+        class Session {
+          private subs: Sub[] = [];
+          private outbox: Uint8Array[] = []; // LIMIT messages, about 64 KiB
+
+          subscribe(topic: string): void {
+            this.subs.push(new Sub(topic, this));
+          }
+
+          publish(msg: Uint8Array): void {
+            for (const sub of this.subs) sub.deliver(msg);
+          }
+
+          unsubscribe(sub: Sub): void {
+            this.subs.splice(this.subs.indexOf(sub), 1);
+          }
+
+          queue(msg: Uint8Array): boolean { return this.outbox.length < LIMIT && this.outbox.push(msg) > 0; }
+        }
+
+        class Sub {
+          constructor(readonly topic: string, private session: Session) {}
+
+          deliver(msg: Uint8Array): void {
+            if (!this.session.queue(msg)) this.session.unsubscribe(this);
+          }
+        }
+      roles: { session: [2, 4], subs: [21, 22], table: [6, 8] }
+      change:
+        - { line: 11, replace: "    for (const sub of this.subs) sub.deliver(msg); // after a removal, the next sub is skipped" }
+        - { line: 15, replace: "    this.subs.splice(this.subs.indexOf(sub), 1); // called from inside that loop" }
+    after:
+      file: session.ts
+      source: |
+        // session.ts
+        class Session {
+          private subs: Sub[] = [];
+          private outbox: Uint8Array[] = []; // LIMIT messages, about 64 KiB
+
+          subscribe(topic: string): void {
+            this.subs.push(new Sub(topic, this));
+          }
+
+          publish(msg: Uint8Array): void {
+            for (const sub of [...this.subs]) sub.deliver(msg); // deliver may change this.subs
+          }
+
+          unsubscribe(sub: Sub): void {
+            this.subs = this.subs.filter((s) => s !== sub);
+          }
+
+          queue(msg: Uint8Array): boolean { return this.outbox.length < LIMIT && this.outbox.push(msg) > 0; }
+        }
+
+        class Sub {
+          // a cycle, which the garbage collector handles
+          constructor(readonly topic: string, private session: Session) {}
+
+          deliver(msg: Uint8Array): void {
+            if (!this.session.queue(msg)) this.session.unsubscribe(this);
+          }
+        }
+      roles: { session: [2, 4], table: [6, 8], subs: [21, 23], back: [23, 23], link: [6, 8], snapshot: [10, 12], reenter: [14, 16], upgrade: [25, 27], drop: [22, 23] }
+    again:
+      file: one hour of traffic
+      source: |
+        // 1,000 clients disconnect, each with a 64 KiB outbox
+        // sessions collected  all, by the garbage collector
+        // memory kept         0
+        // slow clients        12 unsubscribed, no subscription skipped
+    cost:
+      before: { text: "no leak · every 2nd subscription skipped", value: 0.4 }
+      after: { text: "no leak · none skipped", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Second half only
+      note: "JavaScript engines free cycles that nothing can reach. What leaks is what stays reachable: a listener on a long-lived emitter, an entry in a `Map`, a timer. Changing an array inside its own `for...of` loop raises nothing and skips elements."
+      seenIn: "`WeakMap` for data attached to objects you do not own, `AbortSignal` to remove listeners together. `EventTarget` and Node's `EventEmitter` copy the listener list before calling it, for the reason shown here."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { rust: "A client subscribes. The session gets an `Rc<Sub>`, and the `Sub` gets a `Weak<Session>`. The session's strong count stays at 1, the table's. Its weak count goes up.", go: "A client subscribes. The session points at the `Sub`, and the `Sub` points back. Nothing is counted.", python: "A client subscribes. The session holds the `Sub`. The `Sub` keeps a weak reference, which does not add to the session's count.", typescript: "A client subscribes. The session points at the `Sub`, and the `Sub` points back. Nothing is counted." }
+    nodes: [session, subs, back]
+    edges: [session>subs, back>session]
+    role: link
+  - text: { rust: "`publish` borrows the list, copies the `Rc`s into its own `Vec`, and the borrow ends with that statement. The loop runs over the copy.", go: "`Publish` clones the slice of pointers. The loop runs over the copy.", python: "`publish` copies the list. The loop runs over the copy.", typescript: "`publish` copies the array. The loop runs over the copy." }
+    nodes: [session, subs]
+    edges: [session>subs]
+    role: snapshot
+  - text: { rust: "`deliver` calls `upgrade`, which gives an `Rc<Session>`, or `None` if the session is gone. While that `Rc` exists, the session cannot disappear.", go: "`deliver` follows the pointer. The session is reachable, so it is still there.", python: "`deliver` calls the weak reference, which gives the session, or `None` if it is gone.", typescript: "`deliver` follows the reference. The session is reachable, so it is still there." }
+    nodes: [subs, back, session]
+    edges: [back>session]
+    role: upgrade
+  - text: { rust: "The outbox is full, so `deliver` calls `unsubscribe`, which needs `borrow_mut`. Nobody holds a borrow of `subs` now, so it succeeds.", go: "The outbox is full, so `deliver` calls `unsubscribe`. It edits `s.subs`, and the loop is walking a different array.", python: "The outbox is full, so `deliver` calls `unsubscribe`. It edits `self.subs`, and the loop is walking a different list.", typescript: "The outbox is full, so `deliver` calls `unsubscribe`. It replaces `this.subs`, and the loop is walking a different array." }
+    nodes: [session]
+    edges: []
+    role: reenter
+  - text: { rust: "The client disconnects and the table drops its `Rc`. The strong count goes from 1 to 0, so the session is dropped, with its list, its subscriptions and its outbox.", go: "The client disconnects and the table entry is deleted. Nothing reachable points into the cycle, so the next collection frees all of it.", python: "The client disconnects and the table entry is deleted. The session's count reaches 0, so it is freed at once, with its subscriptions.", typescript: "The client disconnects and the table entry is deleted. Nothing reachable points into the cycle, so a later collection frees all of it." }
+    nodes: [table, session, subs]
+    edges: [table>session]
+    role: drop
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "`let a = Rc::new(cfg); let b = Rc::clone(&a); drop(a);` What happens to the config?"
+    options:
+      - text: It stays, because `b` still owns it. It is dropped when `b` goes.
+        correct: true
+        why: Right. Rc::clone adds an owner and does not copy the config. The last owner to go drops it.
+      - text: "It is dropped, and `b` points at freed memory."
+        why: Rc exists to prevent that. The value is dropped only when the strong count reaches zero.
+      - text: "`b` has its own copy, so only `a`'s copy is dropped."
+        why: "`Rc::clone` copies the pointer and raises the count. There is one config."
+  engineer:
+    question: "`for h in self.handlers.borrow().iter() { h.call(self); }` works until one handler registers another handler, which calls `self.handlers.borrow_mut()`. What is the best fix?"
+    options:
+      - text: Copy the list of handlers in one statement, then loop over the copy.
+        correct: true
+        why: Right. The borrow ends before any handler runs, so handlers may borrow the list. New handlers are called from the next round on.
+      - text: "Change `borrow()` in the loop to `borrow_mut()`."
+        why: That makes it stricter. The guard is still held during the calls, and now even a handler that only reads the list panics.
+      - text: "Use `try_borrow_mut` when registering and ignore the error."
+        why: The panic goes away and so does the registration, silently.
+  deep:
+    question: "An `Rc<T>` has a strong count of 0 and a weak count of 1. What is the state of its memory?"
+    options:
+      - text: "The `T` has been dropped. The allocation stays until the last `Weak` goes, because the counts are stored in it."
+        correct: true
+        why: Right. The Weak has to be able to read the count to answer upgrade with None. For a very large T held directly in the Rc, a long-lived Weak keeps that space reserved.
+      - text: "Nothing has been dropped, because a `Weak` still points at it."
+        why: Only the strong count decides when the value is dropped. That is how Weak breaks a cycle.
+      - text: "Everything is freed, and `upgrade` finds that out by reading an invalid address."
+        why: Safe Rust never reads freed memory. The counts have to outlive the value for this reason.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Rc
+      example: "Rc<Session>"
+      job: Shares ownership inside one thread. Drops the value when the last Rc goes.
+    - role: Weak
+      example: "Weak<Session>"
+      job: Points at the value without owning it. upgrade returns an Rc or None.
+    - role: RefCell
+      example: "RefCell<Vec<Rc<Sub>>>"
+      job: Allows changes through a shared reference, and checks the borrowing rules at runtime.
+    - role: Guard
+      example: "Ref, RefMut"
+      job: What borrow and borrow_mut return. The borrow lasts until the guard is dropped.
+  useWhen:
+    - "Several values in one thread must keep the same thing alive, and none of them is clearly the owner."
+    - "A child needs to reach its parent. Own downwards with `Rc`, point upwards with `Weak`."
+    - "A method takes `&self` but has to update something internal, such as a cache or a test double that records calls."
+  avoidWhen:
+    - "One owner and plain borrows would do. Passing `&mut Session` down is checked by the compiler and cannot panic."
+    - "The value crosses threads. Use `Arc` with `Mutex` or `RwLock`."
+    - "You are building a graph with many links. A `Vec` of nodes with indexes for links avoids both problems."
+  tradeoffs:
+    - Mistakes that the compiler would have caught appear while the program runs, often only on rare paths.
+    - Each clone and drop updates a counter, and each borrow checks a flag. This is cheap, and not free.
+    - A Weak has to be checked at every use, because the value may be gone.
+  lookalikes:
+    - name: Arc and Mutex
+      how: The same pair for several threads. Arc counts with atomic operations, and a Mutex makes the second borrower wait where RefCell panics.
+    - name: Box
+      how: One owner, no counting. Use it when you need the heap and not the sharing.
+    - name: Cell
+      how: Replaces or copies the whole value and never hands out references, so it has nothing to check and cannot panic.
+---
+
+## [concept] Rc, RefCell and interior mutability
+
+**`Rc` lets several parts of one thread own the same value. `RefCell` lets you change a shared value and checks the borrowing rules while the program runs.**
+
+Normally a value has one owner, and the compiler checks every borrow. Some data does not fit that, such as a session that is needed by a table, a timer and a list of subscriptions. These two types let you share it, and two mistakes the compiler used to prevent are now yours to avoid.
+
+<Depth level={2}>
+An <Term id="rust-rc">Rc</Term> counts its owners. `Rc::clone` adds one, dropping an `Rc` takes one away, and at zero the value is dropped. If two values own each other, neither count can reach zero, and both stay in memory for good. A <Term id="rust-weak">Weak</Term> pointer does not count, so one `Weak` in the loop is enough to break it.
+
+A <Term id="rust-refcell">RefCell</Term> applies the usual rule, many readers or one writer, at runtime. `borrow()` and `borrow_mut()` return guards. If a new guard would break the rule, the thread <Term id="rust-panic">panics</Term>.
+</Depth>
+
+<Depth level={3}>
+Changing a value through `&self` is called <Term id="rust-interior-mutability">interior mutability</Term>. All of it is built on `UnsafeCell`, the one type that tells the compiler a value may change behind a shared reference. `RefCell` adds a counter beside the value to record how many readers or whether a writer exists. Leaking memory is considered safe in Rust: a leaked session wastes memory but can never be read after being freed. That is why the compiler lets you write the cycle.
+</Depth>
+
+## [problem] Sessions and subscriptions
+
+A push gateway keeps one `Session` per connected client. A worker is a single thread with thousands of sessions in a table. Each session has a list of subscriptions, and each subscription needs its session, to put messages in the client's outbox.
+
+If the outbox is full because the client reads too slowly, the subscription removes itself.
+
+<Depth level={2}>
+<Lang only="rust">The code compiles, and each choice looks sensible. Both sides need each other, so both hold an `Rc`. `publish` uses `borrow_mut` because the author expected to update the list one day.</Lang>
+<Lang only="go">Both sides need each other, so both hold a pointer. Removing the subscription inside `deliver` keeps the rule about slow clients in one place.</Lang>
+<Lang only="python">Both sides need each other, so both hold a reference. Removing the subscription inside `deliver` keeps the rule about slow clients in one place.</Lang>
+<Lang only="typescript">Both sides need each other, so both hold a reference. Removing the subscription inside `deliver` keeps the rule about slow clients in one place.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="rust">`self: &Rc<Self>` lets `subscribe` be called only on a session that already lives in an `Rc`, which it needs in order to make another one. `Rc` is not `Send`, because its counts are plain integers that two threads could update at once. Moving one into `thread::spawn` does not compile, so these sessions stay on their worker.</Lang>
+<Lang only="go">There is no lock here because one goroutine owns each session. With more than one, the slice would need a mutex, and calling out while holding it would deadlock where Rust panics.</Lang>
+<Lang only="python">Everything here runs in one thread. The problem below is not a race.</Lang>
+<Lang only="typescript">Everything here runs on the event loop, in one call. The problem below is not a race.</Lang>
+</Depth>
+
+## [pain] Memory climbs, then a worker dies
+
+**What happened:** gateway memory climbs with every client that disconnects, and one slow client can take a worker down.
+
+<Lang only="rust">When a client leaves, the table drops its `Rc`. The subscriptions still hold theirs, and they are owned by the session itself. Nothing outside can reach either of them, and 64 KiB of outbox stays for ever. At 1,000 disconnects an hour that is about 62 MiB.</Lang>
+<Lang only="go">Memory is fine here: the garbage collector frees the cycle. The crash is real. `unsubscribe` shifts the remaining pointers down and clears the last slot, while `Publish` is still ranging over the same array. With two subscriptions it reaches a nil pointer.</Lang>
+<Lang only="python">Memory comes back here, but late: the cycle waits for the collector. Nothing crashes either. Removing a subscription shifts the next one into its place, and the loop steps over it, so that topic misses the message.</Lang>
+<Lang only="typescript">Memory is fine here: the garbage collector frees the cycle. Nothing crashes either. `splice` shifts the next subscription into the free place, and the loop steps over it, so that topic misses the message.</Lang>
+
+<Depth level={2}>
+<Lang only="rust">The crash has a similar shape. `publish` borrows the list until its loop ends. Inside the loop, `deliver` calls `unsubscribe`, which borrows it again. The two calls are in different functions, so nothing on the page looks wrong. It works for every client that keeps up, which is why no test caught it.</Lang>
+<Lang only="go">The loop and the edit are in different functions, so nothing on the page looks wrong. It works for every client that keeps up, which is why no test caught it.</Lang>
+<Lang only="python">The loop and the edit are in different functions, so nothing on the page looks wrong. It works for every client that keeps up, which is why no test caught it.</Lang>
+<Lang only="typescript">The loop and the edit are in different functions, so nothing on the page looks wrong. It works for every client that keeps up, which is why no test caught it.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="rust">Using `borrow()` in `publish` would not help. A reader and a writer conflict as well, so the `borrow_mut` in `unsubscribe` would still panic. The guard is a temporary in the `for` expression, and such temporaries live until the loop is over. When you cannot be sure, `try_borrow_mut` returns a `Result` instead of panicking.</Lang>
+<Lang only="go">`range` evaluates `s.subs` once, so it keeps the old length. Since Go 1.22, `slices.DeleteFunc` sets the slots after the new end to nil, and the loop reads one of them. Before that it left the old pointers there.</Lang>
+<Lang only="python">CPython uses <Term id="reference-counting">reference counting</Term>, like `Rc`, plus a <Term id="cycle-collector">cycle collector</Term> that looks for groups that only refer to each other. When it runs depends on how many objects are allocated, and not on how large they are.</Lang>
+<Lang only="typescript">The array iterator keeps an index and reads the array afresh each time. After the removal, the index already points past the subscription that moved.</Lang>
+</Depth>
+
+## [morph] Point back without owning
+
+Drag the slider. The session still owns its subscriptions. The way back becomes a pointer that does not keep the session alive.
+
+<Depth level={2}>
+<Lang only="rust">Two small edits fix two separate bugs. `Rc::downgrade` in place of `Rc::clone` breaks the <Term id="rust-reference-cycle">reference cycle</Term>. Cloning the list in its own statement ends the borrow before `deliver` runs. Cloning a `Vec<Rc<Sub>>` copies pointers and raises counts. It does not copy subscriptions.</Lang>
+<Lang only="go">Only one edit is needed. `slices.Clone` copies the pointers, so `unsubscribe` changes a different array. The back pointer stays as it is.</Lang>
+<Lang only="python">Two small edits fix two separate problems. `weakref.ref` lets the session go as soon as the table does. `list(...)` gives the loop its own list to walk.</Lang>
+<Lang only="typescript">Only one edit is needed for correctness: the loop walks a copy. `unsubscribe` now builds a new array, which would be enough by itself. Doing both makes each function safe without knowing about the other.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="rust">To choose the direction, ask which one must be able to outlive the other. A session without subscriptions makes sense, and a subscription without a session does not, so the session owns. `Rc::strong_count` and `Rc::weak_count` are useful in tests: assert that the strong count is 1 before the last handle is dropped.</Lang>
+<Lang only="go">Copying costs one allocation per publish. If that matters, collect the slow subscriptions in the loop and remove them after it.</Lang>
+<Lang only="python">Copying costs one pointer per subscription. If that matters, collect the slow subscriptions in the loop and remove them after it.</Lang>
+<Lang only="typescript">Copying costs one reference per subscription. If that matters, collect the slow subscriptions in the loop and remove them after it.</Lang>
+</Depth>
+
+## [walk] Follow one client
+
+A client subscribes, reads too slowly, and leaves. Step through what is owned and what is borrowed at each point.
+
+<Depth level={3}>
+<Lang only="rust">The strong and weak counts sit next to the value in one heap allocation. At strong 0 the value is dropped, and the allocation itself is returned when the last `Weak` goes too. Here the subscriptions are dropped along with the session, so that happens straight away. The `Rc` that `upgrade` returns raises the strong count for as long as `deliver` runs.</Lang>
+<Lang only="go">The collector marks everything it can reach from global variables and goroutine stacks, and frees the rest. How the unreachable objects point at each other makes no difference.</Lang>
+<Lang only="python">A weak reference object is registered with its target. When the target is freed, CPython clears it, and calling it returns `None` from then on.</Lang>
+<Lang only="typescript">`WeakRef` exists, but the specification leaves it open when a target is collected, so a program should not depend on it for correct behaviour.</Lang>
+</Depth>
+
+## [again] The same hour of traffic
+
+1,000 clients disconnect and twelve read too slowly. All the sessions are gone, the slow ones have been unsubscribed, and the worker is still up.
+
+<Depth level={2}>
+<Lang only="rust">Add two tests. One drops the last `Rc` of a session that has subscriptions and checks that a `Weak` to it no longer upgrades. The other publishes to a session with a full outbox. The first version fails both.</Lang>
+<Lang only="go">Add a test that publishes to a session with a full outbox and two subscriptions. The first version fails it. One subscription is not enough to show the bug.</Lang>
+<Lang only="python">Add a test that publishes to a session with a full outbox and two subscriptions, and checks that both are removed. The first version fails it.</Lang>
+<Lang only="typescript">Add a test that publishes to a session with a full outbox and two subscriptions, and checks that both are removed. The first version fails it.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="rust">In async code the same rule covers `.await`. A guard held across an await stays alive while other tasks on the thread run, and one of them may borrow. Clippy's `await_holding_refcell_ref` lint reports it.</Lang>
+<Lang only="go">With a mutex the same rule reads: copy under the lock, unlock, then call out.</Lang>
+<Lang only="python">In async code the same rule covers `await`: other tasks may change `self.subs` at every await inside the loop.</Lang>
+<Lang only="typescript">In async code the same rule covers `await`: other callbacks may change `this.subs` at every await inside the loop.</Lang>
+</Depth>
+
+## [play] Leak a session, crash a worker
+
+You run one worker. Each session card shows its strong and weak counts and who holds a reference. Disconnect clients and see which sessions go. Publish to a slow client and follow the state of the `RefCell` line by line.
+
+Predict first. Then switch the two lines of code, one at a time, and repeat what went wrong.
+
+## [lens] How each language meets it
+
+Rust has no garbage collector, so ownership loops are yours to avoid. Go and JavaScript free unreachable loops. CPython counts like `Rc` and cleans up loops later. The second problem, changing a list that a caller is walking, exists in all four. Rust is the one that always stops when it happens.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Both fixes are worth knowing outside Rust. Decide which direction owns and which only points. And finish with your own state before you call code that may come back to it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="rust-rc-and-refcell" />
+
+### Which type to reach for
+
+| You need | Use |
+|---|---|
+| One owner, on the heap | `Box<T>` |
+| Several owners, read only, one thread | `Rc<T>` |
+| A pointer back to an owner | `Weak<T>` |
+| To change a small value through `&self` | `Cell<T>` |
+| To borrow and change through `&self` | `RefCell<T>` |
+| Several owners and changes, one thread | `Rc<RefCell<T>>` |
+| The same across threads | `Arc<Mutex<T>>` |
