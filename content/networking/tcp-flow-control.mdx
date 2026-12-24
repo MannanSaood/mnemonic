@@ -1,0 +1,549 @@
+---
+title: Flow control and the receive window
+track: networking
+group: TCP
+order: 17
+summary: Every ACK says how much more the receiver can take. When its program reads slowly the window closes, the sender stops, and the slowness travels back to whoever writes.
+intent: Recognise a sender stalled by a slow reader, and decide yourself where the waiting data goes.
+changeRequest: Add the fraud team's batch job as a subscriber. It stops reading for up to 30 seconds while it writes a batch to disk.
+languages: [go, python, typescript, rust]
+glossary: [tcp-receive-window, zero-window, zero-window-probe, window-scaling, silly-window-syndrome, backpressure, cwnd, bdp]
+
+prerequisites: [networking/tcp-retransmission]
+skills: [networking]
+depths: [overview, engineer, deep]
+
+playground:
+  model: networking-tcp-flow-control
+  scenarios:
+    - try: "Press Play, then Stop the reader."
+      notice: "The receive buffer fills, the window falls to 0 and the send buffer fills behind it. Then write() blocks. No byte is lost."
+    - try: "Set the reader to 300 KB/s and let it run."
+      notice: "The sender ends at the same 300 KB/s. The reader's speed has become the writer's speed."
+    - try: "Stop the reader, then compare a 64 KB buffer with 256 KB."
+      notice: "write() first blocks after about 170 ms with 64 KB and about 410 ms with 256 KB. The bigger buffer bought time and nothing else."
+    - try: "Stop the reader, tick Lose every window update, then let it read again. Repeat with the probes turned off."
+      notice: "With probes the sender asks and finds the open window. Without them both sides wait forever."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: producer
+      kind: client
+      before: { x: 12, y: 100, w: 104, h: 56, title: events hub, sub: writes to all }
+      after:  { x: 12, y: 36, w: 112, h: 56, title: events hub, sub: queue per reader }
+    - id: sender
+      kind: context
+      before: { x: 190, y: 40, w: 196, h: 180, title: the socket, sub: what you assumed }
+      after:  { x: 200, y: 36, w: 116, h: 56, title: send buffer, sub: hub's kernel }
+    - id: window
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 180, w: 116, h: 56, title: "" }
+      after:  { x: 200, y: 180, w: 116, h: 56, title: window, sub: "64, 20, 0 KB" }
+    - id: rcvbuf
+      kind: concrete
+      before: { x: 212, y: 118, w: 152, h: 56, title: write returned, sub: so it was sent }
+      after:  { x: 396, y: 36, w: 152, h: 56, title: receive buffer, sub: reader's kernel }
+    - id: reader
+      kind: concrete
+      before: { x: 460, y: 100, w: 88, h: 56, title: fraud, sub: reads }
+      after:  { x: 396, y: 180, w: 152, h: 56, title: fraud job, sub: pauses for 30 s }
+  edges:
+    - { from: producer, to: sender, label: write }
+    - { from: sender, to: rcvbuf, label: data }
+    - { from: rcvbuf, to: reader, label: read }
+    - { from: window, to: sender, kind: implements, label: limits }
+
+code:
+  go:
+    before:
+      file: hub.go
+      source: |
+        // hub.go
+        type Hub struct {
+            subs map[net.Conn]struct{}
+        }
+
+        // Called for every payment event, about 500 a second.
+        func (h *Hub) Publish(event []byte) {
+            for conn := range h.subs {
+                if _, err := conn.Write(event); err != nil {
+                    conn.Close()
+                    delete(h.subs, conn)
+                }
+            }
+        }
+      roles: { producer: [6, 7], sender: [9, 9], rcvbuf: [9, 9], reader: [8, 8] }
+      change:
+        - { after: 8, add: ['        // fraud pauses, its window closes, and this Write waits for up to 30 s'] }
+        - { line: 9, replace: '        if _, err := conn.Write(event); err != nil { // every later subscriber waits too' }
+    after:
+      file: hub.go
+      source: |
+        // hub.go
+        const maxQueued = 20_000 // about 40 s of events
+
+        type Hub struct {
+            subs map[net.Conn]chan []byte
+        }
+
+        func (h *Hub) Subscribe(conn net.Conn) {
+            queue := make(chan []byte, maxQueued)
+            h.subs[conn] = queue
+            go deliver(conn, queue)
+        }
+
+        // Publish never waits. A subscriber that is too far behind is dropped.
+        func (h *Hub) Publish(event []byte) {
+            for conn, queue := range h.subs {
+                select {
+                case queue <- event:
+                default:
+                    close(queue)
+                    conn.Close()
+                    delete(h.subs, conn)
+                }
+            }
+        }
+
+        // Only this goroutine blocks when the reader's window is closed.
+        func deliver(conn net.Conn, queue <-chan []byte) {
+            defer conn.Close()
+            for event := range queue {
+                conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
+                if _, err := conn.Write(event); err != nil {
+                    return
+                }
+            }
+        }
+      roles: { producer: [14, 25], sender: [32, 32], window: [27, 27], rcvbuf: [32, 32], reader: [9, 11], write: [32, 32], advertise: [27, 28], stall: [31, 34], queue: [17, 23] }
+    again:
+      file: metrics.go
+      source: |
+        // metrics.go: queue length is the early warning
+        for conn, queue := range h.subs {
+            queued.WithLabelValues(conn.RemoteAddr().String()).Set(float64(len(queue)))
+        }
+    cost:
+      before: { text: every subscriber stalls 30 s, value: 0.95 }
+      after: { text: only fraud lags, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'A `Write` parks its goroutine while the window is closed and the send buffer is full. It waits without limit unless you call `SetWriteDeadline`. So a slow peer costs you one goroutine if you give it its own, and the whole loop if you do not. Reading works the same way in reverse: stop calling `Read` and the peer slows down.'
+      seenIn: '`io.Copy` between two connections passes the slowness on by itself, because it reads only after it has written. `http.Server.WriteTimeout` bounds writes to slow clients.'
+
+  python:
+    before:
+      file: hub.py
+      source: |
+        # hub.py
+        import asyncio
+
+        class Hub:
+            def __init__(self) -> None:
+                self.subs: set[asyncio.StreamWriter] = set()
+
+            # Called for every payment event, about 500 a second.
+            async def publish(self, event: bytes) -> None:
+                for writer in list(self.subs):
+                    try:
+                        writer.write(event)
+                        await writer.drain()
+                    except ConnectionError:
+                        self.subs.discard(writer)
+      roles: { producer: [8, 9], sender: [12, 12], rcvbuf: [13, 13], reader: [10, 10] }
+      change:
+        - { after: 11, add: ['                # fraud pauses, its window closes, and drain() waits for up to 30 s'] }
+        - { line: 13, replace: '                await writer.drain()  # every later subscriber waits too' }
+    after:
+      file: hub.py
+      source: |
+        # hub.py
+        import asyncio
+
+        MAX_QUEUED = 20_000  # about 40 s of events
+
+        class Hub:
+            def __init__(self) -> None:
+                self.subs: dict[asyncio.Queue[bytes], asyncio.Task[None]] = {}
+
+            def subscribe(self, writer: asyncio.StreamWriter) -> None:
+                queue: asyncio.Queue[bytes] = asyncio.Queue(MAX_QUEUED)
+                self.subs[queue] = asyncio.create_task(deliver(writer, queue))
+
+            # Never waits. A subscriber that is too far behind is dropped.
+            def publish(self, event: bytes) -> None:
+                for queue, task in list(self.subs.items()):
+                    try:
+                        queue.put_nowait(event)
+                    except asyncio.QueueFull:
+                        task.cancel()
+                        del self.subs[queue]
+
+        # Only this task waits when the reader's window is closed.
+        async def deliver(writer: asyncio.StreamWriter, queue: asyncio.Queue[bytes]) -> None:
+            try:
+                while True:
+                    writer.write(await queue.get())
+                    async with asyncio.timeout(60):
+                        await writer.drain()
+            finally:
+                writer.transport.abort()
+      roles: { producer: [14, 21], sender: [27, 27], window: [23, 23], rcvbuf: [29, 29], reader: [10, 12], write: [27, 27], advertise: [23, 24], stall: [28, 29], queue: [17, 21] }
+    again:
+      file: metrics.py
+      source: |
+        # metrics.py: queue length is the early warning
+        QUEUED.set(max((q.qsize() for q in hub.subs), default=0))
+    cost:
+      before: { text: every subscriber stalls 30 s, value: 0.95 }
+      after: { text: only fraud lags, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'In asyncio `writer.write` never waits. It queues bytes in the process, and `await writer.drain()` is where a closed window reaches you, once more than the high-water mark (64 KiB by default) is queued. Leave `drain()` out and a slow reader becomes growing memory. A blocking socket''s `sendall` waits, up to `settimeout` if you set one.'
+      seenIn: '`StreamWriter.drain()`. `transport.set_write_buffer_limits`. On the reading side, `StreamReader` pauses its transport when its own buffer grows past its limit.'
+
+  typescript:
+    before:
+      file: hub.ts
+      source: |
+        // hub.ts
+        import type { Socket } from "node:net";
+
+        export class Hub {
+          private subs = new Set<Socket>();
+
+          subscribe(sub: Socket): void {
+            this.subs.add(sub);
+            sub.on("error", () => sub.destroy());
+            sub.on("close", () => this.subs.delete(sub));
+          }
+
+          // Called for every payment event, about 500 a second.
+          publish(event: Buffer): void {
+            for (const sub of this.subs) sub.write(event);
+          }
+        }
+      roles: { producer: [13, 14], sender: [15, 15], rcvbuf: [15, 15], reader: [7, 11] }
+      change:
+        - { after: 14, add: ['    // fraud pauses, its window closes, and write() returns false'] }
+        - { line: 15, replace: '    for (const sub of this.subs) sub.write(event); // nobody looks: events pile up in memory' }
+    after:
+      file: hub.ts
+      source: |
+        // hub.ts
+        import type { Socket } from "node:net";
+
+        const MAX_QUEUED = 20 * 1024 * 1024; // about 40 s of events
+
+        export class Hub {
+          private subs = new Set<Socket>();
+
+          subscribe(sub: Socket): void {
+            this.subs.add(sub);
+            sub.on("error", () => sub.destroy());
+            sub.on("close", () => this.subs.delete(sub));
+          }
+
+          publish(event: Buffer): void {
+            for (const sub of this.subs) {
+              // false: the kernel's buffer is full, so Node queues the bytes itself.
+              const flowing = sub.write(event);
+              if (!flowing && sub.writableLength > MAX_QUEUED) {
+                this.subs.delete(sub);
+                sub.destroy(); // too far behind
+              }
+            }
+          }
+        }
+      roles: { producer: [15, 16], sender: [18, 18], window: [17, 18], rcvbuf: [18, 18], reader: [9, 13], write: [18, 18], advertise: [17, 18], stall: [17, 18], queue: [19, 22] }
+    again:
+      file: metrics.ts
+      source: |
+        // metrics.ts: queued bytes are the early warning
+        for (const sub of subs) {
+          queuedBytes.set({ peer: sub.remoteAddress ?? "gone" }, sub.writableLength);
+        }
+    cost:
+      before: { text: memory grows without limit, value: 0.9 }
+      after: { text: at most 20 MB per reader, value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'Node never blocks on a write, so a closed window shows up as memory. `socket.write` returns `false` once more than the high-water mark is queued, and `drain` fires when the queue has emptied. For one source and one destination use `pipeline` from `node:stream/promises`, which handles both.'
+      seenIn: '`stream.pipeline`. `socket.writableLength` and `writableNeedDrain`. `socket.pause()` stops reading, which closes your own window and slows the peer.'
+
+  rust:
+    before:
+      file: hub.rs
+      source: |
+        // hub.rs
+        use tokio::{io::AsyncWriteExt, net::TcpStream};
+
+        pub struct Hub { subs: Vec<TcpStream> }
+
+        impl Hub {
+            // Called for every payment event, about 500 a second.
+            pub async fn publish(&mut self, event: &[u8]) {
+                let mut alive = Vec::with_capacity(self.subs.len());
+                for mut sub in self.subs.drain(..) {
+                    if sub.write_all(event).await.is_ok() {
+                        alive.push(sub);
+                    }
+                }
+                self.subs = alive;
+            }
+        }
+      roles: { producer: [7, 8], sender: [11, 11], rcvbuf: [11, 11], reader: [10, 10] }
+      change:
+        - { after: 10, add: ['            // fraud pauses, its window closes, and this await takes up to 30 s'] }
+        - { line: 11, replace: '            if sub.write_all(event).await.is_ok() { // every later subscriber waits too' }
+    after:
+      file: hub.rs
+      source: |
+        // hub.rs
+        use bytes::Bytes;
+        use std::time::Duration;
+        use tokio::{io::AsyncWriteExt, net::TcpStream, sync::mpsc, time::timeout};
+
+        const MAX_QUEUED: usize = 20_000; // about 40 s of events
+
+        #[derive(Default)]
+        pub struct Hub { subs: Vec<mpsc::Sender<Bytes>> }
+
+        impl Hub {
+            pub fn subscribe(&mut self, conn: TcpStream) {
+                let (tx, rx) = mpsc::channel(MAX_QUEUED);
+                self.subs.push(tx);
+                tokio::spawn(deliver(conn, rx));
+            }
+
+            // Never waits. A subscriber that is too far behind is dropped.
+            pub fn publish(&mut self, event: Bytes) {
+                self.subs.retain(|tx| tx.try_send(event.clone()).is_ok());
+            }
+        }
+
+        // Only this task waits when the reader's window is closed.
+        async fn deliver(mut conn: TcpStream, mut queue: mpsc::Receiver<Bytes>) {
+            while let Some(event) = queue.recv().await {
+                match timeout(Duration::from_secs(60), conn.write_all(&event)).await {
+                    Ok(Ok(())) => {}
+                    _ => return, // broken, or blocked for 60 s
+                }
+            }
+        }
+      roles: { producer: [18, 21], sender: [27, 27], window: [24, 24], rcvbuf: [27, 27], reader: [12, 16], write: [27, 27], advertise: [24, 25], stall: [27, 30], queue: [20, 20] }
+    again:
+      file: metrics.rs
+      source: |
+        // metrics.rs: queue length is the early warning
+        for (i, tx) in subs.iter().enumerate() {
+            let queued = tx.max_capacity() - tx.capacity();
+            tracing::info!(subscriber = i, queued, "fan-out queue");
+        }
+    cost:
+      before: { text: every subscriber stalls 30 s, value: 0.95 }
+      after: { text: only fraud lags, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: '`write_all(..).await` completes only when the kernel has taken every byte, so a closed window suspends the task. Nothing limits that wait unless you wrap it in `timeout`. A bounded `mpsc` channel is the same mechanism inside the process: `send().await` waits when it is full, and `try_send` reports it.'
+      seenIn: '`tokio::io::copy` passes the slowness from one side to the other. `tokio::sync::mpsc::channel(n)`. In blocking code, `TcpStream::set_write_timeout`.'
+
+walk:
+  - text: The hub hands an event to the fraud job's connection. The write copies the bytes into the kernel's send buffer and returns. Nothing has reached the other side yet.
+    nodes: [producer, sender]
+    edges: [producer>sender]
+    role: write
+  - text: The kernel sends as much as the last advertised window allows. The receiving kernel stores it and answers with an ACK that carries the space it has left.
+    nodes: [sender, rcvbuf, window]
+    edges: [sender>rcvbuf, window>sender]
+    role: advertise
+  - text: The fraud job pauses. Its buffer fills, the window reaches 0 and the hub's kernel stops sending. Then the send buffer fills too, and the write for this one connection waits.
+    nodes: [window, sender, rcvbuf, reader]
+    edges: [window>sender, rcvbuf>reader]
+    role: stall
+  - text: New events for the fraud job collect in its own queue while the other subscribers carry on. If the queue fills up, the hub closes that connection. The limit is now a number you chose.
+    nodes: [producer]
+    edges: [producer>sender]
+    role: queue
+
+checks:
+  overview:
+    question: What does a TCP receiver tell the sender with the receive window?
+    options:
+      - text: How many more bytes it can accept right now.
+        correct: true
+        why: Right. The number shrinks when the program reads slowly and grows when it catches up. At 0 the sender has to stop.
+      - text: How much traffic the network between them can carry.
+        why: The receiver does not know that. The sender estimates it with its congestion window, and uses the smaller of the two limits.
+      - text: How many bytes got lost and must be sent again.
+        why: Acknowledgement numbers report what arrived. The window is about space for new data.
+  engineer:
+    question: An export to one customer has stopped. On your server `ss` shows unsent data in the send queue and a persist timer on that connection. What do you look at next?
+    options:
+      - text: The customer's client. It has stopped reading, so its window is closed and your server is only probing.
+        correct: true
+        why: Right. The persist timer runs while the peer's window is 0. The network and your server are fine. Protect yourself with a write timeout and a bounded queue.
+      - text: The network path, because packets are being lost.
+        why: Loss would show the retransmission timer and a growing retransmit count. The persist timer means the peer answers and says it has no room.
+      - text: Your send buffer. Raising it will get the export moving again.
+        why: A larger buffer lets you write a little more before you block. Nothing leaves until the customer reads.
+  deep:
+    question: Why does a sender probe a window of 0 when the receiver will send an update as soon as it has space?
+    options:
+      - text: The update can be lost. It carries no data, so it is not resent, and both sides would wait forever.
+        correct: true
+        why: Right. The receiver waits for data and the sender waits for permission. A probe forces an answer with the current window (RFC 9293, 3.8.6.1).
+      - text: Probes keep NAT entries alive while the connection is idle.
+        why: They may do that as a side effect. TCP keepalive is the feature for idle connections; the probe exists to prevent a deadlock.
+      - text: The probe makes the receiver give its program more CPU time.
+        why: The sender cannot influence that. The receiving kernel answers the probe itself, even when the program is paused.
+
+reference:
+  roles:
+    - role: Receive buffer
+      example: "64 KB of window at the start on Linux, then tuned automatically"
+      job: Holds bytes that arrived until the program reads them.
+    - role: Receive window
+      example: a field in every ACK
+      job: The free space, as told to the sender. Limits unacknowledged data in flight.
+    - role: Send buffer
+      example: what write() fills
+      job: Holds bytes that are not sent or not acknowledged yet. When it is full, write() waits.
+    - role: Zero-window probe
+      example: the persist timer in ss -to
+      job: Asks a closed receiver for its current window, at growing intervals.
+  useWhen:
+    - A write hangs although the peer is reachable. Look for a persist timer before you suspect the network.
+    - One producer feeds several consumers over TCP. Decide what a slow one may cost the others.
+    - Throughput on a long path is stuck at window divided by round-trip time. Check that scaling is on and buffers may grow.
+  avoidWhen:
+    - Do not answer a slow reader with larger buffers alone. They move the stall to a later moment.
+    - Do not set `SO_RCVBUF` out of habit. On Linux it turns off automatic tuning for that socket.
+  tradeoffs:
+    - Backpressure loses nothing, and it can stop a producer that has other work to do.
+    - A queue in your program keeps the producer free. It costs memory, and needs a limit and a decision for when it is full.
+    - Dropping a slow consumer protects the rest. That consumer has to reconnect and catch up.
+  lookalikes:
+    - name: Congestion control
+      how: Protects the network. The sender estimates that limit itself with the congestion window. Flow control protects the receiver, which states its limit exactly. The smaller one applies.
+    - name: HTTP/2 flow control
+      how: The same idea one layer up, with a window for each stream and one for the connection, so one slow stream need not stop the others.
+    - name: Rate limiting
+      how: A fixed policy on how much a client may send. The window follows the reader's actual speed and changes all the time.
+---
+
+## [concept] Flow control and the receive window
+
+**The receiver tells the sender how many more bytes it can take. The sender never goes past that number, and at zero it stops.**
+
+Bytes that arrive wait in a buffer until the program reads them. The free space in that buffer is the <Term id="tcp-receive-window">receive window</Term>, and every ACK carries it. A program that reads slowly fills its buffer, and the sender finds out within a round trip.
+
+<Depth level={2}>
+When the window is closed, the sender's own buffer fills next, and then its write() waits. That is <Term id="backpressure">backpressure</Term>: the slow reader has slowed the writer, and no byte was lost. This limit belongs to the receiver. The network's limit is the <Term id="cwnd">congestion window</Term>, which the sender has to guess. The smaller of the two applies.
+</Depth>
+
+<Depth level={3}>
+The window field has 16 bits, so on its own it stops at 65,535 bytes. <Term id="window-scaling">Window scaling</Term> multiplies it by a power of two that each side announces in its SYN or SYN-ACK, up to 1 GiB. One window can be sent per round trip, so 64 KB over a 100 ms path gives about 640 KB/s on any link. To fill a path the window must be at least its <Term id="bdp">bandwidth-delay product</Term>.
+</Depth>
+
+## [problem] One loop that writes to everyone
+
+An events hub sends every payment event to each connected subscriber. The loop takes the subscribers one after another and writes the event to each. Two dashboards and a ledger have used it for a year.
+
+The code handles broken connections. A slow connection has never come up.
+
+<Depth level={2}>
+The author read a successful write as "the subscriber has it". It means that the local kernel has accepted the bytes. As long as every subscriber reads quickly, nobody can tell the difference.
+</Depth>
+
+<Depth level={3}>
+Several layers of buffer hide the problem at first: the hub's send buffer, the reader's receive buffer, and in asyncio and Node a queue inside the process. At 500 KB/s, a few megabytes of buffer hide a pause of a few seconds.
+</Depth>
+
+## [pain] One subscriber pauses, and all of them stop
+
+**Change request:** add the fraud team's batch job as a subscriber. It stops reading for up to 30 seconds while it writes a batch to disk.
+
+A few seconds into each pause, the dashboards freeze and the ledger falls behind. They recover together when the fraud job reads again. In Node nothing freezes. Memory climbs during every pause instead.
+
+<Depth level={2}>
+The job's window is at 0, its share of the hub's send buffer is full, and the loop is waiting inside one write. Every subscriber after it in the loop waits too. TCP did exactly what it should. The hub let one connection's backpressure reach everybody.
+</Depth>
+
+<Depth level={3}>
+No error will end this by itself. While the reader's kernel keeps answering probes, RFC 9293 requires the sender to keep the connection open. A write deadline ends the wait from the program's side. On Linux `TCP_USER_TIMEOUT` can end it in the kernel, because it also covers data held back by a zero window.
+</Depth>
+
+## [morph] From "it was sent" to a window that closes
+
+Drag the slider. The socket stops being a pipe that swallows anything. It becomes two buffers with a window between them that the reader opens and closes.
+
+The code gives every subscriber its own queue and its own writer, so waiting stays with the subscriber that causes it.
+
+<Depth level={2}>
+The queue holds 20,000 events, which is about 40 seconds at 500 a second, so a 30-second pause fits. When it is full the hub drops that subscriber. You could also drop the oldest events, or make the publisher wait. Pick one on purpose: without a limit you have picked running out of memory.
+</Depth>
+
+<Depth level={3}>
+Raising socket buffers looks like a shortcut. It adds seconds, uses kernel memory for each connection, and hides the backlog from your metrics. A queue in the program can be measured, limited and labelled with the subscriber's name.
+</Depth>
+
+## [walk] Follow one event to a slow reader
+
+One event from write() to the reader's buffer, then the moment the reader pauses, and where the later events go.
+
+<Depth level={3}>
+The receiver does not announce every freed byte. That would lead to tiny segments, known as <Term id="silly-window-syndrome">silly window syndrome</Term>. It waits until a full segment or a good part of the buffer is free. It also avoids taking back space it has already offered: the right edge of the window should only move forward.
+</Depth>
+
+## [again] The fraud job pauses again
+
+The fraud job stops reading for 30 seconds. Its queue grows to about 15,000 events, and the dashboards and the ledger see nothing. When it reads again the queue drains.
+
+<Depth level={2}>
+Queue length per subscriber is now the number to watch. A queue that never returns to zero belongs to a reader that is too slow on average. No buffer can fix that. The reader needs to become faster, or to receive less.
+</Depth>
+
+<Depth level={3}>
+You can use the same mechanism from the other side. A consumer that stops reading its socket when its own work queue is full slows the producer without any protocol of its own. This works only when nothing between the two sides reads ahead into a large buffer, as some proxies do.
+</Depth>
+
+## [play] Slow the reader down
+
+A sender that writes 800 KB/s and a reader whose speed you control. Watch both buffers, the window, and the moment write() starts to wait.
+
+The path here never drops data and has room to spare, so the window is the only thing that can stop the sender.
+
+## [lens] How each language meets it
+
+The kernel does the same work for all four languages. What differs is how a closed window reaches your code: a parked goroutine, a wait in `drain()`, a `false` from `write()`, or a suspended task.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Two questions settle most designs. Who waits when this write waits? And what limits that wait? If the answers are "everyone" and "nothing", one slow peer can stop your service.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="networking-tcp-flow-control" />
+
+### See a closed window on Linux
+
+- `ss -tn` shows `Send-Q` and `Recv-Q`. A `Recv-Q` that stays high on the reader's host means its program is not reading.
+- `ss -to` on the sender shows `timer:(persist,...)` while it sends <Term id="zero-window-probe">zero-window probes</Term>.
+- `ss -ti` prints `rwnd_limited` on the sender: how long the peer's window was the limit, as a time and a share of the busy time. A <Term id="zero-window">zero window</Term> counts there.
+- `net.ipv4.tcp_rmem` holds the minimum, default and maximum receive buffer. Linux tunes each socket up to the maximum.
