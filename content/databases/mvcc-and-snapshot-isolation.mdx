@@ -1,0 +1,566 @@
+---
+title: "MVCC and snapshot isolation"
+track: databases
+group: Transactions
+order: 23
+summary: "An update writes a new version of the row and leaves the old one in place, so readers and writers do not wait for each other. The old versions have to be cleaned up, and one transaction left open can stop that cleanup for a whole table."
+intent: "Know what an open snapshot costs, so your reports get consistent numbers without making the busiest table grow all night."
+changeRequest: "Attach a rendered statement to every customer's usage export."
+languages: [go, python, typescript, rust]
+glossary: [mvcc, row-version, db-snapshot, snapshot-isolation, vacuum, cleanup-horizon, table-bloat, ssi]
+
+prerequisites: [databases/isolation-levels-and-anomalies]
+skills: [transactions]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-mvcc-and-snapshot-isolation
+  scenarios:
+    - try: "Predict, then press the three numbered buttons: open the report, update five times, run vacuum."
+      notice: "Vacuum removes nothing. The report can read one of the five old versions, and the other four stay as well."
+    - try: "End the report and run vacuum again. Then update five more times."
+      notice: "The old versions go. The file keeps its size, and the new updates reuse the free slots."
+    - try: "Reset, choose Read committed, and repeat the three steps. Then press Read again."
+      notice: "Vacuum removes all five, because an idle read committed report holds no snapshot. The price is that its second read gives another number."
+    - try: "Choose how long the report stays open on a table with 200,000 rows."
+      notice: "The table grows from about 50 MB to gigabytes, while autovacuum runs every minute or two and removes nothing."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 60, w: 110, h: 48, title: export, sub: one long read }
+      after:  { x: 12, y: 20, w: 110, h: 48, title: export, sub: short read }
+    - id: meter
+      kind: client
+      before: { x: 12, y: 160, w: 110, h: 48, title: metering, sub: 500 updates/s }
+      after:  { x: 12, y: 111, w: 110, h: 48, title: metering, sub: 500 updates/s }
+    - id: context
+      kind: context
+      before: { x: 204, y: 18, w: 342, h: 236, title: usage table, sub: "pictured as: one copy per row" }
+      after:  { x: 204, y: 111, w: 112, h: 48, title: usage table, sub: keeps versions }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 20, w: 112, h: 48, title: "" }
+      after:  { x: 204, y: 20, w: 112, h: 48, title: snapshot, sub: as of txn 101 }
+    - id: oldver
+      kind: concrete
+      appears: after
+      before: { x: 430, y: 20, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 20, w: 118, h: 48, title: old version, sub: 100 calls }
+    - id: newver
+      kind: concrete
+      before: { x: 250, y: 110, w: 250, h: 60, title: customer 7, sub: changed in place }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: new version, sub: 110 calls }
+    - id: vacuum
+      kind: concrete
+      appears: after
+      before: { x: 204, y: 202, w: 112, h: 48, title: "" }
+      after:  { x: 204, y: 202, w: 112, h: 48, title: vacuum, sub: removes old ones }
+  edges:
+    - { from: client, to: strategy, label: takes }
+    - { from: strategy, to: oldver, label: sees }
+    - { from: meter, to: context, label: update }
+    - { from: context, to: newver, label: adds }
+    - { from: vacuum, to: oldver }
+
+code:
+  go:
+    before:
+      file: export.go
+      source: |
+        // export.go: every customer's usage, all from the same moment
+        func ExportUsage(ctx context.Context, db *pgxpool.Pool, bucket Bucket) error {
+            opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+            return pgx.BeginTxFunc(ctx, db, opts, func(tx pgx.Tx) error {
+                last := int64(0)
+                for {
+                    batch, err := nextCustomers(ctx, tx, last, 50) // reads from the snapshot
+                    if err != nil || len(batch) == 0 {
+                        return err
+                    }
+                    if err := bucket.Put(ctx, objectName(last), toCSV(batch)); err != nil {
+                        return err
+                    }
+                    last = batch[len(batch)-1].CustomerID
+                }
+            })
+        }
+      roles: { client: [2, 2], context: [7, 7], newver: [7, 7] }
+      change:
+        - { line: 11, replace: "            if err := bucket.Put(ctx, objectName(last), renderStatements(batch)); err != nil { // 4 s per batch" }
+    after:
+      file: export.go
+      source: |
+        // export.go: copy the snapshot out, end the transaction, then do the slow work
+        func ExportUsage(ctx context.Context, db *pgxpool.Pool, bucket Bucket) error {
+            spool, err := os.CreateTemp("", "usage-*.csv")
+            if err != nil {
+                return err
+            }
+            defer os.Remove(spool.Name())
+            defer spool.Close()
+
+            if err := copyUsage(ctx, db, spool); err != nil {
+                return err
+            }
+            if _, err := spool.Seek(0, io.SeekStart); err != nil {
+                return err
+            }
+            return uploadStatements(ctx, bucket, spool) // hours, with no transaction open
+        }
+
+        func copyUsage(ctx context.Context, db *pgxpool.Pool, w io.Writer) error {
+            conn, err := db.Acquire(ctx)
+            if err != nil {
+                return err
+            }
+            defer conn.Release()
+            // one statement, so one snapshot, which ends with the statement
+            _, err = conn.Conn().PgConn().CopyTo(ctx, w,
+                `COPY (SELECT customer_id, calls FROM usage ORDER BY customer_id) TO STDOUT (FORMAT csv)`)
+            return err
+        }
+      roles: { client: [2, 2], strategy: [18, 28], snapshot: [24, 26], context: [26, 26], versions: [26, 26], oldver: [26, 26], newver: [26, 26], release: [27, 27], vacuum: [15, 15] }
+    again:
+      file: db.go
+      source: |
+        // db.go: the connections batch jobs use cannot hold a snapshot for long
+        func newBatchPool(ctx context.Context, url string) (*pgxpool.Pool, error) {
+            cfg, err := pgxpool.ParseConfig(url)
+            if err != nil {
+                return nil, err
+            }
+            params := cfg.ConnConfig.RuntimeParams
+            params["idle_in_transaction_session_timeout"] = "60s"
+            params["transaction_timeout"] = "15min" // PostgreSQL 17 and later
+            return pgxpool.NewWithConfig(ctx, cfg)
+        }
+    cost:
+      before: { text: "4 hours open · 7.2 million old versions kept", value: 0.92 }
+      after: { text: "open for one COPY · cleanup keeps up", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Any long job"
+      note: "`pgx.BeginTxFunc` makes it easy to put a whole job inside the function, and everything in there extends the transaction. Keep network calls to other services out of it. With `database/sql`, an unclosed `*sql.Rows` has a similar effect: it keeps its connection, and the query behind it may still be running."
+      seenIn: "`pgconn.PgConn.CopyTo`, `pgx.TxOptions`, `sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}`."
+
+  python:
+    before:
+      file: export.py
+      source: |
+        # export.py: every customer's usage, all from the same moment
+        def export_usage(conn: psycopg.Connection, bucket: Bucket) -> None:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            conn.read_only = True
+            with conn.transaction():
+                last = 0
+                while batch := next_customers(conn, after=last, limit=50):  # reads from the snapshot
+                    bucket.put(object_name(last), to_csv(batch))
+                    last = batch[-1].customer_id
+      roles: { client: [2, 2], context: [7, 7], newver: [7, 7] }
+      change:
+        - { line: 8, replace: "            bucket.put(object_name(last), render_statements(batch))  # 4 s per batch" }
+    after:
+      file: export.py
+      source: |
+        # export.py: copy the snapshot out, end the transaction, then do the slow work
+        COPY_USAGE = """
+            COPY (SELECT customer_id, calls FROM usage ORDER BY customer_id)
+            TO STDOUT (FORMAT csv)
+        """
+
+        def export_usage(pool: ConnectionPool, bucket: Bucket) -> None:
+            with tempfile.TemporaryFile() as spool:
+                copy_usage(pool, spool)
+                spool.seek(0)
+                upload_statements(bucket, spool)  # hours, with no transaction open
+
+        def copy_usage(pool: ConnectionPool, spool: BinaryIO) -> None:
+            # one statement, so one snapshot, which ends with the statement
+            with pool.connection() as conn, conn.cursor() as cur:
+                with cur.copy(COPY_USAGE) as copy:
+                    for chunk in copy:
+                        spool.write(chunk)
+            # leaving the block commits and gives the connection back
+      roles: { client: [7, 7], strategy: [13, 19], snapshot: [14, 16], context: [2, 5], versions: [16, 18], oldver: [16, 18], newver: [16, 18], release: [19, 19], vacuum: [11, 11] }
+    again:
+      file: db.py
+      source: |
+        # db.py: the connections batch jobs use cannot hold a snapshot for long
+        def new_batch_pool(url: str) -> ConnectionPool:
+            return ConnectionPool(
+                url,
+                kwargs={
+                    "options": "-c idle_in_transaction_session_timeout=60s"
+                    " -c transaction_timeout=15min"  # PostgreSQL 17 and later
+                },
+            )
+    cost:
+      before: { text: "4 hours open · 7.2 million old versions kept", value: 0.92 }
+      after: { text: "open for one COPY · cleanup keeps up", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Any long job"
+      note: "psycopg opens a transaction at the first statement, even for a plain `SELECT`, and keeps it open until you commit, roll back or close. The same is true of an ORM session. A web handler that reads a row and then waits for another service sits idle in a transaction for that whole time. `with pool.connection()` ends it for you when the block does."
+      seenIn: "`psycopg.Cursor.copy`, `psycopg.IsolationLevel`, SQLAlchemy's `Session`, and `Connection.isolation_level`."
+
+  typescript:
+    before:
+      file: export.ts
+      source: |
+        // export.ts: every customer's usage, all from the same moment
+        export async function exportUsage(pool: Pool, bucket: Bucket): Promise<void> {
+          const db = await pool.connect();
+          try {
+            await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+            let last = 0;
+            for (;;) {
+              const batch = await nextCustomers(db, last, 50); // reads from the snapshot
+              if (batch.length === 0) break;
+              await bucket.put(objectName(last), toCsv(batch));
+              last = batch[batch.length - 1].customerId;
+            }
+            await db.query("COMMIT");
+            db.release();
+          } catch (err) {
+            db.release(true); // close the connection, which ends the transaction
+            throw err;
+          }
+        }
+      roles: { client: [2, 2], context: [8, 8], newver: [8, 8] }
+      change:
+        - { line: 10, replace: "      await bucket.put(objectName(last), await renderStatements(batch)); // 4 s per batch" }
+    after:
+      file: export.ts
+      source: |
+        // export.ts: copy the snapshot out, end the transaction, then do the slow work
+        import { to as copyTo } from "pg-copy-streams";
+
+        const COPY_USAGE = `
+          COPY (SELECT customer_id, calls FROM usage ORDER BY customer_id)
+          TO STDOUT (FORMAT csv)`;
+
+        export async function exportUsage(pool: Pool, bucket: Bucket): Promise<void> {
+          const dir = await mkdtemp(join(tmpdir(), "usage-"));
+          try {
+            const spool = join(dir, "usage.csv");
+            await copyUsage(pool, spool);
+            await uploadStatements(bucket, spool); // hours, with no transaction open
+          } finally {
+            await rm(dir, { recursive: true });
+          }
+        }
+
+        async function copyUsage(pool: Pool, path: string): Promise<void> {
+          const db = await pool.connect();
+          try {
+            // one statement, so one snapshot, which ends with the statement
+            await pipeline(db.query(copyTo(COPY_USAGE)), createWriteStream(path));
+            db.release();
+          } catch (err) {
+            db.release(true);
+            throw err;
+          }
+        }
+      roles: { client: [8, 8], strategy: [19, 29], snapshot: [22, 23], context: [4, 6], versions: [23, 23], oldver: [23, 23], newver: [23, 23], release: [24, 24], vacuum: [13, 13] }
+    again:
+      file: db.ts
+      source: |
+        // db.ts: the connections batch jobs use cannot hold a snapshot for long
+        export const batchPool = new Pool({
+          connectionString: process.env.DATABASE_URL,
+          options: [
+            "-c idle_in_transaction_session_timeout=60s",
+            "-c transaction_timeout=15min", // PostgreSQL 17 and later
+          ].join(" "),
+        });
+    cost:
+      before: { text: "4 hours open · 7.2 million old versions kept", value: 0.92 }
+      after: { text: "open for one COPY · cleanup keeps up", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Any long job"
+      note: "Every `await` between `BEGIN` and `COMMIT` keeps the transaction open. An `await fetch(...)` in there makes your database wait for someone else's server. The callback of an ORM's transaction helper is the same place. `pool.query` for a single statement is safe, because the statement is the whole transaction."
+      seenIn: "`pg-copy-streams`, `pg`'s `Pool`, Prisma's interactive `$transaction(async (tx) => ...)`, and Kysely's `db.transaction().execute(fn)`."
+
+  rust:
+    before:
+      file: export.rs
+      source: |
+        // export.rs: every customer's usage, all from the same moment
+        pub async fn export_usage(db: &PgPool, bucket: &Bucket) -> anyhow::Result<()> {
+            let mut tx = db.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx).await?;
+            let mut last = 0_i64;
+            loop {
+                let batch = next_customers(&mut tx, last, 50).await?; // reads from the snapshot
+                let Some(end) = batch.last().map(|c| c.customer_id) else { break };
+                bucket.put(&object_name(last), to_csv(&batch)).await?;
+                last = end;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+      roles: { client: [2, 2], context: [8, 8], newver: [8, 8] }
+      change:
+        - { line: 10, replace: "        bucket.put(&object_name(last), render_statements(&batch).await?).await?; // 4 s per batch" }
+    after:
+      file: export.rs
+      source: |
+        // export.rs: copy the snapshot out, end the transaction, then do the slow work
+        use sqlx::postgres::PgPoolCopyExt;
+
+        const COPY_USAGE: &str = "COPY (SELECT customer_id, calls FROM usage ORDER BY customer_id) \
+                                  TO STDOUT (FORMAT csv)";
+
+        pub async fn export_usage(db: &PgPool, bucket: &Bucket) -> anyhow::Result<()> {
+            let mut spool = tokio::fs::File::from_std(tempfile::tempfile()?);
+            copy_usage(db, &mut spool).await?;
+            spool.rewind().await?;
+            upload_statements(bucket, spool).await // hours, with no transaction open
+        }
+
+        async fn copy_usage(db: &PgPool, spool: &mut tokio::fs::File) -> anyhow::Result<()> {
+            // one statement, so one snapshot, which ends with the statement
+            let mut rows = db.copy_out_raw(COPY_USAGE).await?;
+            while let Some(chunk) = rows.try_next().await? {
+                spool.write_all(&chunk).await?;
+            }
+            spool.flush().await?;
+            Ok(())
+        }
+      roles: { client: [7, 7], strategy: [14, 22], snapshot: [15, 16], context: [4, 5], versions: [16, 19], oldver: [16, 19], newver: [16, 19], release: [20, 22], vacuum: [11, 11] }
+    again:
+      file: db.rs
+      source: |
+        // db.rs: the connections batch jobs use cannot hold a snapshot for long
+        pub async fn new_batch_pool(url: &str) -> sqlx::Result<PgPool> {
+            let options = url.parse::<PgConnectOptions>()?.options([
+                ("idle_in_transaction_session_timeout", "60s"),
+                ("transaction_timeout", "15min"), // PostgreSQL 17 and later
+            ]);
+            PgPoolOptions::new().connect_with(options).await
+        }
+    cost:
+      before: { text: "4 hours open · 7.2 million old versions kept", value: 0.92 }
+      after: { text: "open for one COPY · cleanup keeps up", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Any long job"
+      note: "A `Transaction` lives as long as its variable. Ownership makes the end of it visible: move it into a small function, and it is over when that function returns. Holding `tx` across an `.await` on another service compiles without a warning, and that is the case to look for in review."
+      seenIn: "`sqlx::postgres::PgPoolCopyExt`, `sqlx::Transaction`, `PgConnectOptions::options`, and `tokio_postgres::Client::copy_out`."
+
+walk:
+  - text: "The export's query takes a snapshot. It is a short record of which transactions have committed so far. No rows are copied for it."
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: snapshot
+  - text: "Metering updates customer 7. PostgreSQL writes a new version of the row and marks the old one as replaced, with the id of the replacing transaction. Nobody waits."
+    nodes: [meter, context, newver]
+    edges: [meter>context, context>newver]
+    role: versions
+  - text: "The export reaches customer 7 and finds two versions. The new one was written after its snapshot, so it skips it and reads the old one. Every row it reads comes from the same moment."
+    nodes: [strategy, oldver]
+    edges: [strategy>oldver]
+    role: versions
+  - text: "The statement ends and the snapshot is gone. No one can need the old version now, so vacuum removes it and a later update can use the space."
+    nodes: [vacuum, oldver]
+    edges: [vacuum>oldver]
+    role: release
+
+checks:
+  overview:
+    question: "A long report is reading a table in PostgreSQL. Another session updates a row that the report has not reached yet. What happens?"
+    options:
+      - text: "The update adds a new version, and the report later reads the old one. Neither waits"
+        correct: true
+        why: "Right. Both versions are in the table, and the report's snapshot decides which one it sees."
+      - text: "The update waits until the report has finished"
+        why: "That happens in a design with one copy of each row and read locks. With row versions, plain reads do not block writes."
+      - text: "The report reads the new value, because it gets there later"
+        why: "What counts is when the snapshot was taken. The new version was committed after that, so the report skips it."
+  engineer:
+    question: "A busy table keeps growing. Autovacuum runs on it every few minutes and removes almost nothing. What do you check first?"
+    options:
+      - text: "The oldest open transaction, because its snapshot protects every version replaced since it began"
+        correct: true
+        why: "Right. Look in pg_stat_activity for an old xact_start with a backend_xmin or backend_xid. A stale replication slot can have the same effect."
+      - text: "Whether autovacuum runs often enough, and make it more aggressive"
+        why: "It is running. It finds old versions that it is not allowed to remove, and running it more often would find the same ones."
+      - text: "Whether VACUUM FULL is scheduled, because plain vacuum cannot remove old versions"
+        why: "Plain vacuum does remove them once no snapshot can need them. VACUUM FULL has the same limit and locks the table as well."
+  deep:
+    question: "A session at read committed ran BEGIN and one SELECT, and has been idle for an hour. It has written nothing and has no open cursor. Does it stop vacuum from removing old versions?"
+    options:
+      - text: "No. Its snapshot ended with the SELECT, and it has no transaction id that would hold anything back"
+        correct: true
+        why: "Right. It still keeps a connection and a lock on the table's definition. At repeatable read, or after a write, it would also hold back the cleanup."
+      - text: "Yes. Any open transaction keeps the snapshot of its first statement"
+        why: "That is repeatable read and serializable. Read committed takes a new snapshot for each statement and drops it afterwards."
+      - text: "No, because only transactions that write can hold back vacuum"
+        why: "A read-only transaction at repeatable read holds back vacuum too. That is what the export in this lesson did."
+
+reference:
+  roles:
+    - role: Row version
+      example: "customer 7 with 100 calls, written by 100, replaced by 101"
+      job: "Holds one state of a row, with the ids of the transactions that wrote and replaced it."
+    - role: Snapshot
+      example: what the export's query took
+      job: "Decides which versions a query sees, by listing which transactions had committed."
+    - role: Cleanup horizon
+      example: "the oldest backend_xmin in pg_stat_activity"
+      job: "Marks how far cleanup may go. It moves only when the oldest snapshot ends."
+    - role: Vacuum
+      example: an autovacuum worker
+      job: "Removes versions behind the horizon and makes their space reusable."
+  useWhen:
+    - "A report must read many rows as of one moment. Take one snapshot, read quickly, and let it go."
+    - "Reads and writes hit the same rows all day and should not wait for each other."
+  avoidWhen:
+    - "The job spends its time on something other than reading. Copy the rows out first."
+    - "You need the newest value in order to change it. A snapshot can be out of date, so use an atomic update or a row lock."
+    - "Analysts run queries for hours. Give them a replica or a copy, and check how that replica affects the primary."
+  tradeoffs:
+    - "Readers and writers do not block each other, and in return every update leaves something to clean up."
+    - "A table settles at its live size plus whatever collects between two vacuums."
+    - "Space freed by plain vacuum is reused by the same table. It rarely goes back to the operating system."
+    - "Two transactions that update the same row still conflict. One of them waits, and at repeatable read it may fail."
+  lookalikes:
+    - name: "Read locks"
+      how: "Also give a reader stable data, by making writers wait. MVCC lets the writer go on and keeps the old value for the reader."
+    - name: "Storage or volume snapshot"
+      how: "A copy of a whole disk that outlives the query and can be restored. A transaction snapshot is a list of ids that ends with its transaction."
+    - name: "Serializable Snapshot Isolation"
+      how: "Uses the same versions and snapshots and also tracks who read what, so it can stop write skew."
+---
+
+## [concept] MVCC and snapshot isolation
+
+**An update does not overwrite the row. It writes a new version and leaves the old one, and each reader's snapshot decides which version it sees.**
+
+This is <Term id="mvcc">MVCC</Term>, and it is why a long report and a busy writer can use the same table without waiting for each other. The old versions take up space until someone removes them, and that is safe only when no open <Term id="db-snapshot">snapshot</Term> can still need them.
+
+<Depth level={2}>
+So an open transaction has a cost even when it does nothing. In PostgreSQL, <Term id="vacuum">vacuum</Term> asks one question about an old version: was it replaced before the oldest open snapshot began? If not, it stays. One forgotten session therefore protects every version replaced since, in every table of the database.
+</Depth>
+
+<Depth level={3}>
+Each <Term id="row-version">row version</Term> carries `xmin`, the transaction that wrote it, and `xmax`, the one that replaced or deleted it. A version is visible if `xmin` had committed when the snapshot was taken and `xmax` had not. PostgreSQL keeps old versions in the table itself. InnoDB changes the row in place and keeps what it needs to rebuild older versions in undo logs, which its purge threads clean up.
+</Depth>
+
+## [problem] An export that reads one moment
+
+A metering service counts API calls in a `usage` table with one row per customer, 200,000 of them. A nightly job exports the table for billing. All the numbers must come from the same moment, so the job runs in one repeatable read transaction, reads 50 customers at a time and uploads each batch.
+
+The author knew that readers do not block writers. The job takes a few minutes, and nobody notices it.
+
+<Depth level={2}>
+The choice of repeatable read is sound. At read committed each batch would take its own snapshot, and customers in later batches would include calls that earlier ones do not. The database keeps the promise the author asked for. What the code does not show is how long the database has to keep it.
+</Depth>
+
+<Depth level={3}>
+At repeatable read the snapshot is taken by the first query in the transaction, and it is held until the transaction ends. `BEGIN` alone takes none. While it is held, the session reports it as `backend_xmin` in `pg_stat_activity`.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** attach a rendered statement to every customer's usage export.
+
+Rendering and uploading takes 4 seconds per batch. There are 4,000 batches, so the job now runs for more than 4 hours, with the transaction open the whole time. Metering makes 500 updates a second, which leaves over 7 million old versions behind.
+
+The table was 40 MB. By morning it is well over a gigabyte, and queries on it are slow. Autovacuum ran all night and removed nothing.
+
+<Depth level={2}>
+Look at what the time is spent on. The database is idle for nearly all of those 4 hours, waiting for a client that is busy elsewhere. The session shows up as `idle in transaction`. The cost also spreads: every other table that was updated during the night kept its old versions too.
+</Depth>
+
+<Depth level={3}>
+With the default settings, autovacuum acts on a table once its old versions pass 50 plus 20% of its rows, which is 40,050 here. It looks once a minute at most. During the export it starts again and again, reads the table, and finds versions that are too recent to remove. PostgreSQL can also prune old versions from a page while an ordinary query reads it, and that shortcut obeys the same <Term id="cleanup-horizon">horizon</Term>.
+</Depth>
+
+## [morph] Copy the snapshot out, then let it go
+
+Drag the slider. The table that seemed to hold one copy of each row turns into versions, a snapshot and a cleanup process.
+
+The job now copies all 200,000 rows to a temporary file with a single `COPY` statement. The numbers still come from one moment. The slow work starts after the snapshot is gone.
+
+<Depth level={2}>
+The rule is to do only database work inside a transaction. If the data is too big for a local file, there are other ways to shorten it: read from a replica, export in slices that are each consistent, or write the rows to a table for the export and read that at leisure.
+</Depth>
+
+<Depth level={3}>
+A single statement uses one snapshot at every isolation level, so this code does not need repeatable read. If several statements must agree, start a repeatable read transaction, run them back to back, and commit. `pg_export_snapshot()` lets other sessions use the same snapshot, which is how `pg_dump` can work in parallel and stay consistent. The exporting transaction has to stay open for as long as others need to import it.
+</Depth>
+
+## [walk] Follow one row through an update
+
+A snapshot, a new version, a reader that takes the old one, and the cleanup. Use the numbered buttons.
+
+<Depth level={2}>
+A new version can also mean new index entries, because an index entry points at a place in the table. PostgreSQL avoids that when no indexed column changed and the new version fits on the same page. An index on a counter that changes all the time gives that up, so think twice before you add one.
+</Depth>
+
+<Depth level={3}>
+You can watch this happen. `SELECT xmin, xmax, ctid, * FROM usage WHERE customer_id = 7` shows the version you see, who wrote it, and where it is. Run an update in another session and look again: `xmin` and `ctid` have changed. A nonzero `xmax` on a visible row usually means that a transaction which deletes or replaces it has not committed yet, or was rolled back. Row locks use the field as well.
+</Depth>
+
+## [again] The same mistake, somewhere else
+
+Next month a different job opens a transaction and calls a slow tax service in the middle. This time the damage is limited, because the connections for batch jobs come with two timeouts. After 60 seconds of idling in a transaction, PostgreSQL ends the session. The job fails loudly, its snapshot is gone, and vacuum catches up.
+
+<Depth level={2}>
+`idle_in_transaction_session_timeout` counts time without a query, so a job that runs a small query every few seconds never reaches it. `transaction_timeout`, new in PostgreSQL 17, limits the whole transaction. Both are off by default. The documentation advises against setting `transaction_timeout` for the whole server, so set it per role or per pool.
+</Depth>
+
+<Depth level={3}>
+Ending the snapshot does not shrink the table. Vacuum makes the space reusable, and the file keeps nearly all its pages. `VACUUM FULL` rewrites the table and locks it against reads and writes while it does. Transactions are also not the only thing that can hold the horizon back. A replication slot that nobody reads can do it, and so can a query on a standby that has `hot_standby_feedback` turned on.
+</Depth>
+
+## [play] Leave a report open
+
+One row, one report, and a vacuum button. The cards are the table file: each shows a version and who can still see it.
+
+Predict what vacuum removes, then press the three numbered buttons in order. After that, try the other isolation level, and see what the same mistake costs on a table of realistic size.
+
+## [lens] How a transaction gets left open
+
+The rule is the same everywhere: no slow work between the first query and the commit. The languages differ in how you break it by accident. In Python the driver opens the transaction for you. In TypeScript any `await` can stretch it. In Go and Rust the block or the variable shows where it ends, and people put too much inside.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+ORM sessions tied to a web request are a common source. The first lazy load opens a transaction, the handler then calls another service, and the transaction stays open until the response is sent. Read what you need, end the transaction, make the call, and start another one for the writes.
+</Depth>
+
+<Depth level={3}>
+Settings passed at connection time do not always survive a connection pooler, which may reject or ignore start-up parameters it does not know. `ALTER ROLE export SET idle_in_transaction_session_timeout = '60s'` stores the limit on the server, and every new session of that role gets it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-mvcc-and-snapshot-isolation" />
+
+### Find the transaction that holds things up
+
+This query lists the sessions that hold back cleanup, oldest first:
+
+```sql
+SELECT pid, state, now() - xact_start AS open_for, left(query, 60) AS last_query
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL OR backend_xid IS NOT NULL
+ORDER BY greatest(age(backend_xmin), age(backend_xid)) DESC;
+```
+
+`pg_terminate_backend(pid)` ends one of them. For the table itself, compare `n_dead_tup` with `n_live_tup` in `pg_stat_user_tables`. If `n_dead_tup` stays high right after an autovacuum, something still holds an old snapshot. Alert on the age of the oldest transaction, because that number rises hours before the disk fills up.
