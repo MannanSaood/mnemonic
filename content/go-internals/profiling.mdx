@@ -1,0 +1,569 @@
+---
+title: Profiling a Go service
+track: go-internals
+group: Diagnostics
+order: 27
+summary: "A CPU profile records goroutines while they run. A slow request that is waiting leaves almost nothing in it. Block, mutex and trace views show the waiting, each a different kind."
+intent: Look at CPU use and latency, pick the profile that can contain the answer, and know what it leaves out.
+changeRequest: Exchange rates may be at most 5 seconds old. Refresh every 5 seconds, not every hour.
+languages: [go, python, typescript, rust]
+glossary: [go-block-profile, go-mutex-profile, go-execution-trace, sampling-profiler, off-cpu-time, goroutine-profile]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/sampling-and-flame-graphs, go-internals/goroutine-basics]
+skills: [performance, debugging]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-profiling
+  scenarios:
+    - try: "Make a prediction, then open the CPU profile for Quotes and ship the JSON fix."
+      notice: "The profile recorded 14 of 420 ms. The fix takes the request to 411 ms."
+    - try: "Open the block profile, then the mutex profile, on the same request."
+      notice: "Both recorded the same 380 ms. Block names Rates.Get, which waited. Mutex names Rates.refresh, which held the lock. Now the fix is clear: 41 ms."
+    - try: "Go to Order history and open block and mutex first."
+      notice: "Both are empty, although the CPU is idle. Only the trace has the 352 ms, as waiting for the network."
+    - try: "Go to Discounts, where the CPU is at 96%."
+      notice: "The trace says running for 158 ms and does not say in what. The CPU profile names regexp.Compile."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: request
+      kind: client
+      before: { x: 12, y: 109, w: 130, h: 52, title: slow quote, sub: up to 400 ms }
+      after:  { x: 12, y: 109, w: 130, h: 52, title: slow quote, sub: runs and waits }
+    - id: cpu
+      kind: context
+      before: { x: 206, y: 22, w: 342, h: 226, title: CPU profile, sub: "you think: it shows the whole request" }
+      after:  { x: 206, y: 18, w: 152, h: 52, title: CPU profile, sub: running only }
+    - id: block
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 109, w: 152, h: 52, title: "" }
+      after:  { x: 206, y: 109, w: 152, h: 52, title: { go: "block, mutex", python: "py-spy --idle", typescript: spans, rust: offcputime }, sub: { go: "locks, channels", python: "waiting threads", typescript: "awaited calls", rust: "waiting threads" } }
+    - id: trace
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 200, w: 152, h: 52, title: "" }
+      after:  { x: 206, y: 200, w: 152, h: 52, title: { go: trace, python: spans, typescript: loop delay, rust: spans }, sub: { go: "every state", python: "network calls", typescript: "late callbacks", rust: "network calls" } }
+    - id: cause
+      kind: concrete
+      appears: after
+      before: { x: 412, y: 109, w: 136, h: 52, title: "" }
+      after:  { x: 412, y: 109, w: 136, h: 52, title: refresh, sub: { go: fetch under lock, python: fetch under lock, typescript: pending table, rust: fetch under lock } }
+  edges:
+    - { from: request, to: cpu }
+    - { from: request, to: block }
+    - { from: request, to: trace }
+    - { from: block, to: cause }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: rates.go
+      source: |
+        // rates.go
+        type Rates struct {
+            mu    sync.Mutex
+            table map[string]float64
+        }
+
+        func (r *Rates) Get(currency string) float64 { // every quote
+            r.mu.Lock()
+            defer r.mu.Unlock()
+            return r.table[currency]
+        }
+
+        func (r *Rates) refresh(ctx context.Context) error {
+            r.mu.Lock()
+            defer r.mu.Unlock()
+            table, err := fetchRates(ctx) // about 400 ms, over the network
+            if err != nil {
+                return err
+            }
+            r.table = table
+            return nil
+        }
+
+        func (r *Rates) Run(ctx context.Context) { // background goroutine
+            for range time.Tick(time.Hour) {
+                if err := r.refresh(ctx); err != nil {
+                    slog.Error("refresh rates", "err", err)
+                }
+            }
+        }
+      roles: { request: [7, 11], cpu: [7, 21] }
+      change:
+        - { line: 14, replace: "    r.mu.Lock() // held during the whole fetch" }
+        - { line: 24, replace: "    for range time.Tick(5 * time.Second) {" }
+    after:
+      file: rates.go
+      source: |
+        // rates.go
+        func EnableProfiles() { // call once from main
+            runtime.SetMutexProfileFraction(100)    // record about 1 in 100 contended locks
+            runtime.SetBlockProfileRate(10_000_000) // about one record per 10 ms spent waiting
+            go func() {
+                // import _ "net/http/pprof" adds /debug/pprof/ to the default mux
+                log.Println(http.ListenAndServe("localhost:6060", nil))
+            }()
+        }
+
+        type Rates struct {
+            mu    sync.Mutex
+            table map[string]float64
+        }
+
+        func (r *Rates) Get(currency string) float64 { // every quote
+            r.mu.Lock()
+            defer r.mu.Unlock()
+            return r.table[currency]
+        }
+
+        func (r *Rates) refresh(ctx context.Context) error {
+            table, err := fetchRates(ctx) // nobody waits for this
+            if err != nil {
+                return err
+            }
+            r.mu.Lock()
+            defer r.mu.Unlock()
+            r.table = table // the lock is held for one assignment
+            return nil
+        }
+      roles: { request: [16, 20], cpu: [5, 8], block: [3, 4], trace: [5, 8], cause: [22, 31], look: [5, 8], wait: [4, 4], hold: [3, 3], rest: [5, 8], fix: [23, 29] }
+    again:
+      file: terminal
+      source: |
+        go tool pprof "http://localhost:6060/debug/pprof/mutex?seconds=30"
+        # refresh is gone from the list
+    cost:
+      before: { text: "8 in 100 quotes meet a refresh, up to 400 ms", value: 0.8 }
+      after: { text: "no quote waits for a fetch", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Built in
+      note: 'All the views ship with the runtime, and `net/http/pprof` serves them. Block and mutex profiles are off until you set a rate, so set it before the incident. Keep the port internal, since profiles show function names and command-line arguments.'
+      seenIn: '`net/http/pprof`, `runtime/pprof`, `go tool pprof`, `go tool trace`, and `trace.FlightRecorder` since Go 1.25.'
+
+  python:
+    before:
+      file: rates.py
+      source: |
+        # rates.py
+        class Rates:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._table: dict[str, float] = {}
+
+            def get(self, currency: str) -> float:  # every quote
+                with self._lock:
+                    return self._table[currency]
+
+            def refresh(self) -> None:
+                with self._lock:
+                    self._table = fetch_rates()  # about 400 ms, over the network
+
+            def run(self) -> None:  # background thread
+                while True:
+                    time.sleep(3600)
+                    self.refresh()
+      roles: { request: [7, 9], cpu: [7, 13] }
+      change:
+        - { line: 12, replace: "        with self._lock:  # held during the whole fetch" }
+        - { line: 17, replace: "            time.sleep(5)" }
+    after:
+      file: rates.py
+      source: |
+        # rates.py
+        # py-spy record --pid 4711 -o running.svg            running threads only
+        # py-spy record --pid 4711 -o all.svg --idle         waiting threads too
+        # py-spy dump --pid 4711                             every stack, right now
+        class Rates:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._table: dict[str, float] = {}
+
+            def get(self, currency: str) -> float:  # every quote
+                with self._lock:
+                    return self._table[currency]
+
+            def refresh(self) -> None:
+                table = fetch_rates()  # nobody waits for this
+                with self._lock:
+                    self._table = table  # the lock is held for one assignment
+      roles: { request: [10, 12], cpu: [2, 2], block: [3, 3], trace: [4, 4], cause: [14, 17], look: [2, 2], wait: [3, 3], hold: [4, 4], rest: [15, 15], fix: [15, 17] }
+    again:
+      file: terminal
+      source: |
+        # py-spy record --pid 4711 -o all.svg --idle
+        # the stack rates.py get, waiting for the lock, is gone
+    cost:
+      before: { text: "8 in 100 quotes meet a refresh, up to 400 ms", value: 0.8 }
+      after: { text: "no quote waits for a fetch", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: One flag away
+      note: '`py-spy` attaches to a running process and leaves out threads that look idle. `--idle` puts them back. `cProfile` uses a wall clock by default, so waiting does count there, but it slows the program down and follows one thread.'
+      seenIn: '`py-spy record`, `py-spy dump`, `cProfile`, and `faulthandler.dump_traceback`, which prints the stack of every thread.'
+
+  typescript:
+    before:
+      file: rates.ts
+      source: |
+        // rates.ts
+        type Table = Map<string, number>;
+
+        class Rates {
+          private table: Promise<Table> = fetchRates();
+
+          async get(currency: string): Promise<number | undefined> { // every quote
+            return (await this.table).get(currency);
+          }
+
+          refresh(): void {
+            this.table = fetchRates(); // about 400 ms, over the network
+          }
+
+          run(): void {
+            setInterval(() => this.refresh(), 3_600_000);
+          }
+        }
+      roles: { request: [7, 9], cpu: [7, 13] }
+      change:
+        - { line: 12, replace: "    this.table = fetchRates(); // every get now waits for this promise" }
+        - { line: 16, replace: "    setInterval(() => this.refresh(), 5_000);" }
+    after:
+      file: rates.ts
+      source: |
+        // rates.ts
+        // node --cpu-prof server.js        running code only; waiting is "(idle)"
+        type Table = Map<string, number>;
+
+        class Rates {
+          private table: Promise<Table> = fetchRates();
+
+          async get(currency: string): Promise<number | undefined> { // every quote
+            return tracer.startActiveSpan("rates.get", async (span) => { // a span sees the wait
+              try {
+                return (await this.table).get(currency);
+              } finally {
+                span.end();
+              }
+            });
+          }
+
+          async refresh(): Promise<void> {
+            const next = await fetchRates(); // nobody waits for this
+            this.table = Promise.resolve(next); // swap in a finished table
+          }
+        }
+      roles: { request: [8, 16], cpu: [2, 2], block: [9, 9], trace: [9, 14], cause: [18, 21], look: [2, 2], wait: [9, 14], hold: [18, 21], rest: [9, 14], fix: [19, 20] }
+    again:
+      file: trace view
+      source: |
+        // rates.get, before: up to 400 ms while a refresh runs
+        // rates.get, after:  under 1 ms at any time
+    cost:
+      before: { text: "8 in 100 quotes meet a refresh, up to 400 ms", value: 0.8 }
+      after: { text: "no quote waits for a fetch", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Spans for waiting
+      note: 'JavaScript runs on one thread, so a CPU profile shows either your code or `(idle)`. There is no profile of awaited promises. Wrap the calls that wait in spans. If callbacks run late because other code holds the thread, `monitorEventLoopDelay` shows it, and then the CPU profile has the answer.'
+      seenIn: '`node --cpu-prof`, `monitorEventLoopDelay` in `node:perf_hooks`, and OpenTelemetry spans.'
+
+  rust:
+    before:
+      file: rates.rs
+      source: |
+        // rates.rs
+        #[derive(Default)]
+        pub struct Rates {
+            table: Mutex<HashMap<String, f64>>,
+        }
+
+        impl Rates {
+            pub fn get(&self, currency: &str) -> Option<f64> { // every quote
+                self.table.lock().unwrap().get(currency).copied()
+            }
+
+            fn refresh(&self) -> Result<(), FetchError> {
+                let mut table = self.table.lock().unwrap();
+                *table = fetch_rates()?; // about 400 ms, over the network
+                Ok(())
+            }
+
+            pub fn run(&self) { // background thread
+                loop {
+                    thread::sleep(Duration::from_secs(3600));
+                    if let Err(e) = self.refresh() { eprintln!("refresh rates: {e}"); }
+                }
+            }
+        }
+      roles: { request: [8, 10], cpu: [8, 16] }
+      change:
+        - { line: 13, replace: "        let mut table = self.table.lock().unwrap(); // held during the whole fetch" }
+        - { line: 20, replace: "            thread::sleep(Duration::from_secs(5));" }
+    after:
+      file: rates.rs
+      source: |
+        // rates.rs
+        // perf record -F 99 -g -p 4711       running threads only
+        // offcputime-bpfcc -p 4711 30        waiting threads, by stack
+        #[derive(Default)]
+        pub struct Rates {
+            table: Mutex<HashMap<String, f64>>,
+        }
+
+        impl Rates {
+            pub fn get(&self, currency: &str) -> Option<f64> { // every quote
+                self.table.lock().unwrap().get(currency).copied()
+            }
+
+            fn refresh(&self) -> Result<(), FetchError> {
+                let next = fetch_rates()?; // nobody waits for this
+                *self.table.lock().unwrap() = next; // held for one assignment
+                Ok(())
+            }
+        }
+      roles: { request: [10, 12], cpu: [2, 2], block: [3, 3], trace: [3, 3], cause: [14, 18], look: [2, 2], wait: [3, 3], hold: [14, 16], rest: [3, 3], fix: [15, 16] }
+    again:
+      file: terminal
+      source: |
+        # offcputime-bpfcc -p 4711 30
+        # the stack Rates::get, waiting for the lock, is gone
+    cost:
+      before: { text: "8 in 100 quotes meet a refresh, up to 400 ms", value: 0.8 }
+      after: { text: "no quote waits for a fetch", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Kernel tools
+      note: 'There is no runtime to ask, so the views come from the kernel. `perf record` samples running threads. `offcputime` adds up the time that threads spend off the CPU. An async task that waits does not block a thread, so neither tool shows it. Use spans or `tokio-console` for tasks.'
+      seenIn: '`perf`, `cargo flamegraph`, `offcputime` from the BCC tools, and `tokio-console`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "Quotes are slow and the pods sit at 4% CPU. Start with the CPU profile and read its first lines. Over 30 seconds it collected about one second of samples. The service was hardly running, so its top function cannot explain the latency."
+    nodes: [request, cpu]
+    edges: [request>cpu]
+    role: look
+  - text: { go: "Next, the block profile. It adds up the time goroutines spent waiting on locks and channels. Rates.Get is at the top: quotes wait in Lock.", python: "Next, record with the idle threads included. Many request threads stand in Rates.get, waiting for the lock.", typescript: "Next, the spans. rates.get usually takes no time, and up to 400 ms while a refresh is running.", rust: "Next, the off-CPU view. The longest waits are in Rates::get, in the call to lock." }
+    nodes: [request, block]
+    edges: [request>block]
+    role: wait
+  - text: { go: "The waiter is known, and the holder is not. The mutex profile names the code that held the lock, at its Unlock. That is refresh.", python: "The waiter is known, and the holder is not. Dump all stacks during a slow moment. One thread is in refresh, inside fetch_rates, with the lock.", typescript: "The slow spans start with each refresh. refresh puts a pending promise in place of the finished table.", rust: "The waiter is known, and the holder is not. Search for the other places that take this lock. refresh holds it during the fetch." }
+    nodes: [block, cause]
+    edges: [block>cause]
+    role: hold
+  - text: { go: "Had both been empty, the trace would be next. It records every change of state, so waiting for the network or for a free CPU shows up as well.", python: "Had no thread been waiting for a lock, spans around the network calls would be next.", typescript: "Had the spans been short, late callbacks would be the next suspect. Event loop delay shows those.", rust: "Had the threads been waiting for the network, the same off-CPU view would show the read. For async tasks, use spans." }
+    nodes: [request, trace]
+    edges: [request>trace]
+    role: rest
+  - text: "The fix follows from the holder. Fetch first, then swap the table in. The refresh takes as long as before, and nobody waits for it."
+    nodes: [cause]
+    edges: []
+    role: fix
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "Requests take 600 ms and the service uses 3% of its CPU. A colleague shares a CPU profile in which JSON decoding is 55%. What does it tell you?"
+    options:
+      - text: Very little about the 600 ms. JSON is 55% of the small part in which the service was running.
+        correct: true
+        why: Right. The percentages are shares of the samples, and only running code is sampled. The requests are mostly waiting, so look at a view of waiting.
+      - text: JSON decoding causes about 330 of the 600 ms.
+        why: That would hold if the profile covered the whole request. It covers running time, which is a few percent of it.
+      - text: The profile must be wrong, since the CPU is idle.
+        why: It is right about what it measures. Idle time leaves no samples, and it does not show that in the percentages.
+  engineer:
+    question: "CPU use is low, and the block and mutex profiles are switched on and nearly empty. Requests are still slow. What do you open?"
+    options:
+      - text: An execution trace, to see waits for the network, system calls or a free CPU.
+        correct: true
+        why: Right. Block and mutex cover locks and channels. A goroutine reading from a database connection is in neither, and the trace shows it.
+      - text: The heap profile, since memory explains what CPU does not.
+        why: The heap profile shows which code allocated the live memory. It has no times in it.
+      - text: A longer CPU profile, to catch rare work.
+        why: More of the same view records more running time. The missing time is waiting.
+  deep:
+    question: "Right now every request hangs. The mutex profile, on since startup, shows nothing unusual. Why, and what helps?"
+    options:
+      - text: Contention is recorded when a lock is released, and this one never was. The goroutine profile shows who waits now, and where.
+        correct: true
+        why: Right. Block and mutex profiles add a wait once it is over. A snapshot of all goroutines contains the unfinished ones, with the stack of each.
+      - text: The sampling fraction is too high. With a fraction of 1 the lock would show up.
+        why: Even at 1, every record is made when a wait ends. A wait that never ends is never recorded.
+      - text: The mutex profile covers sync.RWMutex only, so a plain Mutex is missing.
+        why: It covers both.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: CPU profile
+      example: /debug/pprof/profile?seconds=30
+      job: Samples running goroutines 100 times per second of CPU time. Names hot functions.
+    - role: Block profile
+      example: /debug/pprof/block
+      job: Adds up finished waits on locks, channels, WaitGroup and Cond. Names the code that waited.
+    - role: Mutex profile
+      example: /debug/pprof/mutex
+      job: Adds up the waiting that each lock caused. Names the code that held it.
+    - role: Execution trace
+      example: "/debug/pprof/trace?seconds=5"
+      job: Records when each goroutine ran, waited and was ready. Shows order and network waits.
+    - role: Goroutine profile
+      example: "/debug/pprof/goroutine?debug=1"
+      job: A snapshot of every goroutine's stack. Shows what is stuck now.
+  useWhen:
+    - A service is slow or expensive and you do not know why yet.
+    - A release changed latency while CPU use stayed the same.
+    - You are about to optimise a function. Check first that it is in the request's time.
+  avoidWhen:
+    - The slow part is another service. Distributed tracing finds that sooner.
+    - You need the exact number of calls. Most profiles are samples, so use a counter.
+  tradeoffs:
+    - Profiles are cheap and hide the order of events. A trace has the order and produces far more data.
+    - Block and mutex profiles cost something per event. Sample them, and keep them on, or the incident will be over before you have data.
+    - A trace covers seconds. A rare problem needs a flight recorder, which keeps the last moments and saves them on demand.
+  lookalikes:
+    - name: Distributed tracing
+      how: Spans follow one request across services, where you put them. An execution trace covers one process and needs no spans.
+    - name: Metrics
+      how: They say that latency went up, and when. A profile says in which code.
+    - name: Benchmark
+      how: It measures a piece of code on its own. A profile measures the service under its real load.
+---
+
+## [concept] Running is not waiting
+
+**A slow request spends its time running or waiting. A CPU profile records the running. The waiting is in other views: block and mutex for locks and channels, the execution trace for everything.**
+
+So the first question is not which function is hot. It is whether the CPU was busy at all.
+
+<Depth level={2}>
+High CPU use and slow requests: open the CPU profile. Low CPU use and slow requests: the CPU profile is nearly empty, and its percentages describe the little that is there. Go on to the <Term id="go-block-profile">block profile</Term>, the <Term id="go-mutex-profile">mutex profile</Term> or the <Term id="go-execution-trace">execution trace</Term>.
+
+[Sampling profilers and flame graphs](/performance/sampling-and-flame-graphs/) covers how samples become a flame graph. This lesson is about choosing the view.
+</Depth>
+
+<Depth level={3}>
+The views differ in how they collect. The CPU profile samples on a timer, 100 times per second of CPU time. Block and mutex profiles are fed by the runtime when a wait ends, weighted by its length. The trace logs events as they happen. A goroutine profile is a snapshot.
+</Depth>
+
+## [problem] A table of exchange rates
+
+A quote service converts prices. The rates sit in a map behind a lock, and a background task replaces the map once an hour. Fetching new rates takes about 400 ms.
+
+The author holds the lock while refreshing, so that nobody reads a half-changed table. Once an hour a few quotes are slow, and nobody notices.
+
+<Depth level={2}>
+The team has one habit for slow services: take a CPU profile and improve the function at the top. It has worked before, because the services were short of CPU.
+</Depth>
+
+<Depth level={3}>
+A lock held during I/O turns a network delay into a delay for everyone who needs the lock. The wait has no CPU cost, so it does not show on a CPU graph either.
+</Depth>
+
+## [pain] Slow quotes, idle pods
+
+**Change request:** rates may be at most 5 seconds old, so refresh every 5 seconds.
+
+Now a refresh is running about 8% of the time. A quote that arrives during one waits for the rest of it, up to 400 ms. CPU use stays at 4%.
+
+<Depth level={2}>
+The CPU profile has JSON decoding at the top. Someone switches to a faster JSON library, ships it, and the slow quotes stay slow. The profile was right. JSON was the largest part of 14 ms, in a request of 400.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`go tool pprof` says so in its header: `Duration` is the length of the recording and `Total samples` the CPU time found in it, with the percentage. Far below 100% means that less than one core was busy on average. Read that line before the list.</Lang>
+<Lang only="python">`py-spy` leaves out threads that look idle unless you pass `--idle`. The default picture of this service is a few stacks of JSON code.</Lang>
+<Lang only="typescript">In a `.cpuprofile` the waiting appears as `(idle)`. Many viewers put it at the edge of the picture or leave it out.</Lang>
+<Lang only="rust">`perf record` with its default event samples running threads. Threads that wait in `lock` are asleep in a futex call and leave no samples.</Lang>
+</Depth>
+
+## [morph] One view becomes several
+
+Drag the slider. The single profile that was meant to show everything shrinks to its real size. Beside it appear the views that hold the waiting, and one of them leads to the cause.
+
+The code gains the switches for those views. The fix itself moves one line: fetch first, then take the lock.
+
+<Depth level={2}>
+<Lang only="go">Set the rates at startup. An incident is a bad time to redeploy a service with profiling enabled. The two settings are sampled, so choose them to suit the traffic, and measure what they cost you.</Lang>
+<Lang only="python">Nothing needs to change in the program. Make sure that `py-spy` is available where it runs, and that it is allowed to attach to the process.</Lang>
+<Lang only="typescript">Add the spans before you need them, around each call that can wait. A sampled share of requests is enough.</Lang>
+<Lang only="rust">Build with debug information and frame pointers, or the stacks are hard to read. The BCC tools need root.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`SetBlockProfileRate` takes nanoseconds: the profiler aims for one record per that much time blocked, so long waits are nearly always caught. `SetMutexProfileFraction(n)` records about one in n contended events. The two profiles overlap, since a wait for a mutex is in both, seen from opposite sides.</Lang>
+<Lang only="python">Waiting for the GIL is a further kind of waiting. `py-spy record --gil` keeps only the threads that hold it.</Lang>
+<Lang only="typescript">Spans rest on `AsyncLocalStorage` to find their parent across `await`. Context can be lost in libraries that queue callbacks themselves.</Lang>
+<Lang only="rust">`offcputime` measures from the moment a thread leaves the CPU until it runs again. That includes the time it was ready and had to wait for a CPU.</Lang>
+</Depth>
+
+## [walk] From symptom to cause
+
+The slow quote, looked at view by view. Step through what each one can say about it, and what it cannot.
+
+<Depth level={3}>
+<Lang only="go">A wait for the network may or may not be in the block profile. A goroutine that reads from a connection itself waits in the netpoller, which the block profile does not cover. `http.Client` calls do show up, because the calling goroutine waits in a `select` for the goroutine that reads the connection. To list waits by kind from a trace, run `go tool trace -pprof=net trace.out`, or `sync`, `syscall` and `sched`.</Lang>
+<Lang only="python">py-spy decides what is idle from outside the process, and it can be wrong in both directions.</Lang>
+<Lang only="typescript">A span measures the time from start to end, whatever happened in between. It does not say whether the call was waiting or the thread was busy with something else.</Lang>
+<Lang only="rust">Futures that wait are not on any thread's stack. That is why thread-based tools say little about an async service.</Lang>
+</Depth>
+
+## [again] Refresh every 5 seconds, unnoticed
+
+The fetch still takes 400 ms, twelve times a minute. The lock is held for one assignment. Quotes take 40 ms again, whether a refresh is running or not.
+
+<Depth level={2}>
+Look at the same view again after the fix, since that is the one that can prove it. The CPU profile looked fine before the fix, and it looks the same now.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Append `?seconds=30` to the block or mutex URL to get only what was added in those 30 seconds. Without it, both profiles count from the start of the process, and an old problem keeps its place at the top.</Lang>
+<Lang only="python">Compare two recordings of the same length under similar load. A share of samples means little without the total.</Lang>
+<Lang only="typescript">Compare the slowest spans, or a high percentile. The average hides a wait that 8 requests in 100 have.</Lang>
+<Lang only="rust">Compare two recordings of the same length under similar load. Idle worker threads are always in the off-CPU view, so filter for your request code.</Lang>
+</Depth>
+
+## [play] Match the view to the symptom
+
+Four incidents, four views. For each incident you see the CPU use and one slow request. Open a view, see which part of the request it recorded, and ship a fix.
+
+## [lens] Where waiting shows up
+
+Go's runtime schedules the goroutines, so it can report every wait. Python, Rust and Node lean on tools outside the program, or on spans that you add.
+
+<Depth level={2}>
+The routine is the same everywhere. Compare CPU time with latency. If they are close, profile the CPU. If they are far apart, find a tool that records waiting, and check which kinds it covers.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-profiling" />
+
+### Which view for which symptom
+
+| Symptom | Open | It leaves out |
+|---|---|---|
+| CPU is high | CPU profile | All waiting |
+| CPU is low, requests are slow | Block profile, then mutex | Network, sleep, system calls, waits that have not ended |
+| A lock is contended and you need the holder | Mutex profile | Channels |
+| Slow, and block and mutex are empty | Execution trace | Which function was hot |
+| Slow only now and then | Flight recorder, saved when a request is slow | Anything before its window |
+| Hangs right now | Goroutine profile | How long, unless you ask with `debug=2` |
+| Memory grows | Heap profile, `inuse_space` | Memory outside the Go heap |
+| The GC runs too often | Allocs profile, `alloc_space` | What is still in use |
