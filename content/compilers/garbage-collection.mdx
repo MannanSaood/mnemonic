@@ -1,0 +1,816 @@
+---
+title: "Garbage collection: mark-sweep and tri-colour marking"
+track: compilers
+group: Execution
+order: 24
+summary: A collector cannot know what a program still needs, so it keeps everything the roots can reach. That frees cycles without effort, and it lets one forgotten reference hold a whole graph.
+intent: Build a collector around the question it can answer, and use the same question to find out why finished data is still in memory.
+changeRequest: Link each customer back to their last order, so scripts can offer loyalty discounts.
+languages: [go, python, typescript, rust]
+glossary: [reachable-object, gc-root, mark-sweep-collector, reference-counting, retaining-path, collection-threshold, tricolor-marking, weak-reference]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [compilers/bytecode-and-stack-vm, compilers/hash-tables-and-interning]
+skills: [compilers, language-implementation]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: compilers-garbage-collection
+  scenarios:
+    - try: Answer the prediction, end the script, and collect.
+      notice: "All 6 objects are visited and nothing is freed. The script needs 4 MB, and 44 MB stay. The 1 KB log entry leads to the order, and the order leads to the rest."
+    - try: Remove entry.order and collect again.
+      notice: "One reference is gone, and the order, the customer and the invoice go together. The cycle between order and customer does not matter, because no root leads to it."
+    - try: Switch to Reference counting, end the script, and remove entry.order.
+      notice: "The count of the order drops from 3 to 1 and stops. The customer still refers to it. The 40 MB stay, and no root can reach them."
+    - try: Start again with Mark-sweep. Remove entry.order while the script is running, set Forget the stack to yes, and collect.
+      notice: "The local variable was the only path to the order. The collector did not look there, so it frees an object that the script is about to use."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 122, h: 48, title: script VM, sub: counts as it runs }
+      after:  { x: 8, y: 20, w: 122, h: 52, title: script VM, sub: allocates }
+    - id: context
+      kind: context
+      before: { x: 210, y: 14, w: 250, h: 246, title: heap, sub: a count in every object }
+      after:  { x: 430, y: 20, w: 122, h: 52, title: heap, sub: all objects }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 20, w: 132, h: 52, title: "" }
+      after:  { x: 214, y: 20, w: 132, h: 52, title: mark, sub: from the roots }
+    - id: customer
+      kind: concrete
+      before: { x: 224, y: 64, w: 222, h: 32, title: "customer: count 1" }
+      after:  { x: 8, y: 128, w: 122, h: 48, title: customer, sub: 2 KB }
+    - id: order
+      kind: concrete
+      before: { x: 224, y: 106, w: 222, h: 32, title: "order: count 0" }
+      after:  { x: 214, y: 128, w: 132, h: 48, title: order, sub: 3 KB }
+    - id: invoice
+      kind: concrete
+      before: { x: 224, y: 148, w: 222, h: 32, title: "invoice: count 1" }
+      after:  { x: 430, y: 128, w: 122, h: 48, title: invoice, sub: 40 MB }
+    - id: link
+      kind: concrete
+      appears: change
+      before: { x: 224, y: 206, w: 222, h: 32, title: "back link: order + 1" }
+      after:  { x: 106, y: 214, w: 132, h: 48, title: back link, sub: costs nothing }
+  edges:
+    - { from: client, to: strategy, label: roots }
+    - { from: strategy, to: context, label: visits }
+    - { from: order, to: customer }
+    - { from: order, to: invoice }
+    - { from: customer, to: link }
+    - { from: link, to: order }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: heap.go
+      source: |
+        // heap.go: every object counts the references to it
+        type Object struct {
+            refs   int
+            size   int
+            fields map[string]*Object
+        }
+
+        type Heap struct{ used int }
+
+        // Set stores a reference in a field and keeps both counts right.
+        func (h *Heap) Set(o *Object, field string, to *Object) {
+            if to != nil {
+                to.refs++
+            }
+            old := o.fields[field]
+            o.fields[field] = to
+            h.Release(old)
+        }
+
+        // Release drops one reference. The last one out frees the object.
+        func (h *Heap) Release(o *Object) {
+            if o == nil {
+                return
+            }
+            if o.refs--; o.refs > 0 {
+                return
+            }
+            h.used -= o.size
+            for _, child := range o.fields {
+                h.Release(child)
+            }
+        }
+
+        // an automation script, run once per order
+        const script = `
+        let customer = load(event.customer)
+        let order = { customer: customer, invoice: renderPdf(event) }
+        send(order.invoice)
+        `
+      roles: { context: [10, 32], strategy: [10, 18], sweep: [20, 32], client: [34, 39] }
+      change:
+        - { after: 37, add: ["customer.lastOrder = order          // for the loyalty rule"] }
+        - { after: 38, add: ["// the script ends. order still has 1 reference, from customer", "// customer still has 1, from order. 40 MB stay, for every order"] }
+    after:
+      file: heap.go
+      source: |
+        // heap.go: nobody counts. The collector asks what can still be reached
+        type Object struct {
+            marked bool
+            size   int
+            fields map[string]*Object
+        }
+
+        type Heap struct {
+            objects []*Object // everything that was ever allocated and not yet freed
+            used    int
+            next    int              // collect when used would pass this
+            roots   func() []*Object // the VM's stack, globals and open closures' variables
+        }
+
+        func (h *Heap) Alloc(size int) *Object {
+            if h.used+size > h.next {
+                h.Collect()
+            }
+            o := &Object{size: size, fields: map[string]*Object{}}
+            h.objects = append(h.objects, o)
+            h.used += size
+            return o
+        }
+
+        func (h *Heap) Collect() {
+            mark(h.roots())
+            h.sweep()
+            h.next = max(minHeap, 2*h.used) // more live data, fewer collections
+        }
+
+        // mark visits everything the roots lead to. A list of work replaces recursion.
+        func mark(work []*Object) {
+            for len(work) > 0 {
+                o := work[len(work)-1]
+                work = work[:len(work)-1]
+                if o == nil || o.marked {
+                    continue // a cycle ends here
+                }
+                o.marked = true
+                for _, child := range o.fields {
+                    work = append(work, child)
+                }
+            }
+        }
+
+        // sweep walks the whole heap and drops what was not marked.
+        func (h *Heap) sweep() {
+            var live []*Object
+            for _, o := range h.objects {
+                if o.marked {
+                    o.marked = false // ready for the next collection
+                    live = append(live, o)
+                } else {
+                    h.used -= o.size
+                }
+            }
+            h.objects = live
+        }
+      roles: { client: [15, 23], context: [25, 58], threshold: [25, 29], strategy: [31, 44], seen: [36, 39], sweep: [46, 58] }
+    again:
+      file: runtime.go
+      source: |
+        // runtime.go: customer and order point at each other, and no root points at them.
+        // Both are freed with the invoice. The back link costs nothing.
+
+        type Entry struct {
+            RunID string // an id, not the order
+            Took  int
+        }
+
+        // Finished writes to a global list, and a global is a root.
+        func (vm *VM) Finished(run *Run) {
+            vm.recent = append(vm.recent, Entry{RunID: run.ID, Took: run.Took})
+        }
+
+        // With a field Order *Object here, reachable from the roots, one small entry would
+        // keep the order, its customer and the 40 MB invoice for as long as the list lives.
+    cost:
+      before: { text: "40 MB kept for every order", value: 0.95 }
+      after: { text: "live objects visited now and then", value: 0.25 }
+    lens:
+      need: 1
+      needLabel: "Built in"
+      note: "Go traces, so cycles need no care. A VM written in Go gets this for its own objects too, and the code above is what you would write if you managed the memory yourself. Leaks in Go are reachable data: a global map that is never cleaned, a goroutine that never ends, or a small slice that keeps the large array behind it."
+      seenIn: "`runtime/pprof` heap profiles show where live memory was allocated. The `weak` package, since Go 1.24, gives references that do not keep an object alive."
+
+  python:
+    before:
+      file: heap.py
+      source: |
+        # heap.py: every object counts the references to it
+        @dataclass(eq=False)
+        class Object:
+            size: int
+            refs: int = 1
+            fields: dict[str, Object | None] = field(default_factory=dict)
+
+        class Heap:
+            used = 0
+
+            def set(self, o: Object, name: str, to: Object | None) -> None:
+                """Stores a reference in a field and keeps both counts right."""
+                if to is not None:
+                    to.refs += 1
+                old = o.fields.get(name)
+                o.fields[name] = to
+                self.release(old)
+
+            def release(self, o: Object | None) -> None:
+                """Drops one reference. The last one out frees the object."""
+                if o is None:
+                    return
+                o.refs -= 1
+                if o.refs > 0:
+                    return
+                self.used -= o.size
+                for child in o.fields.values():
+                    self.release(child)
+
+        # an automation script, run once per order
+        SCRIPT = """
+        let customer = load(event.customer)
+        let order = { customer: customer, invoice: renderPdf(event) }
+        send(order.invoice)
+        """
+      roles: { context: [11, 28], strategy: [11, 17], sweep: [19, 28], client: [30, 35] }
+      change:
+        - { after: 33, add: ["customer.lastOrder = order          // for the loyalty rule"] }
+        - { after: 34, add: ["// the script ends. order still has 1 reference, from customer", "// customer still has 1, from order. 40 MB stay, for every order"] }
+    after:
+      file: heap.py
+      source: |
+        # heap.py: nobody counts. The collector asks what can still be reached
+        @dataclass(eq=False)
+        class Object:
+            size: int
+            marked: bool = False
+            fields: dict[str, Object | None] = field(default_factory=dict)
+
+        class Heap:
+            def __init__(self, roots: Callable[[], list[Object]]) -> None:
+                self.objects: list[Object] = []  # allocated and not yet freed
+                self.used = 0
+                self.next = MIN_HEAP  # collect when used would pass this
+                self.roots = roots  # the VM's stack, globals and closures' variables
+
+            def alloc(self, size: int) -> Object:
+                if self.used + size > self.next:
+                    self.collect()
+                o = Object(size)
+                self.objects.append(o)
+                self.used += size
+                return o
+
+            def collect(self) -> None:
+                mark(self.roots())
+                self.sweep()
+                self.next = max(MIN_HEAP, 2 * self.used)  # more live data, fewer collections
+
+            def sweep(self) -> None:
+                """Walks the whole heap and drops what was not marked."""
+                self.objects = [o for o in self.objects if o.marked]
+                self.used = sum(o.size for o in self.objects)
+                for o in self.objects:
+                    o.marked = False  # ready for the next collection
+
+        def mark(roots: list[Object]) -> None:
+            """Visits everything the roots lead to. A list of work replaces recursion."""
+            work = list(roots)
+            while work:
+                o = work.pop()
+                if o is None or o.marked:
+                    continue  # a cycle ends here
+                o.marked = True
+                work.extend(o.fields.values())
+      roles: { client: [15, 21], context: [23, 33], threshold: [23, 26], sweep: [28, 33], strategy: [35, 43], seen: [40, 42] }
+    again:
+      file: runtime.py
+      source: |
+        # runtime.py: customer and order point at each other, and no root points at them.
+        # Both are freed with the invoice. The back link costs nothing.
+
+        @dataclass(frozen=True)
+        class Entry:
+            run_id: str  # an id, not the order
+            took: int
+
+        RECENT: list[Entry] = []  # a global, so it is a root
+
+        def finished(run: Run) -> None:
+            RECENT.append(Entry(run.id, run.took))
+
+        # With a field order: Object here, reachable from the roots, one small entry would
+        # keep the order, its customer and the 40 MB invoice for as long as the list lives.
+    cost:
+      before: { text: "40 MB kept for every order", value: 0.95 }
+      after: { text: "live objects visited now and then", value: 0.25 }
+    lens:
+      need: 2
+      needLabel: "Counts, plus a tracer"
+      note: "CPython counts references, and frees most objects at once. It also has a collector that looks for cycles from time to time, because counting alone would keep them. So it pays for both and gets prompt freeing in return. A module-level list or an unbounded cache still keeps everything it refers to."
+      seenIn: "`gc.get_referrers(obj)` lists what refers to an object, which is one step back along the path. `weakref.WeakValueDictionary` is a cache that does not keep its values alive."
+
+  typescript:
+    before:
+      file: heap.ts
+      source: |
+        // heap.ts: every object counts the references to it
+        interface Obj {
+          refs: number;
+          size: number;
+          fields: Map<string, Obj>;
+        }
+
+        class Heap {
+          used = 0;
+
+          /** Stores a reference in a field and keeps both counts right. */
+          set(o: Obj, field: string, to: Obj) {
+            to.refs++;
+            const old = o.fields.get(field);
+            o.fields.set(field, to);
+            if (old) this.release(old);
+          }
+
+          /** Drops one reference. The last one out frees the object. */
+          release(o: Obj) {
+            if (--o.refs > 0) return;
+            this.used -= o.size;
+            for (const child of o.fields.values()) this.release(child);
+          }
+        }
+
+        // an automation script, run once per order
+        const script = `
+        let customer = load(event.customer)
+        let order = { customer: customer, invoice: renderPdf(event) }
+        send(order.invoice)
+        `;
+      roles: { context: [11, 24], strategy: [11, 17], sweep: [19, 24], client: [27, 32] }
+      change:
+        - { after: 30, add: ["customer.lastOrder = order          // for the loyalty rule"] }
+        - { after: 31, add: ["// the script ends. order still has 1 reference, from customer", "// customer still has 1, from order. 40 MB stay, for every order"] }
+    after:
+      file: heap.ts
+      source: |
+        // heap.ts: nobody counts. The collector asks what can still be reached
+        interface Obj {
+          marked: boolean;
+          size: number;
+          fields: Map<string, Obj>;
+        }
+
+        class Heap {
+          private objects: Obj[] = []; // allocated and not yet freed
+          used = 0;
+          private next = MIN_HEAP; // collect when used would pass this
+
+          /** roots returns the VM's stack, globals and closures' variables. */
+          constructor(private roots: () => Obj[]) {}
+
+          alloc(size: number): Obj {
+            if (this.used + size > this.next) this.collect();
+            const o: Obj = { marked: false, size, fields: new Map() };
+            this.objects.push(o);
+            this.used += size;
+            return o;
+          }
+
+          collect() {
+            mark(this.roots());
+            this.sweep();
+            this.next = Math.max(MIN_HEAP, 2 * this.used); // more live data, fewer collections
+          }
+
+          /** Walks the whole heap and drops what was not marked. */
+          private sweep() {
+            this.objects = this.objects.filter((o) => o.marked);
+            this.used = 0;
+            for (const o of this.objects) {
+              o.marked = false; // ready for the next collection
+              this.used += o.size;
+            }
+          }
+        }
+
+        /** Visits everything the roots lead to. A list of work replaces recursion. */
+        function mark(roots: Obj[]) {
+          const work = [...roots];
+          while (work.length > 0) {
+            const o = work.pop()!;
+            if (o.marked) continue; // a cycle ends here
+            o.marked = true;
+            for (const child of o.fields.values()) work.push(child);
+          }
+        }
+      roles: { client: [16, 22], context: [24, 38], threshold: [24, 28], sweep: [30, 38], strategy: [41, 50], seen: [46, 47] }
+    again:
+      file: runtime.ts
+      source: |
+        // runtime.ts: customer and order point at each other, and no root points at them.
+        // Both are freed with the invoice. The back link costs nothing.
+
+        interface Entry {
+          runId: string; // an id, not the order
+          took: number;
+        }
+
+        const recent: Entry[] = []; // a global, so it is a root
+
+        export function finished(run: Run) {
+          recent.push({ runId: run.id, took: run.took });
+        }
+
+        // With a field order: Obj here, reachable from the roots, one small entry would
+        // keep the order, its customer and the 40 MB invoice for as long as the list lives.
+    cost:
+      before: { text: "40 MB kept for every order", value: 0.95 }
+      after: { text: "live objects visited now and then", value: 0.25 }
+    lens:
+      need: 1
+      needLabel: "Built in"
+      note: "JavaScript engines trace, so cycles are fine. What stays is what something still refers to: a module-level array, a `Map` used as a cache, or an event listener that was never removed and whose closure holds a large object. A `WeakMap` ties extra data to an object without keeping that object alive."
+      seenIn: "A heap snapshot in Chrome DevTools has a Retainers section. It shows the path from the selected object back towards the roots."
+
+  rust:
+    before:
+      file: heap.rs
+      source: |
+        // heap.rs: every object counts the references to it
+        type Id = usize; // an object's place in the heap
+
+        pub struct Object {
+            refs: usize,
+            size: usize,
+            fields: HashMap<String, Id>,
+        }
+
+        pub struct Heap {
+            objects: Vec<Option<Object>>,
+            used: usize,
+        }
+
+        impl Heap {
+            /// Stores a reference in a field and keeps both counts right.
+            pub fn set(&mut self, id: Id, field: &str, to: Id) {
+                self.object(to).refs += 1;
+                let old = self.object(id).fields.insert(field.to_string(), to);
+                if let Some(old) = old {
+                    self.release(old);
+                }
+            }
+
+            /// Drops one reference. The last one out frees the object.
+            pub fn release(&mut self, id: Id) {
+                let object = self.object(id);
+                object.refs -= 1;
+                if object.refs > 0 {
+                    return;
+                }
+                if let Some(gone) = self.objects[id].take() {
+                    self.used -= gone.size;
+                    for child in gone.fields.into_values() {
+                        self.release(child);
+                    }
+                }
+            }
+
+            fn object(&mut self, id: Id) -> &mut Object {
+                self.objects[id].as_mut().expect("a counted object is alive")
+            }
+        }
+
+        // an automation script, run once per order
+        const SCRIPT: &str = "
+        let customer = load(event.customer)
+        let order = { customer: customer, invoice: renderPdf(event) }
+        send(order.invoice)
+        ";
+      roles: { context: [15, 43], strategy: [16, 23], sweep: [25, 38], client: [45, 50] }
+      change:
+        - { after: 48, add: ["customer.lastOrder = order          // for the loyalty rule"] }
+        - { after: 49, add: ["// the script ends. order still has 1 reference, from customer", "// customer still has 1, from order. 40 MB stay, for every order"] }
+    after:
+      file: heap.rs
+      source: |
+        // heap.rs: nobody counts. The collector asks what can still be reached
+        type Id = usize; // an object's place in the heap
+
+        pub struct Object {
+            marked: bool,
+            size: usize,
+            fields: HashMap<String, Id>,
+        }
+
+        pub struct Heap {
+            objects: Vec<Option<Object>>, // None is a free place
+            free: Vec<Id>,
+            used: usize,
+            next: usize, // collect when used would pass this
+        }
+
+        impl Heap {
+            /// roots: the VM's stack, globals and closures' variables.
+            pub fn alloc(&mut self, size: usize, roots: &[Id]) -> Id {
+                if self.used + size > self.next {
+                    self.collect(roots);
+                }
+                self.used += size;
+                let object = Some(Object { marked: false, size, fields: HashMap::new() });
+                if let Some(id) = self.free.pop() {
+                    self.objects[id] = object;
+                    return id;
+                }
+                self.objects.push(object);
+                self.objects.len() - 1
+            }
+
+            pub fn collect(&mut self, roots: &[Id]) {
+                self.mark(roots.to_vec());
+                self.sweep();
+                self.next = MIN_HEAP.max(2 * self.used); // more live data, fewer collections
+            }
+
+            /// Visits everything the roots lead to. A list of work replaces recursion.
+            fn mark(&mut self, mut work: Vec<Id>) {
+                while let Some(id) = work.pop() {
+                    let object = self.objects[id].as_mut().expect("reachable, so not freed");
+                    if object.marked {
+                        continue; // a cycle ends here
+                    }
+                    object.marked = true;
+                    work.extend(object.fields.values());
+                }
+            }
+
+            /// Walks the whole heap and frees what was not marked.
+            fn sweep(&mut self) {
+                for (id, place) in self.objects.iter_mut().enumerate() {
+                    match place {
+                        Some(object) if object.marked => object.marked = false,
+                        Some(object) => {
+                            self.used -= object.size;
+                            self.free.push(id);
+                            *place = None;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+      roles: { client: [18, 31], context: [33, 64], threshold: [33, 37], strategy: [39, 49], seen: [43, 46], sweep: [51, 64] }
+    again:
+      file: runtime.rs
+      source: |
+        // runtime.rs: customer and order point at each other, and no root points at them.
+        // Both are freed with the invoice. The back link costs nothing.
+
+        pub struct Entry {
+            run_id: String, // an id, not the order
+            took: u32,
+        }
+
+        impl Vm {
+            /// Writes to a global list, and a global is a root.
+            pub fn finished(&mut self, run: &Run) {
+                self.recent.push(Entry { run_id: run.id.clone(), took: run.took });
+            }
+        }
+
+        // With a field order: Id here, reported as a root, one small entry would keep
+        // the order, its customer and the 40 MB invoice for as long as the list lives.
+    cost:
+      before: { text: "40 MB kept for every order", value: 0.95 }
+      after: { text: "live objects visited now and then", value: 0.25 }
+    lens:
+      need: 2
+      needLabel: "Owners, and counts by choice"
+      note: "Most values have one owner and are freed when it goes out of scope, so there is nothing to find out at run time. `Rc` and `Arc` count references, and two of them that own each other are never freed. Make the back link a `Weak`. A VM for a language with cycles needs its own collector, and keeping objects in a `Vec` with indexes is a common way to write one in safe code."
+      seenIn: "`Rc::downgrade` makes the weak reference, and `upgrade` returns `None` once the object is gone."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "The script asks for memory. The heap would pass its limit, so the VM collects before it allocates. Nothing was done for memory until now, not even when references changed."
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: client
+  - text: "Marking starts from the roots, which are the references the VM holds itself: its stack, the global variables, and the variables of closures. They go on a list of work."
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: strategy
+  - text: "It takes an object from the list, marks it, and adds everything it refers to. The order leads to the customer and the invoice. The customer leads back to the order, which has its mark already, so the walk stops there."
+    nodes: [order, customer, invoice, link]
+    edges: [order>customer, order>invoice, customer>link, link>order]
+    role: seen
+  - text: "When the list is empty, everything that is reachable has a mark. The sweep walks the whole heap. It frees objects without a mark, and clears the mark on the others."
+    nodes: [context, strategy]
+    edges: [strategy>context]
+    role: sweep
+  - text: "The next limit is twice what was left. A program with much live data collects less often, so the cost of marking is spread over more allocation."
+    nodes: [context]
+    edges: [strategy>context]
+    role: threshold
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A program has finished with an object and will never use it again. A global list still refers to it. What does the garbage collector do?"
+    options:
+      - text: It frees the object, because the program no longer needs it.
+        why: "The collector cannot see that. The program could still read the object through the list, and the collector has to assume it might."
+      - text: It keeps the object, because it can be reached from a root.
+        correct: true
+        why: "Right. Reachable is the closest thing to needed that a collector can find out. It is on the safe side, and it keeps forgotten data."
+      - text: It frees the object once enough time has passed.
+        why: "Age says nothing about safety. An object that is read once a year still has to be there."
+  engineer:
+    question: "A service's memory grows by about 40 MB per job. Forcing a full mark-sweep collection does not bring it down. What do you look for?"
+    options:
+      - text: A cycle between the objects of a finished job.
+        why: "Mark-sweep frees cycles that no root can reach. Under reference counting alone, this would be the first thing to check."
+      - text: "The path of references from a root to one of the finished job's objects."
+        correct: true
+        why: "Right. If a full collection leaves them, they are reachable. A heap profiler shows the path, and the fix is to cut it at the reference that should not be there."
+      - text: A collection threshold that is too high.
+        why: "That delays collections. You forced one, and the memory stayed."
+  deep:
+    question: "Your VM's collector sometimes frees a string that a built-in function has just created and not stored yet. What is wrong?"
+    options:
+      - text: "The mark phase follows cycles and misses some objects."
+        why: "Marking visits everything the roots lead to, with or without cycles. The string was not on any path from a root."
+      - text: The string should have a higher reference count.
+        why: "This collector does not count. It asks for a path from a root, and there was none."
+      - text: "The only reference is in a local variable of the host language, which the collector does not treat as a root."
+        correct: true
+        why: "Right. The next allocation started a collection, and nothing the collector knows about led to the string. Push it on the VM's stack while the function works, so it is reachable."
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Roots
+      example: "stack, globals, closures"
+      job: The references a program can use without following another one. Marking starts here.
+    - role: Mark
+      example: "a list of work"
+      job: Visits every object the roots lead to. Its cost follows the live objects.
+    - role: Sweep
+      example: "over the whole heap"
+      job: Frees what has no mark, and resets the rest. Its cost follows everything allocated.
+    - role: Threshold
+      example: "2 x what is left"
+      job: Decides when to collect. A higher one uses more memory and less time.
+  useWhen:
+    - Programs in your language can build any graph of objects, with cycles.
+    - Writes to references are frequent, and you do not want to pay for each one.
+    - Users of the language should not have to think about who frees what.
+  avoidWhen:
+    - Every object must be freed at a known moment, for example to close a file. Use an explicit scope for that.
+    - All data of a job can be dropped together. An arena that is freed as a whole is simpler and faster.
+    - The language cannot build cycles. Counting is then complete and frees at once.
+  tradeoffs:
+    - Counting frees at once and spreads the cost over every reference that is written. It misses cycles.
+    - Mark-sweep handles any graph and does nothing between collections. It stops the program while it marks, unless you add more machinery.
+    - Both keep data that is reachable and forgotten. No collector can fix that for you.
+  lookalikes:
+    - name: Cache eviction
+      how: Drops data that could still be used, because it can be fetched again. A collector never drops anything that can be used.
+    - name: Scope end
+      how: A variable that goes out of scope removes one reference. The object may have others.
+    - name: Weak reference
+      how: Lets you point at an object without counting as a reason to keep it.
+---
+
+## [concept] Reachable stands in for needed
+
+**A garbage collector wants to free what the program no longer needs. It cannot know that, so it frees what the program can no longer reach.**
+
+The collector starts from the <Term id="gc-root">roots</Term>, such as local and global variables, and follows every reference. What it finds is <Term id="reachable-object">reachable</Term> and stays. The rest cannot be used any more, whatever the program does next, so it can go.
+
+The rule never frees something too early. It does keep things too long. If one global list refers to one small object, everything behind that object stays too.
+
+<Depth level={2}>
+<Term id="mark-sweep-collector">Mark-sweep</Term> applies the rule directly. <Term id="reference-counting">Reference counting</Term> asks a cheaper question, whether anything refers to this object. The two agree until a group of objects refer to each other. Then every count is above zero, and nothing outside the group leads in.
+</Depth>
+
+<Depth level={3}>
+Whether an object will be used again depends on what the program will do, and no general procedure can decide that in advance. Compilers do a little better for local variables. A collector that knows a local is never read again can stop treating it as a root before its scope ends.
+</Depth>
+
+## [problem] A heap where everybody counts
+
+An automation service runs a customer's script for every order. The scripts create objects, so the VM has to free them. It keeps a count in each object. Storing a reference adds one, dropping it takes one away, and at zero the object is freed together with what only it referred to.
+
+The script loads a customer, builds an order with a 40 MB invoice, and sends it. When it ends, the order's count reaches zero and all of it is gone at once.
+
+<Depth level={2}>
+Prompt freeing is the strength of this design. Memory use is steady, and there is no pause to explain. The cost is in `Set`, which touches two objects for every reference that is written.
+</Depth>
+
+<Depth level={3}>
+Freeing can still cause a pause. Dropping the last reference to a long list frees its elements one after another, and with a recursive `Release` a long enough chain can overflow the stack. If objects are shared between threads, each change of a count has to be atomic too.
+</Depth>
+
+## [pain] The order knows the customer, and the customer knows the order
+
+**Change request:** link each customer back to their last order, so scripts can offer loyalty discounts.
+
+One line in the script sets `customer.lastOrder`. When the script ends, the order still has a count of 1, from the customer. The customer has a count of 1, from the order. Neither will ever reach zero, and no variable leads to either of them.
+
+Each order now costs 40 MB for good. The service is restarted twice a day.
+
+<Depth level={2}>
+You can ask script authors to clear the link before the script ends. They will forget, and it is not their job. A language that lets people build cycles has to be able to free them.
+</Depth>
+
+<Depth level={3}>
+The counts are correct. Counting looks at one object at a time, and "is this in use" is a question about the whole graph. A system that counts either forbids cycles, asks for weak links, or runs a tracer now and then to find them.
+</Depth>
+
+## [morph] Stop counting, and look when it matters
+
+Drag the slider. The counts disappear from the objects, and so does the work on every write. A collector takes their place. It runs when the heap has grown enough, marks what the roots lead to, and sweeps up the rest.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The heap now needs a list of all objects, because the sweep has to find the ones that nothing leads to. The VM has to be able to name its roots. That is the part to get right. A forgotten root means that a live object is freed, and the error shows up later, somewhere else.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`mark` uses a slice as its list of work, so a long chain of objects cannot overflow the stack. The `roots` function builds a new slice each time, because `mark` changes the one it gets.</Lang>
+<Lang only="python">`eq=False` on the dataclass matters. Without it, comparing two objects would compare their fields, and a cycle would end in a `RecursionError`. The host's own collector frees the Python objects once the list no longer holds them.</Lang>
+<Lang only="typescript">`sweep` builds a new array and lets the engine free the old objects. If you manage raw memory, for example in a `WebAssembly.Memory`, this is where a block goes back on a free list.</Lang>
+<Lang only="rust">Objects refer to each other by index, so cycles need no `Rc` and the borrow checker has nothing to object to. The price is that an index can go stale. `expect` in `mark` catches a root that points at a freed place, as long as the place has not been reused.</Lang>
+</Depth>
+
+## [walk] One collection
+
+The script has ended, and the next one asks for memory. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The usual names for the three states are colours. White objects have no mark, grey ones are on the list of work, and black ones have been looked into. This is <Term id="tricolor-marking">tri-colour marking</Term>. While the program is stopped, the colours are only words. They matter when the program runs during marking, because it can then hide a white object behind a black one. The Garbage collection lesson in the Go internals track shows how a write barrier prevents that.
+</Depth>
+
+## [again] The back link, the second time
+
+The same script with the same link. When it ends, no root leads to the customer or the order. The next collection never visits them, and the sweep frees both, together with the invoice.
+
+Now look at the code that is added. The service keeps a list of recent runs, and the list is global. An entry holds the run's id. If it held the order instead, every entry would keep 40 MB, and the collector would be right to keep it.
+
+<Depth level={2}>
+This kind of leak looks the same in every language with a collector. Find the <Term id="retaining-path">retaining path</Term> with a heap profiler, from a root to an object that should be gone. Then cut it at the reference that has no reason to exist. Store an id or a copy of the two fields you need, put a limit on the list, or use a <Term id="weak-reference">weak reference</Term>.
+</Depth>
+
+<Depth level={3}>
+The factor in the <Term id="collection-threshold">threshold</Term> trades memory for time. With a factor of 2, the heap can grow to about twice the live data before a collection. Marking then costs a roughly constant amount per allocated byte, however large the heap is.
+</Depth>
+
+## [play] Find the reference that holds everything
+
+End the script and collect. Then remove one reference and collect again. Try the same with reference counting, and see where it stops.
+
+## [lens] Who does this for you
+
+Go and JavaScript trace. Python counts, and traces to find cycles. Rust decides most of it at compile time. In all of them, data that is reachable and forgotten stays.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={3}>
+Production collectors change the two passes to suit the way programs behave. Many copy the objects that survive to a new place, so free memory is in one piece. Many look at young objects more often than old ones, since most objects are dropped soon after they are made. The question they ask is still the same one.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="compilers-garbage-collection" />
+
+### Counting and marking, side by side
+
+| | Reference counting | Mark-sweep |
+|---|---|---|
+| Asks | Does anything refer to this object? | Do the roots lead to this object? |
+| Works | At every write of a reference | When the heap has grown enough |
+| Frees | At once | At the next collection |
+| A cycle nobody can reach | Stays | Is freed |
+| Forgotten, still in a global list | Stays | Stays |
+| Must be told | Every write | Every root |
