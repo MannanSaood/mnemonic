@@ -1,0 +1,539 @@
+---
+title: Physical clocks and skew
+track: distributed-systems
+group: Time and order
+order: 6
+summary: Every machine's wall clock drifts, and corrections make it jump. Measure durations with a monotonic clock, and never decide which of two machines wrote last by comparing their timestamps.
+intent: Use a wall clock only to tell people the time. Use a monotonic clock for durations and a version number for order.
+changeRequest: A customer switched SMS off and still gets texts. The newest change must win.
+languages: [go, python, typescript, rust]
+glossary: [wall-clock, monotonic-clock, clock-skew, clock-drift, clock-step-and-slew, optimistic-version-check]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/why-distributed-is-hard]
+skills: [clocks]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: distributed-systems-physical-clocks-and-skew
+  scenarios:
+    - try: "Press Save SMS on at server A, then Save SMS off at server B."
+      notice: "Server A's clock is 1.5 s ahead, so the newer save has the lower timestamp. The timestamp store drops it and reports success."
+    - try: "Press Reset, then Sync both clocks, then Run 1 hour without sync. Make the same two saves."
+      notice: "Perfect clocks are 1.44 s apart after an hour of worst-case drift. The newer save is lost again."
+    - try: "Press Reset. Tick the box that corrects the clock in the middle of the next save, and save at server A."
+      notice: "The wall clock says the save took -1380 ms. The monotonic clock says 120 ms, which is what it took."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 92, h: 48, title: Browser, sub: sms on · off }
+      after:  { x: 12, y: 111, w: 92, h: 48, title: Browser, sub: sends version }
+    - id: context
+      kind: context
+      before: { x: 124, y: 18, w: 262, h: 236, title: Save handler, sub: "one clock for order and timing" }
+      after:  { x: 174, y: 111, w: 106, h: 48, title: Handler, sub: on A and B }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 296, y: 18, w: 112, h: 52, title: "" }
+      after:  { x: 296, y: 18, w: 112, h: 52, title: Version, sub: "still 7? then 8" }
+    - id: db
+      kind: concrete
+      before: { x: 428, y: 20, w: 120, h: 48, title: Prefs table, sub: updated_at }
+      after:  { x: 428, y: 20, w: 120, h: 48, title: Prefs table, sub: counts versions }
+    - id: mono
+      kind: concrete
+      appears: after
+      before: { x: 428, y: 111, w: 120, h: 48, title: Monotonic, sub: durations }
+      after:  { x: 428, y: 111, w: 120, h: 48, title: Monotonic, sub: durations }
+    - id: wall
+      kind: concrete
+      before: { x: 428, y: 202, w: 120, h: 48, title: Wall clock, sub: order · timing }
+      after:  { x: 428, y: 202, w: 120, h: 48, title: Wall clock, sub: display only }
+  edges:
+    - { from: client, to: context, label: save }
+    - { from: context, to: strategy }
+    - { from: strategy, to: db }
+    - { from: context, to: mono, label: time }
+    - { from: context, to: wall }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: prefs.go
+      source: |
+        // prefs.go: runs on two servers behind a load balancer
+        func (h *Handler) SaveSMS(w http.ResponseWriter, r *http.Request) {
+            now := time.Now().UnixMilli()
+            _, err := h.db.ExecContext(r.Context(),
+                `UPDATE prefs SET sms = $1, updated_at = $2
+                 WHERE user_id = $3`,
+                r.FormValue("sms") == "on", now, userID(r))
+            if err != nil {
+                http.Error(w, "could not save", http.StatusInternalServerError)
+                return
+            }
+            h.latencyMS.Observe(float64(time.Now().UnixMilli() - now))
+            w.WriteHeader(http.StatusNoContent)
+        }
+      roles: { context: [2, 14], wall: [3, 12], db: [4, 7], client: [7, 7] }
+      change:
+        - { line: 6, replace: "         WHERE user_id = $3 AND updated_at < $2`, // newest wins" }
+    after:
+      file: prefs.go
+      source: |
+        // prefs.go: the row counts its own versions; the clock only measures
+        func (h *Handler) SaveSMS(w http.ResponseWriter, r *http.Request) {
+            start := time.Now() // carries a monotonic reading
+            defer func() { h.latency.Observe(time.Since(start).Seconds()) }()
+
+            seen, err := strconv.ParseInt(r.FormValue("version"), 10, 64)
+            if err != nil {
+                http.Error(w, "version required", http.StatusBadRequest)
+                return
+            }
+            res, err := h.db.ExecContext(r.Context(),
+                `UPDATE prefs SET sms = $1, version = version + 1, updated_at = now()
+                 WHERE user_id = $2 AND version = $3`,
+                r.FormValue("sms") == "on", userID(r), seen)
+            if err != nil {
+                http.Error(w, "could not save", http.StatusInternalServerError)
+                return
+            }
+            if n, err := res.RowsAffected(); err != nil || n == 0 {
+                http.Error(w, "settings changed elsewhere, reload", http.StatusConflict)
+                return
+            }
+            w.WriteHeader(http.StatusNoContent)
+        }
+      roles: { context: [2, 24], mono: [3, 4], timing: [3, 4], client: [6, 6], read: [6, 6], strategy: [11, 22], db: [11, 14], check: [11, 14], wall: [12, 12], refuse: [19, 22] }
+    again:
+      file: mobile.go
+      source: |
+        // mobile.go: the app sends only the switch, so the server reads the version and retries
+        func (s *Store) SetSMS(ctx context.Context, uid int64, on bool) error {
+            deadline := time.Now().Add(2 * time.Second) // Add keeps the monotonic reading
+            for time.Now().Before(deadline) {
+                version, err := s.Version(ctx, uid)
+                if err != nil {
+                    return err
+                }
+                ok, err := s.UpdateSMS(ctx, uid, on, version)
+                if err != nil || ok {
+                    return err
+                }
+            }
+            return ErrBusy
+        }
+    cost:
+      before: { text: "newer saves dropped whenever skew exceeds the gap · no error", value: 0.85 }
+      after: { text: "0 silent drops · a stale page gets a 409", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Built in
+      note: '`time.Now()` holds both a wall and a monotonic reading, and `Sub`, `Since` and `Before` use the monotonic one when both sides have it. You lose it by converting: `UnixMilli()`, `Round(0)`, `UTC()`, or a trip through JSON leaves only the wall reading. The before code lost it with `UnixMilli()`.'
+      seenIn: '`time.Since(start)` in almost every Go latency metric. `context.WithTimeout`, whose deadline comes from `time.Now().Add`.'
+
+  python:
+    before:
+      file: prefs.py
+      source: |
+        # prefs.py: runs on two servers behind a load balancer
+        @app.post("/prefs/sms")
+        def save_sms():
+            now = time.time()
+            with pool.connection() as conn:
+                conn.execute(
+                    """UPDATE prefs SET sms = %(sms)s, updated_at = %(now)s
+                       WHERE user_id = %(uid)s""",
+                    {"sms": request.form["sms"] == "on", "now": now, "uid": current_user_id()},
+                )
+            LATENCY.observe(time.time() - now)
+            return "", 204
+      roles: { context: [2, 12], wall: [4, 11], db: [5, 10], client: [9, 9] }
+      change:
+        - { line: 8, replace: '               WHERE user_id = %(uid)s AND updated_at < %(now)s""",  # newest wins' }
+    after:
+      file: prefs.py
+      source: |
+        # prefs.py: the row counts its own versions; the clock only measures
+        @app.post("/prefs/sms")
+        def save_sms():
+            start = time.monotonic()
+            try:
+                with pool.connection() as conn:
+                    cur = conn.execute(
+                        """UPDATE prefs
+                           SET sms = %(sms)s, version = version + 1, updated_at = now()
+                           WHERE user_id = %(uid)s AND version = %(seen)s""",
+                        {
+                            "sms": request.form["sms"] == "on",
+                            "uid": current_user_id(),
+                            "seen": int(request.form["version"]),
+                        },
+                    )
+                if cur.rowcount == 0:
+                    return "settings changed elsewhere, reload", 409
+                return "", 204
+            finally:
+                LATENCY.observe(time.monotonic() - start)
+      roles: { context: [2, 21], mono: [4, 21], timing: [4, 4], db: [6, 16], strategy: [7, 18], check: [7, 16], wall: [9, 9], client: [14, 14], read: [14, 14], refuse: [17, 18] }
+    again:
+      file: mobile.py
+      source: |
+        # mobile.py: the app sends only the switch, so the server reads the version and retries
+        def set_sms(uid: int, on: bool) -> None:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                version = store.version(uid)
+                if store.update_sms(uid, on, version):
+                    return
+            raise Busy(uid)
+    cost:
+      before: { text: "newer saves dropped whenever skew exceeds the gap · no error", value: 0.85 }
+      after: { text: "0 silent drops · a stale page gets a 409", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Built in
+      note: '`time.time()` and `datetime.now()` read the wall clock. `time.monotonic()` and `time.perf_counter()` cannot go backwards, and only the difference of two readings means anything. The types do not help here: all of them except `datetime` return a plain `float`, so nothing stops you subtracting one kind from the other.'
+      seenIn: '`time.perf_counter()` in `timeit`. `asyncio`''s `loop.time()`, which is a monotonic clock.'
+
+  typescript:
+    before:
+      file: prefs.ts
+      source: |
+        // prefs.ts: runs on two servers behind a load balancer
+        app.post("/prefs/sms", async (req, res) => {
+          const now = Date.now();
+          await pool.query(
+            `UPDATE prefs SET sms = $1, updated_at = $2
+             WHERE user_id = $3`,
+            [req.body.sms === "on", now, req.user.id],
+          );
+          latencyMs.observe(Date.now() - now);
+          res.sendStatus(204);
+        });
+      roles: { context: [2, 11], wall: [3, 9], db: [4, 8], client: [7, 7] }
+      change:
+        - { line: 6, replace: "     WHERE user_id = $3 AND updated_at < $2`, // newest wins" }
+    after:
+      file: prefs.ts
+      source: |
+        // prefs.ts: the row counts its own versions; the clock only measures
+        app.post("/prefs/sms", async (req, res) => {
+          const start = performance.now(); // monotonic
+          try {
+            const result = await pool.query(
+              `UPDATE prefs SET sms = $1, version = version + 1, updated_at = now()
+               WHERE user_id = $2 AND version = $3`,
+              [req.body.sms === "on", req.user.id, req.body.version],
+            );
+            if (result.rowCount === 0) {
+              res.status(409).send("settings changed elsewhere, reload");
+              return;
+            }
+            res.sendStatus(204);
+          } finally {
+            latencyMs.observe(performance.now() - start);
+          }
+        });
+      roles: { context: [2, 18], mono: [3, 16], timing: [3, 3], strategy: [5, 13], db: [5, 9], check: [5, 9], wall: [6, 6], client: [8, 8], read: [8, 8], refuse: [10, 13] }
+    again:
+      file: mobile.ts
+      source: |
+        // mobile.ts: the app sends only the switch, so the server reads the version and retries
+        export async function setSms(uid: number, on: boolean): Promise<void> {
+          const deadline = performance.now() + 2_000;
+          while (performance.now() < deadline) {
+            const version = await store.version(uid);
+            if (await store.updateSms(uid, on, version)) return;
+          }
+          throw new BusyError(uid);
+        }
+    cost:
+      before: { text: "newer saves dropped whenever skew exceeds the gap · no error", value: 0.85 }
+      after: { text: "0 silent drops · a stale page gets a 409", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Built in
+      note: '`Date.now()` reads the wall clock. `performance.now()` counts milliseconds from a fixed origin, never decreases, and is a global in Node.js as well as in browsers. Both return `number`, so the compiler will not catch a mix-up. `process.hrtime.bigint()` is the Node.js alternative in nanoseconds.'
+      seenIn: '`performance.now()` and `performance.measure()` in browsers and Node.js.'
+
+  rust:
+    before:
+      file: prefs.rs
+      source: |
+        // prefs.rs: runs on two servers behind a load balancer
+        async fn save_sms(State(app): State<App>, user: User, Form(f): Form<SmsForm>) -> Result<StatusCode, AppError> {
+            let now = unix_millis(SystemTime::now());
+            sqlx::query(
+                "UPDATE prefs SET sms = $1, updated_at = $2 \
+                 WHERE user_id = $3",
+            )
+            .bind(f.sms == "on")
+            .bind(now)
+            .bind(user.id)
+            .execute(&app.db)
+            .await?;
+            app.latency_ms.observe((unix_millis(SystemTime::now()) - now) as f64);
+            Ok(StatusCode::NO_CONTENT)
+        }
+      roles: { context: [2, 15], wall: [3, 13], db: [4, 12], client: [8, 8] }
+      change:
+        - { line: 6, replace: "         WHERE user_id = $3 AND updated_at < $2\", // newest wins" }
+    after:
+      file: prefs.rs
+      source: |
+        // prefs.rs: the row counts its own versions; the clock only measures
+        async fn save_sms(State(app): State<App>, user: User, Form(f): Form<SmsForm>) -> Result<StatusCode, AppError> {
+            let start = Instant::now(); // monotonic
+            let result = sqlx::query(
+                "UPDATE prefs SET sms = $1, version = version + 1, updated_at = now() \
+                 WHERE user_id = $2 AND version = $3",
+            )
+            .bind(f.sms == "on")
+            .bind(user.id)
+            .bind(f.version)
+            .execute(&app.db)
+            .await;
+            app.latency.observe(start.elapsed().as_secs_f64());
+
+            if result?.rows_affected() == 0 {
+                return Ok(StatusCode::CONFLICT); // changed elsewhere: reload
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
+      roles: { context: [2, 19], mono: [3, 13], timing: [3, 3], strategy: [4, 17], db: [4, 12], check: [4, 12], wall: [5, 5], client: [10, 10], read: [10, 10], refuse: [15, 17] }
+    again:
+      file: mobile.rs
+      source: |
+        // mobile.rs: the app sends only the switch, so the server reads the version and retries
+        pub async fn set_sms(store: &Store, uid: i64, on: bool) -> Result<(), PrefsError> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let version = store.version(uid).await?;
+                if store.update_sms(uid, on, version).await? {
+                    return Ok(());
+                }
+            }
+            Err(PrefsError::Busy)
+        }
+    cost:
+      before: { text: "newer saves dropped whenever skew exceeds the gap · no error", value: 0.85 }
+      after: { text: "0 silent drops · a stale page gets a 409", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Built in
+      note: 'The two clocks are two types. `Instant` is monotonic and opaque: you cannot print it as a date or send it to another machine. `SystemTime` is the wall clock, and `duration_since` on it returns a `Result`, because the earlier time may turn out to be later. The type system asks you the question this lesson is about.'
+      seenIn: '`std::time::Instant::elapsed`. `tokio::time::timeout` and `tokio::time::Instant`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The page was rendered from version 7 of the row. The save sends that number back, along with the new setting.
+    nodes: [client, context]
+    edges: [client>context]
+    role: read
+  - text: The handler takes a reading of the monotonic clock. It will take a second one at the end. A correction to the wall clock in between changes neither.
+    nodes: [context, mono]
+    edges: [context>mono]
+    role: timing
+  - text: The database updates the row only if it is still at version 7, and makes it 8 in the same statement. One row lock decides the order, so no two servers' clocks are compared.
+    nodes: [strategy, db]
+    edges: [context>strategy, strategy>db]
+    role: check
+  - text: If another server got there first, the row is already at 8 and nothing matches. The handler answers 409, and the user sees the newer setting before trying again.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: refuse
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A dashboard reports that one payment call took -800 ms. What is the most likely cause?
+    options:
+      - text: The duration was measured with the wall clock, and the clock was set back during the call.
+        correct: true
+        why: Right. Time sync corrected the clock between the two readings. Two monotonic readings can never give a negative difference.
+      - text: The payment provider answered before the request was sent.
+        why: Nothing can answer a request it has not received. The measurement is wrong, not the order of events.
+      - text: The server and the provider have different time zones.
+        why: Both readings were taken on one server, so a time zone cancels out. What changed is the clock itself, between the two readings.
+  engineer:
+    question: Two servers write the same record and the highest timestamp wins. Server A's clock is 200 ms ahead. B writes 50 ms after A. What is stored?
+    options:
+      - text: A's write, and B is told that its write succeeded.
+        correct: true
+        why: Right. A's stamp is 150 ms higher than B's even though B wrote later. The rule drops B's write as old, with no error.
+      - text: B's write, because it reached the database last.
+        why: Arrival order is what a plain overwrite would use. Under this rule only the stamps count, and B's stamp is lower.
+      - text: Neither. The database reports a conflict.
+        why: A timestamp comparison always finds a winner, so there is never a conflict to report. A version check is what reports one.
+  deep:
+    question: Why does Spanner make a transaction wait before its commit becomes visible, although its clocks are synchronised with GPS and atomic clocks?
+    options:
+      - text: Its clocks still have a known error bound, and waiting it out makes sure the commit timestamp is in the past everywhere.
+        correct: true
+        why: Right. TrueTime returns an interval that contains the true time. Once the whole interval has passed the timestamp, no machine can later pick a lower one for a transaction that starts afterwards.
+      - text: Atomic clocks go backwards after a leap second.
+        why: The wait has nothing to do with a clock going backwards. It covers the uncertainty that remains between synchronisations.
+      - text: The wait gives all replicas time to apply the write.
+        why: Replicas agree through Paxos. The commit wait is about the timestamp being safely in the past.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Wall clock
+      example: { go: "time.Now().UnixMilli()", python: "time.time()", typescript: "Date.now()", rust: "SystemTime::now()" }
+      job: Tells the date and time to people. It can jump, and it differs between machines.
+    - role: Monotonic clock
+      example: { go: "time.Since(start)", python: "time.monotonic()", typescript: "performance.now()", rust: "Instant::now()" }
+      job: Measures durations, timeouts and deadlines on one machine.
+    - role: Version
+      example: the version column
+      job: Orders writes to one record. The database increments it inside the update.
+  useWhen:
+    - Use a monotonic clock for every latency metric, timeout, deadline, retry delay and cache age inside one process.
+    - Use a version, a sequence or a log position when you must know which of two writes came last.
+    - Use the wall clock for display, for reports by day, and for expiry dates measured in hours or more.
+  avoidWhen:
+    - Never send a monotonic reading to another machine or store it across a restart. It has no meaning there.
+    - Do not use timestamps from two machines to break a tie if losing one of the writes matters.
+  tradeoffs:
+    - A version check turns a silent loss into a conflict that someone has to handle.
+    - It needs one place that holds the current version. Several leaders need version vectors instead.
+    - Last write wins by timestamp needs no coordination. It fits data where losing a write is harmless, such as a cache entry.
+  lookalikes:
+    - name: Lamport clock
+      how: A counter carried on messages. It orders events across servers with no shared database, and it does not measure time.
+    - name: TrueTime
+      how: A wall clock that returns an interval with a guaranteed error bound, so software can wait until an order is certain.
+    - name: Hybrid logical clock
+      how: Wall time joined with a counter. It stays close to real time and never contradicts cause and effect.
+---
+
+## [concept] Physical clocks and skew
+
+**Every machine's wall clock drifts, and corrections make it jump. Measure durations with a monotonic clock, and never decide which of two machines wrote last by comparing their timestamps.**
+
+A server has two kinds of clock. The <Term id="wall-clock">wall clock</Term> tells the date and time, and something outside keeps correcting it. The <Term id="monotonic-clock">monotonic clock</Term> only counts forward. Mixing them up gives you negative durations. Trusting two servers' wall clocks to agree makes you lose writes.
+
+<Depth level={2}>
+A quartz clock runs slightly fast or slow. That is <Term id="clock-drift">drift</Term>, and it depends on the part and its temperature. Time sync (NTP) compares the machine with a better clock now and then and corrects it. It either <Term id="clock-step-and-slew">steps</Term> the clock, so the time jumps, or slews it, so the clock runs fast or slow until the error is gone. The difference left between two machines is <Term id="clock-skew">skew</Term>. Good sync makes it small. Nothing makes it zero.
+</Depth>
+
+<Depth level={3}>
+The rules differ by daemon. The classic `ntpd` slews an error below 128 ms, at up to 500 parts per million, and steps a larger one that persists. `chronyd` slews by default and steps only as far as its `makestep` directive allows. On Linux, `CLOCK_REALTIME` shows steps. `CLOCK_MONOTONIC` never jumps when the time is set, but slewing does change its rate, so a monotonic second can be very slightly long or short.
+</Depth>
+
+## [problem] One clock reading for everything
+
+A service stores notification settings. It runs on two servers behind a load balancer, with one database. The save handler reads the clock once, writes it to `updated_at`, and uses it again to report how long the save took. It is tidy, and all tests pass, because the tests run on one machine for a few milliseconds.
+
+Read it once. The same number is used as a time of day, as a start time, and soon as a way to order writes.
+
+<Depth level={2}>
+Only the first use is safe. As a start time, it breaks when the clock is corrected during the call. As an order, it breaks when the two servers' clocks differ by more than the time between two writes.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`time.Now()` includes a monotonic reading, but `UnixMilli()` returns a plain integer from the wall reading. The conversion is what makes the later subtraction unsafe.</Lang>
+<Lang only="python">The documentation of `time.time()` says it can return a lower value than an earlier call if the system clock was set back in between.</Lang>
+<Lang only="typescript">`Date.now()` depends on the system clock, so any correction to that clock shows up between two calls.</Lang>
+<Lang only="rust">`SystemTime` would have warned you: its `duration_since` returns a `Result`. Converting both readings to integers first throws that warning away.</Lang>
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** a customer switched SMS off and still gets texts. The newest change must win.
+
+The logs show how it happened. The customer switched SMS on, and that request stalled on server A. They switched it off, and server B saved it at once. Then the stalled request finished and overwrote the newer setting. The obvious fix is the marked line. Only overwrite a row whose timestamp is older.
+
+The complaints change, and they do not stop. Now some customers switch SMS off, see "saved", and nothing is stored.
+
+<Depth level={2}>
+Server A's clock is 1.5 s ahead. Any save through A within the last 1.5 s has a higher timestamp than a save through B right now. So B's save matches no row, the database reports success with 0 rows changed, and the handler never looks. The fix traded a rare stall for a loss that happens whenever two saves are closer together than the skew.
+</Depth>
+
+<Depth level={3}>
+This rule is called last write wins, and whole databases use it. Cassandra resolves two versions of a cell by timestamp. Jepsen's 2020 report on Scylla, which follows the same design, saw inserts into sets and maps disappear with clocks only one second apart. If one clock runs far ahead for a while, its writes keep winning until real time catches up with their stamps.
+</Depth>
+
+## [morph] Give each job its own tool
+
+Drag the slider. The handler's single clock splits into three things.
+
+Durations come from the monotonic clock. Order comes from a <Term id="optimistic-version-check">version</Term> that the database increments. The wall clock keeps one job, filling in `updated_at` for people to read.
+
+<Depth level={2}>
+The page carries the version it was rendered from. The update applies only if the row still has that version. The stalled request from the change request now arrives with an old version and changes nothing, however its server's clock is set. The check and the increment are one statement, so two servers cannot both pass it.
+</Depth>
+
+<Depth level={3}>
+Moving `now()` into SQL would also have helped, because a single database server has a single clock. It would still be a wall clock. It can step back, and after a failover the new primary has a different one. A counter in the row moves with the data and has neither problem.
+</Depth>
+
+## [walk] Follow one save
+
+One save through server B, whose clock is 1.5 s behind server A's. Use the numbered buttons.
+
+<Depth level={2}>
+Nothing in this path compares two clocks. The skew is still there, and it no longer decides anything.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">On Linux, Go's monotonic reading stops while the machine is suspended, and the `time` documentation warns that `Since` can then report too little. For a server that never sleeps it does not matter.</Lang>
+<Lang only="python">`perf_counter()` has the highest resolution. In CPython it is documented as the same clock as `monotonic()` since 3.13, so the choice is mostly about what the reader should understand.</Lang>
+<Lang only="typescript">`performance.now()` returns fractional milliseconds. Browsers round the value for security reasons, so do not read meaning into the last digits.</Lang>
+<Lang only="rust">`Instant::duration_since` returns zero if the order is reversed, in place of the panic in older versions. Use `checked_duration_since` if you want to notice a swapped pair.</Lang>
+</Depth>
+
+## [again] Same rule, for the mobile app
+
+The mobile app sends only the switch, with no version. The rule stays the same. The server reads the current version, tries the update, and reads again if another write got in between. It gives up after 2 s, measured on the monotonic clock, so a clock correction cannot turn 2 seconds into an hour.
+
+<Depth level={2}>
+This loop makes the last request that reaches the database win, even if it stalled on the way. That is acceptable for a switch that the user can see and press again. Where it is not, the app has to send the version it showed.
+</Depth>
+
+<Depth level={3}>
+A deadline that crosses machines needs care. Do not send "expires at 09:00:02.000" to a server whose clock may differ. Send the time that is left, such as "1400 ms", and let the receiver count it on its own monotonic clock. The network delay is not counted, which is a far smaller error than skew can be.
+</Depth>
+
+## [play] Skew the clocks and lose a save
+
+Two servers save the same setting. You control their clocks. Each save goes to two stores, one that keeps the highest timestamp and one that checks versions, so you can compare them on the same traffic.
+
+## [lens] Which clock each language gives you
+
+Every standard library has both clocks. The difference is how hard it is to use the wrong one. Rust gives them different types. Go hides a monotonic reading inside `time.Time`. Python and TypeScript hand you plain numbers and leave it to you.
+
+Switch the language at the top of the page. The code and the note follow.
+
+<Depth level={2}>
+Look for the conversions when you review code. A subtraction of two numbers that came from the wall clock is the bug, in any language. So is a timeout computed from a stored date.
+</Depth>
+
+<Depth level={3}>
+On Linux, `CLOCK_MONOTONIC` does not count time spent suspended, and `CLOCK_BOOTTIME` does. Laptops and phones sleep, so a client that wants "30 minutes since the last login, including sleep" needs the second one, or the wall clock.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-physical-clocks-and-skew" />
+
+### When you do need real time
+
+Sometimes the order must match real time across machines, for example in a database that spans regions. Then the clock has to state its error. Spanner's TrueTime returns an interval, about 1 to 7 ms wide on each side in the 2012 paper. It assumes that a local clock may drift by 200 microseconds per second between synchronisations 30 seconds apart. A transaction waits until its timestamp is certainly in the past. The clocks are still wrong, by a known amount, and the software waits that amount out.
