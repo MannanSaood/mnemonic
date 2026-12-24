@@ -1,0 +1,639 @@
+---
+title: "Partitioning: range or hash"
+track: distributed-systems
+group: Partitioning
+order: 20
+summary: The partition key decides which rows share a node. Range partitions keep scans cheap and put today's writes on one node. Hash partitions spread the writes and scatter the scans.
+intent: Choose the key from the questions you ask, then check where the newest rows and the most popular key will land.
+changeRequest: Event volume doubles at launch and the busiest node is already at its limit. Go from four nodes to eight.
+languages: [go, python, typescript, rust]
+glossary: [ds-partition-key, range-partitioning, hash-partitioning, hot-partition, clustering-key, scatter-gather, logical-shard]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/replication-leader-follower]
+skills: [distributed-systems]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-partitioning-and-consistent-hashing
+  scenarios:
+    - try: "Predict, then send the new events with the key set to time. Split the busiest node twice."
+      notice: "One node takes all 1,200 writes a second. Each split moves old days away, and the new events still go to the node that holds the end of the range."
+    - try: "Keep the time key and click a day, then click an account."
+      notice: "The day is one block of a single letter, so one node answers. The account's row crosses every letter, so all the nodes are asked."
+    - try: "Change the key to account and repeat the three questions."
+      notice: "Each row of the grid is now one letter. Writes spread, an account's history comes from one node, and a day needs them all."
+    - try: "Tick the big account, keep the account key, send the events and split."
+      notice: "One account has one hash, so half of the traffic stays on one node however often you cut."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 100, w: 100, h: 56, title: Event API, sub: appends }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Event API, sub: appends }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Event store, sub: ranges of time }
+      after:  { x: 180, y: 18, w: 130, h: 56, title: Event store, sub: finds the node }
+    - id: old
+      kind: concrete
+      before: { x: 200, y: 84, w: 150, h: 48, title: Nodes 1-3, sub: older months }
+      after:  { x: 430, y: 18, w: 120, h: 48, title: Node 1, sub: its accounts }
+    - id: newest
+      kind: concrete
+      before: { x: 200, y: 176, w: 150, h: 52, title: Node 4, sub: every new write }
+      after:  { x: 430, y: 96, w: 120, h: 48, title: Node 2-4, sub: their accounts }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 120, w: 130, h: 60, title: "" }
+      after:  { x: 180, y: 120, w: 130, h: 60, title: Key, sub: hash of account }
+    - id: added
+      kind: concrete
+      appears: change
+      before: { x: 430, y: 176, w: 120, h: 52, title: Node 5-8, sub: half ranges }
+      after:  { x: 430, y: 174, w: 120, h: 48, title: Node 5-8, sub: a fair share }
+  edges:
+    - { from: client, to: context, label: event }
+    - { from: context, to: strategy }
+    - { from: strategy, to: old }
+    - { from: strategy, to: newest }
+    - { from: strategy, to: added }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: events.go
+      source: |
+        // events.go
+        // Each node owns the events from its start date to the next node's.
+        var starts = []time.Time{january, april, july, october}
+
+        type Store struct{ nodes []*sql.DB } // nodes[i] begins at starts[i]
+
+        func (s *Store) nodeFor(at time.Time) *sql.DB {
+            next := sort.Search(len(starts), func(i int) bool { return starts[i].After(at) })
+            return s.nodes[next-1]
+        }
+
+        func (s *Store) Append(ctx context.Context, e Event) error {
+            _, err := s.nodeFor(e.At).ExecContext(ctx,
+                `INSERT INTO events (at, id, account_id, body) VALUES ($1, $2, $3, $4)`,
+                e.At, e.ID, e.AccountID, e.Body)
+            return err
+        }
+      roles: { old: [3, 3], newest: [3, 3], context: [5, 17], client: [12, 17] }
+      change:
+        - { line: 3, replace: 'var starts = []time.Time{january, midFebruary, april, midMay, july, midAugust, october, midNovember}' }
+    after:
+      file: events.go
+      source: |
+        // events.go
+        const slots = 1024
+
+        // Every slot lives on one node. placement[slot] is an index into nodes.
+        type Store struct {
+            nodes     []*sql.DB
+            placement [slots]int
+        }
+
+        // nodeFor uses the account alone, so an account's events stay together.
+        func (s *Store) nodeFor(accountID string) *sql.DB {
+            slot := crc32.ChecksumIEEE([]byte(accountID)) % slots
+            return s.nodes[s.placement[slot]]
+        }
+
+        func (s *Store) Append(ctx context.Context, e Event) error {
+            _, err := s.nodeFor(e.AccountID).ExecContext(ctx,
+                `INSERT INTO events (account_id, at, id, body) VALUES ($1, $2, $3, $4)`,
+                e.AccountID, e.At, e.ID, e.Body)
+            return err
+        }
+
+        // History asks one node. PRIMARY KEY (account_id, at, id) has the rows in time order.
+        func (s *Store) History(ctx context.Context, accountID string, from, to time.Time) ([]Event, error) {
+            return queryEvents(ctx, s.nodeFor(accountID),
+                `SELECT account_id, at, id, body FROM events
+                 WHERE account_id = $1 AND at >= $2 AND at < $3 ORDER BY at, id`, accountID, from, to)
+        }
+
+        // ExportDay names no account, so every node must be asked.
+        func (s *Store) ExportDay(ctx context.Context, day time.Time) ([]Event, error) {
+            parts := make([][]Event, len(s.nodes))
+            g, ctx := errgroup.WithContext(ctx)
+            for i, node := range s.nodes {
+                g.Go(func() error {
+                    var err error
+                    parts[i], err = queryEvents(ctx, node,
+                        `SELECT account_id, at, id, body FROM events WHERE at >= $1 AND at < $2`,
+                        day, day.AddDate(0, 0, 1))
+                    return err
+                })
+            }
+            if err := g.Wait(); err != nil {
+                return nil, err
+            }
+            return slices.Concat(parts...), nil
+        }
+      roles: { context: [5, 47], old: [6, 7], newest: [6, 7], strategy: [11, 14], key: [11, 14], client: [16, 21], write: [16, 21], store: [17, 19], history: [24, 28], export: [31, 47] }
+    again:
+      file: events_test.go
+      source: |
+        // events_test.go: 10,000 accounts write in the same second
+        func TestNewEventsSpreadOverEightNodes(t *testing.T) {
+            s := newStore(8) // slot i lives on node i % 8
+            writes := map[*sql.DB]int{}
+            for i := range 10_000 {
+                writes[s.nodeFor(fmt.Sprintf("acct-%d", i))]++
+            }
+            for _, n := range writes {
+                if len(writes) != 8 || n > 1_500 { // a fair share is 1,250
+                    t.Fatalf("one node got %d of 10,000 writes, %d nodes in use", n, len(writes))
+                }
+            }
+        }
+    cost:
+      before: { text: "8 nodes, 1 takes every write", value: 0.9 }
+      after: { text: "8 nodes, about 1/8 of the writes each", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Most teams let the database do the placement and only choose the key. If you route by hand, use a hash that never changes, such as `hash/crc32`. `hash/maphash` is seeded per process, so two servers would disagree. `errgroup.WithContext` cancels the other nodes when one fails.'
+      seenIn: '`gocql.TokenAwareHostPolicy`, which hashes the partition key in the client and calls a node that holds it. `sort.Search` for finding a range by its start.'
+
+  python:
+    before:
+      file: events.py
+      source: |
+        # events.py
+        # Each node owns the events from its start date to the next node's.
+        STARTS = [JANUARY, APRIL, JULY, OCTOBER]
+
+        class Store:
+            def __init__(self, nodes: list[asyncpg.Pool]) -> None:
+                self.nodes = nodes  # nodes[i] begins at STARTS[i]
+
+            def node_for(self, at: datetime) -> asyncpg.Pool:
+                return self.nodes[bisect_right(STARTS, at) - 1]
+
+            async def append(self, e: Event) -> None:
+                await self.node_for(e.at).execute(
+                    "INSERT INTO events (at, id, account_id, body) VALUES ($1, $2, $3, $4)",
+                    e.at, e.id, e.account_id, e.body)
+      roles: { old: [3, 3], newest: [3, 3], context: [5, 15], client: [12, 15] }
+      change:
+        - { line: 3, replace: 'STARTS = [JANUARY, MID_FEBRUARY, APRIL, MID_MAY, JULY, MID_AUGUST, OCTOBER, MID_NOVEMBER]' }
+    after:
+      file: events.py
+      source: |
+        # events.py
+        SLOTS = 1024
+
+        class Store:
+            def __init__(self, nodes: list[asyncpg.Pool], placement: list[int]) -> None:
+                self.nodes = nodes
+                self.placement = placement  # placement[slot] is an index into nodes
+
+            def node_for(self, account_id: str) -> asyncpg.Pool:
+                """Uses the account alone, so an account's events stay together."""
+                slot = zlib.crc32(account_id.encode()) % SLOTS
+                return self.nodes[self.placement[slot]]
+
+            async def append(self, e: Event) -> None:
+                await self.node_for(e.account_id).execute(
+                    "INSERT INTO events (account_id, at, id, body) VALUES ($1, $2, $3, $4)",
+                    e.account_id, e.at, e.id, e.body)
+
+            async def history(self, account_id: str, start: datetime, end: datetime) -> list[Record]:
+                """Asks one node. PRIMARY KEY (account_id, at, id) has the rows in time order."""
+                return await self.node_for(account_id).fetch(
+                    "SELECT account_id, at, id, body FROM events"
+                    " WHERE account_id = $1 AND at >= $2 AND at < $3 ORDER BY at, id",
+                    account_id, start, end)
+
+            async def export_day(self, day: datetime) -> list[Record]:
+                """Names no account, so every node must be asked."""
+                parts = await asyncio.gather(*(
+                    node.fetch(
+                        "SELECT account_id, at, id, body FROM events WHERE at >= $1 AND at < $2",
+                        day, day + timedelta(days=1))
+                    for node in self.nodes))
+                return [row for part in parts for row in part]
+      roles: { context: [4, 33], old: [6, 7], newest: [6, 7], strategy: [9, 12], key: [9, 12], client: [14, 17], write: [14, 17], store: [15, 17], history: [19, 24], export: [26, 33] }
+    again:
+      file: test_events.py
+      source: |
+        # test_events.py: 10,000 accounts write in the same second
+        def test_new_events_spread_over_eight_nodes():
+            store = new_store(8)  # slot i lives on node i % 8
+            writes = Counter(id(store.node_for(f"acct-{i}")) for i in range(10_000))
+            assert len(writes) == 8
+            assert max(writes.values()) <= 1_500  # a fair share is 1,250
+    cost:
+      before: { text: "8 nodes, 1 takes every write", value: 0.9 }
+      after: { text: "8 nodes, about 1/8 of the writes each", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Most teams let the database do the placement and only choose the key. If you route by hand, never use the built-in `hash()`. Python salts it for strings, so each process would pick a different node. `zlib.crc32` gives the same number everywhere.'
+      seenIn: '`TokenAwarePolicy` in the Cassandra driver, which sends a query straight to a node that holds the partition. `bisect_right` for finding a range by its start.'
+
+  typescript:
+    before:
+      file: events.ts
+      source: |
+        // events.ts
+        // Each node owns the events from its start date to the next node's.
+        const STARTS = [JANUARY, APRIL, JULY, OCTOBER];
+
+        export class Store {
+          constructor(private readonly nodes: Pool[]) {} // nodes[i] begins at STARTS[i]
+
+          private nodeFor(at: Date): Pool {
+            return this.nodes[STARTS.findLastIndex((start) => start <= at)];
+          }
+
+          async append(e: Event): Promise<void> {
+            await this.nodeFor(e.at).query(
+              "INSERT INTO events (at, id, account_id, body) VALUES ($1, $2, $3, $4)",
+              [e.at, e.id, e.accountId, e.body],
+            );
+          }
+        }
+      roles: { old: [3, 3], newest: [3, 3], context: [5, 18], client: [12, 17] }
+      change:
+        - { line: 3, replace: 'const STARTS = [JANUARY, MID_FEBRUARY, APRIL, MID_MAY, JULY, MID_AUGUST, OCTOBER, MID_NOVEMBER];' }
+    after:
+      file: events.ts
+      source: |
+        // events.ts
+        import { crc32 } from "node:zlib";
+
+        const SLOTS = 1024;
+
+        export class Store {
+          constructor(
+            private readonly nodes: Pool[],
+            private readonly placement: number[], // placement[slot] is an index into nodes
+          ) {}
+
+          /** Uses the account alone, so an account's events stay together. */
+          nodeFor(accountId: string): Pool {
+            const slot = crc32(accountId) % SLOTS;
+            return this.nodes[this.placement[slot]];
+          }
+
+          async append(e: Event): Promise<void> {
+            await this.nodeFor(e.accountId).query(
+              "INSERT INTO events (account_id, at, id, body) VALUES ($1, $2, $3, $4)",
+              [e.accountId, e.at, e.id, e.body],
+            );
+          }
+
+          /** Asks one node. PRIMARY KEY (account_id, at, id) has the rows in time order. */
+          async history(accountId: string, from: Date, to: Date): Promise<Event[]> {
+            const { rows } = await this.nodeFor(accountId).query(
+              `SELECT account_id AS "accountId", at, id, body FROM events
+               WHERE account_id = $1 AND at >= $2 AND at < $3 ORDER BY at, id`,
+              [accountId, from, to],
+            );
+            return rows;
+          }
+
+          /** Names no account, so every node must be asked. */
+          async exportDay(from: Date, to: Date): Promise<Event[]> {
+            const parts = await Promise.all(this.nodes.map((node) => node.query(
+              `SELECT account_id AS "accountId", at, id, body FROM events WHERE at >= $1 AND at < $2`,
+              [from, to],
+            )));
+            return parts.flatMap((part) => part.rows);
+          }
+        }
+      roles: { context: [6, 43], old: [8, 9], newest: [8, 9], strategy: [13, 16], key: [13, 16], client: [18, 23], write: [18, 23], store: [19, 22], history: [26, 33], export: [36, 42] }
+    again:
+      file: events.test.ts
+      source: |
+        // events.test.ts: 10,000 accounts write in the same second
+        test("new events spread over eight nodes", () => {
+          const store = newStore(8); // slot i lives on node i % 8
+          const writes = new Map<Pool, number>();
+          for (let i = 0; i < 10_000; i++) {
+            const node = store.nodeFor(`acct-${i}`);
+            writes.set(node, (writes.get(node) ?? 0) + 1);
+          }
+          assert.equal(writes.size, 8);
+          assert.ok(Math.max(...writes.values()) <= 1_500); // a fair share is 1,250
+        });
+    cost:
+      before: { text: "8 nodes, 1 takes every write", value: 0.9 }
+      after: { text: "8 nodes, about 1/8 of the writes each", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Most teams let the database do the placement and only choose the key. If you route by hand, `crc32` from `node:zlib` gives the same number on every server. `Promise.all` rejects on the first failure, which suits an export, because a file with a missing part is wrong.'
+      seenIn: '`QueryCommand` in the DynamoDB client, which needs an exact partition key and allows a range only on the sort key. `TokenAwarePolicy` in the Cassandra driver for Node.js.'
+
+  rust:
+    before:
+      file: events.rs
+      source: |
+        // events.rs
+        pub struct Store {
+            /// Each node owns the events from its start date to the next node's.
+            starts: Vec<DateTime<Utc>>,
+            nodes: Vec<PgPool>,
+        }
+
+        pub fn starts() -> Vec<DateTime<Utc>> {
+            vec![january(), april(), july(), october()]
+        }
+
+        impl Store {
+            fn node_for(&self, at: DateTime<Utc>) -> &PgPool {
+                &self.nodes[self.starts.partition_point(|start| *start <= at) - 1]
+            }
+
+            pub async fn append(&self, e: &Event) -> sqlx::Result<()> {
+                sqlx::query("INSERT INTO events (at, id, account_id, body) VALUES ($1, $2, $3, $4)")
+                    .bind(e.at).bind(e.id).bind(&e.account_id).bind(&e.body)
+                    .execute(self.node_for(e.at)).await?;
+                Ok(())
+            }
+        }
+      roles: { context: [2, 23], old: [4, 5], newest: [4, 5], client: [17, 22] }
+      change:
+        - { line: 9, replace: '    vec![january(), mid_february(), april(), mid_may(), july(), mid_august(), october(), mid_november()]' }
+    after:
+      file: events.rs
+      source: |
+        // events.rs
+        const SLOTS: u32 = 1024;
+
+        pub struct Store {
+            nodes: Vec<PgPool>,
+            placement: Vec<usize>, // placement[slot] is an index into nodes
+        }
+
+        impl Store {
+            /// Uses the account alone, so an account's events stay together.
+            fn node_for(&self, account_id: &str) -> &PgPool {
+                let slot = crc32fast::hash(account_id.as_bytes()) % SLOTS;
+                &self.nodes[self.placement[slot as usize]]
+            }
+
+            pub async fn append(&self, e: &Event) -> sqlx::Result<()> {
+                sqlx::query("INSERT INTO events (account_id, at, id, body) VALUES ($1, $2, $3, $4)")
+                    .bind(&e.account_id).bind(e.at).bind(e.id).bind(&e.body)
+                    .execute(self.node_for(&e.account_id)).await?;
+                Ok(())
+            }
+
+            /// Asks one node. PRIMARY KEY (account_id, at, id) has the rows in time order.
+            pub async fn history(&self, account_id: &str, from: DateTime<Utc>, to: DateTime<Utc>)
+                -> sqlx::Result<Vec<Event>> {
+                sqlx::query_as("SELECT account_id, at, id, body FROM events \
+                                WHERE account_id = $1 AND at >= $2 AND at < $3 ORDER BY at, id")
+                    .bind(account_id).bind(from).bind(to)
+                    .fetch_all(self.node_for(account_id)).await
+            }
+
+            /// Names no account, so every node must be asked.
+            pub async fn export_day(&self, from: DateTime<Utc>, to: DateTime<Utc>)
+                -> sqlx::Result<Vec<Event>> {
+                let parts: Vec<Vec<Event>> = try_join_all(self.nodes.iter().map(|node| {
+                    sqlx::query_as("SELECT account_id, at, id, body FROM events WHERE at >= $1 AND at < $2")
+                        .bind(from).bind(to)
+                        .fetch_all(node)
+                })).await?;
+                Ok(parts.into_iter().flatten().collect())
+            }
+        }
+      roles: { context: [4, 42], old: [5, 6], newest: [5, 6], strategy: [11, 14], key: [11, 14], client: [16, 21], write: [16, 21], store: [17, 19], history: [24, 30], export: [33, 41] }
+    again:
+      file: tests in events.rs
+      source: |
+        // events.rs: 10,000 accounts write in the same second
+        #[test]
+        fn new_events_spread_over_eight_nodes() {
+            let placement: Vec<usize> = (0..SLOTS as usize).map(|slot| slot % 8).collect();
+            let mut writes = [0u32; 8];
+            for i in 0..10_000 {
+                let slot = crc32fast::hash(format!("acct-{i}").as_bytes()) % SLOTS;
+                writes[placement[slot as usize]] += 1;
+            }
+            assert!(writes.iter().all(|&n| n <= 1_500)); // a fair share is 1,250
+        }
+    cost:
+      before: { text: "8 nodes, 1 takes every write", value: 0.9 }
+      after: { text: "8 nodes, about 1/8 of the writes each", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Most teams let the database do the placement and only choose the key. If you route by hand, avoid `DefaultHasher`, whose algorithm is not specified and may change between releases. `crc32fast` computes the standard CRC-32. `try_join_all` returns the first error and drops the other queries.'
+      seenIn: '`slice::partition_point` for finding a range by its start. The `scylla` driver, whose default load balancing is aware of the partition token.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: An event for account 117 arrives. The store takes the partition key out of it. Here that is the account, and the time plays no part.
+    nodes: [client, context]
+    edges: [client>context]
+    role: write
+  - text: The account is hashed to a slot, and the slot has a node. Every event of account 117 takes this same path, today and next year.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: key
+  - text: One node stores the row. Other accounts writing in the same second hash elsewhere, so the newest events land on all the nodes.
+    nodes: [strategy, old, newest]
+    edges: [strategy>old, strategy>newest]
+    role: store
+  - text: The account page asks for last month. The question contains the partition key, so one node answers, and its primary key already has the rows in time order.
+    nodes: [strategy, newest]
+    edges: [strategy>newest]
+    role: history
+  - text: The nightly export asks for one whole day. No account is given, so every node is asked and the slowest one sets the time. This question was cheap with ranges of time.
+    nodes: [context, old, newest]
+    edges: []
+    role: export
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A store keeps events in partitions by date, one node per month. Which node takes today's new events?
+    options:
+      - text: Only the node that holds the current month.
+        correct: true
+        why: Right. All new events carry the current time, and that time belongs to a single range.
+      - text: All of them, about equally.
+        why: That happens when a hash of a varied key picks the node. A date sends all of today's events to the same place.
+      - text: The node with the most free space.
+        why: Free space plays no part. The key decides, or nobody could find the row again.
+  engineer:
+    question: "A chat service always asks for the latest 50 messages of one conversation. Which key fits?"
+    options:
+      - text: Partition by a hash of the conversation ID, and sort by time inside the partition.
+        correct: true
+        why: Right. The question names a conversation, so one node answers and reads 50 neighbouring rows. Writes spread because there are many conversations.
+      - text: Partition by a hash of the message ID.
+        why: Writes are even, but the messages of one conversation are scattered. Each page view must ask every node.
+      - text: Partition by ranges of time.
+        why: All new messages go to one node, and so do all the reads of recent messages.
+  deep:
+    question: "A database splits a range partition automatically when it gets too busy. Its key is an increasing order number. Why does the hot spot stay?"
+    options:
+      - text: All inserts go to the highest end, so after any cut the upper piece still receives every one of them.
+        correct: true
+        why: Right. A split divides old rows. The traffic sits at one moving point, and no cut can divide it.
+      - text: The split takes too long to finish.
+        why: Even an instant split would leave all the inserts in the upper piece.
+      - text: The two halves must stay on the same node.
+        why: They can move to different nodes. The upper one still gets all the inserts.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Partition key
+      example: account_id, conversation_id, device_id
+      job: Decides the partition. A question that contains it goes to one node.
+    - role: Clustering key
+      example: the time and event ID after the account
+      job: Sorts the rows inside a partition, so a range within one key value is a short scan.
+    - role: Partition
+      example: a range of dates, or a range of hash values
+      job: The unit that a node owns, and that can be moved or split.
+    - role: Router
+      example: nodeFor, a database driver, or a proxy
+      job: Turns the key into a node, or asks all nodes when the key is missing.
+  useWhen:
+    - Range partitions, when you scan by that key and the writes are spread along it.
+    - Hash partitions, when you look rows up by an exact key and need even writes.
+    - A hash of one column with a sort on another, when most questions are about one entity over time.
+  avoidWhen:
+    - One machine still holds the data and the writes. Partitioning removes easy joins, unique constraints and transactions across keys.
+    - Range partitions on a clock or a counter, when writes are the load that hurts.
+    - Hash partitions, when the main question is a range over the hashed column.
+  tradeoffs:
+    - Rows kept together make scans cheap and make one node carry their whole load.
+    - A question without the partition key asks every node, so its cost grows with the cluster.
+    - Changing the partition key later means rewriting the data, because every row may move.
+    - Splitting one popular key into several evens out its writes and makes its reads visit several partitions.
+  lookalikes:
+    - name: Consistent hashing
+      how: Decides which node holds a hash value while nodes come and go. It is a second step, after you have chosen what to hash.
+    - name: Replication
+      how: Keeps copies of the same rows. It protects the data and shares reads. Partitions hold different rows.
+    - name: Table partitioning in one database
+      how: PostgreSQL's PARTITION BY RANGE or HASH divides a table inside one server. It helps with dropping old data, and all writes still reach that server.
+---
+
+## [concept] Partitioning by range or by hash
+
+**A partitioned store puts each row on a node chosen by one part of the row, the <Term id="ds-partition-key">partition key</Term>. That choice decides which questions one node can answer alone, and which node gets hot.**
+
+There are two basic ways to go from a key to a node. <Term id="range-partitioning">Range partitioning</Term> gives each node a stretch of keys in order, such as January to March. Neighbours stay together, so scans are cheap. <Term id="hash-partitioning">Hash partitioning</Term> runs the key through a hash first. Neighbours are scattered, so load is even and scans must visit every node.
+
+<Depth level={2}>
+You can have some of both with a key in two parts. The first part is hashed and picks the node. The second part, the <Term id="clustering-key">clustering key</Term>, sorts the rows there. Cassandra writes it as `PRIMARY KEY ((account_id), at)`, and DynamoDB calls the two parts partition key and sort key. All rows of one account sit on one node in time order.
+</Depth>
+
+<Depth level={3}>
+Hash partitioning is also range partitioning, with the hash of the key as the thing that is ordered. That view explains what each can do. A node can always serve an unbroken range of positions. If the position is the time, a day is an unbroken range. If it is a hash, only an exact key is, because all equal keys share one position and nothing else about the order has a meaning.
+</Depth>
+
+## [problem] An event store split by date
+
+An audit service records what happens in customer accounts. The data no longer fits on one machine, so it is spread over four PostgreSQL nodes, one for each quarter of the year. Finding a node is a search in a list of dates. The nightly export reads one day from one node, and dropping a year is easy.
+
+<Depth level={2}>
+In tests the events carry dates from all over the year, so all four nodes get a share of the load. In production every event is dated now.
+</Depth>
+
+<Depth level={3}>
+The layout is good for the export and for deleting old data. It is also what many databases give you by default. HBase and Bigtable keep rows in key order and cut that order into ranges, and so does MongoDB with a ranged shard key.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** event volume doubles at launch and the busiest node is already at its limit. Go from four nodes to eight.
+
+The marked line cuts each quarter in half, so there are eight ranges on eight nodes. The new events still carry today's date, and today is in one range. One node takes all of the doubled writes. The seven others hold history, and four of them are new machines with nothing to do.
+
+<Depth level={2}>
+This is a <Term id="hot-partition">hot partition</Term>. The same thing happens with any key that only goes up, such as an order number or an ID that starts with a timestamp. The warning is in the documentation of several databases. Bigtable's says never to begin a row key with a timestamp, and MongoDB's says that inserts with an increasing ranged key go to the single shard with the highest range.
+</Depth>
+
+<Depth level={3}>
+Databases that split busy ranges by themselves do not escape. The traffic is at one point, the end, and that point moves forward with the clock. CockroachDB's documentation describes this case. It cannot find a split point that divides the load of a sequential index, so it offers hash-sharded indexes (`USING HASH`) for it. DynamoDB can break up a busy group of items by sort key, except when the traffic follows a sort key that steadily rises or falls.
+</Depth>
+
+## [morph] Let the account decide
+
+Drag the slider. The ranges of time disappear. A key step now stands between the store and the nodes, and it looks at the account and ignores the date.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The account was chosen because of the questions. The account page is the most frequent read, and it always names an account. The export is rarer and can wait for eight nodes. If the export were the main job, ranges of time would be the better layout, and you would have to spread the writes some other way.
+
+Hashing the event ID would spread the writes too. Then no useful question could go to a single node, because nobody asks for events by ID.
+</Depth>
+
+<Depth level={3}>
+The hash gives a slot, and a table says which node holds it. With that extra step, adding a node moves whole slots, and most rows stay where they are. [Consistent hashing](/system-design/consistent-hashing/) is another way to get that. Taking the hash modulo the number of nodes is not, since nearly every row would move whenever the number changed.
+</Depth>
+
+## [walk] Follow one event and two questions
+
+One write, one question that contains the key and one that does not. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The export filters on `at` alone, and the primary key begins with the account. On each node the database would have to read the whole table. Give each node a second index on `at`. That index covers only the rows of its own node, so the export still has to ask them all.
+</Depth>
+
+## [again] Doubling the traffic again
+
+Going from four nodes to eight now means moving half of the slots. Each node takes about an eighth of the new events. The test above lets 10,000 accounts write in the same second and checks that no node gets more than 1,500 of them.
+
+<Depth level={2}>
+The test has a condition hidden in it, that no account is much bigger than the others. A hash spreads different keys. It does nothing for one popular key, because all rows with that key have the same hash. The lesson [Replication and sharding](/system-design/replication-and-sharding/) shows how to split one big customer into several keys.
+</Depth>
+
+<Depth level={3}>
+There is a hard ceiling per partition in managed stores as well. DynamoDB serves at most 1,000 write units and 3,000 read units a second from one partition, whatever you pay for the whole table. If one key may need more than that, the key design has to change.
+</Depth>
+
+## [play] One grid, three questions
+
+Each row is an account, each column is a day, and each letter is the node that holds an event. Look at the pattern first. Then click a row, click a column, or send new events, which all belong to the last column. Change the key and see which of the three became cheap.
+
+## [lens] How each language does it
+
+Placement is usually the database's work, and the choice of key is yours in any language. What the languages add is a hash you can trust to be the same everywhere, and a way to ask all nodes at once.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-partitioning-and-consistent-hashing" />
+
+### The same events under four keys
+
+| Key | New writes | One account's history | One day |
+|---|---|---|---|
+| Range on time | One node | Every node that holds part of the period | One node |
+| Hash of the event ID | Spread | All nodes | All nodes |
+| Hash of the account, then time | Spread, except for a very big account | One node | All nodes |
+| Range on (account, time) | Spread if many accounts are active | One range, usually on one node | All nodes |
+
+The last row shows that ranges are not the cause of the hot spot. A clock in front is. With the account in front, each account has its own place to append, and HBase's guide points to the same layout, a metric name before the timestamp.
