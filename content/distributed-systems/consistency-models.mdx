@@ -1,0 +1,618 @@
+---
+title: "Consistency models and CAP"
+track: distributed-systems
+group: Replication
+order: 15
+summary: A consistency model says which histories of reads and writes a store may produce. CAP says that the strongest one cannot be kept while also answering every request in a partition.
+intent: Look at what a set of clients saw, decide which models allow it, and pick the weakest model each read can live with.
+changeRequest: A payout that starts after an account freeze is confirmed must never be sent, even while a site is cut off.
+languages: [go, python, typescript, rust]
+glossary: [consistency-model, linearizability, sequential-consistency, causal-consistency, eventual-consistency, cap-theorem, pacelc, majority-quorum]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/replication-lag-and-session-guarantees]
+skills: [replication, consensus]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-consistency-models
+  scenarios:
+    - try: "Answer the prediction, press Check the history, then move C's first read earlier until all four models accept it."
+      notice: "No value changed. Once the read overlaps the write of 50, it may return the old value or the new one. Before that it started after the write was confirmed, and the clock ruled it out."
+    - try: "Pick D's second read and make it return 500."
+      notice: "D saw 50 and then 500, but B wrote 50 after reading 500. D saw the effect and then went back to before its cause, so even causal rejects it."
+    - try: "Keep that and make B's read return 100."
+      notice: "Now the two writes know nothing of each other. Causal lets C and D see them in opposite orders. Sequential still says no, because it needs one order for both."
+    - try: "Cut the link, set the limit in East, read it in West, set it in West, then reconnect."
+      notice: "The majority rule refused West and never gave an old value. The other rule answered everything, returned an old limit, and threw away one confirmed write."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 100, h: 52, title: Payout, sub: may I send? }
+      after:  { x: 12, y: 30, w: 100, h: 52, title: Payout, sub: may I send? }
+    - id: context
+      kind: context
+      before: { x: 184, y: 18, w: 196, h: 236, title: isFrozen, sub: any copy will do }
+      after:  { x: 184, y: 30, w: 120, h: 52, title: isFrozen, sub: newest or fail }
+    - id: member
+      kind: concrete
+      before: { x: 204, y: 96, w: 156, h: 52, title: Local member, sub: may be behind }
+      after:  { x: 184, y: 190, w: 120, h: 52, title: Local member, sub: dashboard only }
+    - id: hold
+      kind: concrete
+      before: { x: 204, y: 180, w: 156, h: 48, title: Send payout }
+      after:  { x: 384, y: 190, w: 166, h: 52, title: Hold payout, sub: when no answer }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 384, y: 30, w: 166, h: 52, title: "" }
+      after:  { x: 384, y: 30, w: 166, h: 52, title: Majority, sub: confirms the read }
+  edges:
+    - { from: client, to: context, label: check }
+    - { from: context, to: strategy, label: read }
+    - { from: context, to: member, label: display }
+    - { from: strategy, to: hold, label: timeout }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: freeze.go
+      source: |
+        // freeze.go: risk freezes an account by writing a key in etcd
+        func (s *Store) IsFrozen(ctx context.Context, account string) (bool, error) {
+            // serializable: answered by the member we are connected to, fast
+            resp, err := s.cli.Get(ctx, "/freeze/"+account, clientv3.WithSerializable())
+            if err != nil {
+                return false, err
+            }
+            return len(resp.Kvs) > 0, nil
+        }
+
+        func (p *Payouts) Send(ctx context.Context, po Payout) error {
+            frozen, err := p.store.IsFrozen(ctx, po.Account)
+            if err != nil {
+                return err
+            }
+            if frozen {
+                return ErrFrozen
+            }
+            return p.bank.Transfer(ctx, po)
+        }
+      roles: { client: [11, 19], context: [2, 8], member: [4, 4], hold: [19, 19] }
+      change:
+        - { after: 17, add: ['    }', '    time.Sleep(200 * time.Millisecond) // give the freeze time to arrive', '    if again, err := p.store.IsFrozen(ctx, po.Account); err != nil || again {', '        return ErrFrozen'] }
+    after:
+      file: freeze.go
+      source: |
+        // freeze.go: say which reads need the newest value
+        // IsFrozen is linearizable: a freeze confirmed before the call is always seen.
+        func (s *Store) IsFrozen(ctx context.Context, account string) (bool, error) {
+            ctx, cancel := context.WithTimeout(ctx, time.Second)
+            defer cancel()
+            resp, err := s.cli.Get(ctx, "/freeze/"+account) // etcd's default
+            if err != nil {
+                return false, fmt.Errorf("freeze state unknown: %w", err)
+            }
+            return len(resp.Kvs) > 0, nil
+        }
+
+        // FrozenForDisplay may be behind. Only the dashboard calls it.
+        func (s *Store) FrozenForDisplay(ctx context.Context, account string) (bool, error) {
+            resp, err := s.cli.Get(ctx, "/freeze/"+account, clientv3.WithSerializable())
+            if err != nil {
+                return false, err
+            }
+            return len(resp.Kvs) > 0, nil
+        }
+
+        func (p *Payouts) Send(ctx context.Context, po Payout) error {
+            frozen, err := p.store.IsFrozen(ctx, po.Account)
+            if err != nil {
+                return p.queue.Hold(ctx, po, err) // no answer is not a "no": try again later
+            }
+            if frozen {
+                return ErrFrozen
+            }
+            return p.bank.Transfer(ctx, po)
+        }
+      roles: { client: [22, 23], context: [3, 10], strategy: [6, 6], unknown: [4, 8], hold: [24, 25], member: [13, 19] }
+    again:
+      file: freeze_test.go
+      source: |
+        // freeze_test.go: cut this worker's member off, then freeze the account
+        func TestNoPayoutAfterFreeze(t *testing.T) {
+            c := newCluster(t, 3)
+            c.isolate(2) // the worker talks to member 2
+            c.freeze(t, 0, "acct-7") // confirmed by members 0 and 1
+
+            if err := c.payoutsAt(2).Send(t.Context(), Payout{Account: "acct-7"}); err != nil {
+                t.Fatal(err)
+            }
+            if got := c.bank.Transfers(); got != 0 {
+                t.Fatalf("sent %d payouts from a frozen account", got)
+            }
+            if got := c.queue.Held(); got != 1 {
+                t.Fatalf("held %d payouts, want 1", got)
+            }
+        }
+    cost:
+      before: { text: payouts leave a frozen account, value: 0.9 }
+      after: { text: 0 sent · payouts wait while cut off, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: One option
+      note: 'In `clientv3` the model is an option on each call. `Get` is linearizable by default and `clientv3.WithSerializable()` lets the connected member answer alone. Give the strong read its own deadline, because a member that cannot reach a majority has no answer to give.'
+      seenIn: '`clientv3.WithSerializable()` in etcd. `VerifyLeader()` in `hashicorp/raft`. `ReadIndex` in `etcd-io/raft`. Porcupine, a linearizability checker written in Go.'
+
+  python:
+    before:
+      file: freeze.py
+      source: |
+        # freeze.py: risk freezes an account by writing a key in etcd
+        class FreezeStore:
+            def __init__(self, etcd: etcd3.Etcd3Client) -> None:
+                self.etcd = etcd
+
+            def is_frozen(self, account: str) -> bool:
+                # serializable: answered by the member we are connected to, fast
+                value, _ = self.etcd.get(f"/freeze/{account}", serializable=True)
+                return value is not None
+
+        class Payouts:
+            def send(self, payout: Payout) -> None:
+                if self.store.is_frozen(payout.account):
+                    raise AccountFrozen(payout.account)
+                self.bank.transfer(payout)
+      roles: { client: [12, 15], context: [6, 9], member: [8, 8], hold: [15, 15] }
+      change:
+        - { after: 14, add: ['        time.sleep(0.2)  # give the freeze time to arrive', '        if self.store.is_frozen(payout.account):', '            raise AccountFrozen(payout.account)'] }
+    after:
+      file: freeze.py
+      source: |
+        # freeze.py: say which reads need the newest value
+        class FreezeStore:
+            def __init__(self, etcd: etcd3.Etcd3Client) -> None:
+                self.etcd = etcd  # built with etcd3.client(..., timeout=1.0)
+
+            def is_frozen(self, account: str) -> bool:
+                """Linearizable: a freeze confirmed before the call is always seen."""
+                try:
+                    value, _ = self.etcd.get(f"/freeze/{account}")  # etcd's default
+                except etcd3.exceptions.Etcd3Exception as exc:
+                    raise FreezeUnknown(account) from exc
+                return value is not None
+
+            def frozen_for_display(self, account: str) -> bool:
+                """May be behind. Only the dashboard calls it."""
+                value, _ = self.etcd.get(f"/freeze/{account}", serializable=True)
+                return value is not None
+
+        class Payouts:
+            def send(self, payout: Payout) -> None:
+                try:
+                    frozen = self.store.is_frozen(payout.account)
+                except FreezeUnknown:
+                    self.queue.hold(payout)  # no answer is not a "no": try again later
+                    return
+                if frozen:
+                    raise AccountFrozen(payout.account)
+                self.bank.transfer(payout)
+      roles: { client: [20, 22], context: [6, 12], strategy: [9, 9], unknown: [10, 11], hold: [23, 24], member: [14, 17] }
+    again:
+      file: test_freeze.py
+      source: |
+        # test_freeze.py: cut this worker's member off, then freeze the account
+        def test_no_payout_after_freeze(cluster):
+            cluster.isolate(2)  # the worker talks to member 2
+            cluster.freeze(0, "acct-7")  # confirmed by members 0 and 1
+
+            cluster.payouts_at(2).send(Payout(account="acct-7"))
+
+            assert cluster.bank.transfers == []
+            assert len(cluster.queue.held) == 1
+    cost:
+      before: { text: payouts leave a frozen account, value: 0.9 }
+      after: { text: 0 sent · payouts wait while cut off, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: One argument
+      note: 'In the `etcd3` package, `get` is linearizable unless you pass `serializable=True`, and the timeout belongs to the client. For ZooKeeper through `kazoo`, a plain `get` may be behind. `client.sync(path)` before it narrows the gap, but the ZooKeeper docs say that sync is not a quorum operation, so it is not a strict guarantee.'
+      seenIn: '`serializable=True` on `etcd3` reads. `KazooClient.sync()`. PyMongo''s `ReadConcern("linearizable")`.'
+
+  typescript:
+    before:
+      file: freeze.ts
+      source: |
+        // freeze.ts: risk freezes an account by writing a key in etcd
+        export class FreezeStore {
+          constructor(private readonly etcd: Etcd3) {}
+
+          async isFrozen(account: string): Promise<boolean> {
+            // serializable: answered by the member we are connected to, fast
+            const value = await this.etcd.get(`/freeze/${account}`).serializable(true).string();
+            return value !== null;
+          }
+        }
+
+        export class Payouts {
+          constructor(private readonly store: FreezeStore, private readonly bank: Bank) {}
+
+          async send(payout: Payout): Promise<void> {
+            if (await this.store.isFrozen(payout.account)) {
+              throw new AccountFrozen(payout.account);
+            }
+            await this.bank.transfer(payout);
+          }
+        }
+      roles: { client: [15, 19], context: [5, 8], member: [7, 7], hold: [19, 19] }
+      change:
+        - { after: 17, add: ['    }', '    await sleep(200); // give the freeze time to arrive', '    if (await this.store.isFrozen(payout.account)) {', '      throw new AccountFrozen(payout.account);'] }
+    after:
+      file: freeze.ts
+      source: |
+        // freeze.ts: say which reads need the newest value
+        export class FreezeStore {
+          constructor(private readonly etcd: Etcd3) {}
+
+          /** Linearizable: a freeze confirmed before the call is always seen. */
+          async isFrozen(account: string): Promise<boolean> {
+            const value = await this.etcd
+              .get(`/freeze/${account}`) // etcd's default
+              .options({ deadline: Date.now() + 1_000 })
+              .string();
+            return value !== null;
+          }
+
+          /** May be behind. Only the dashboard calls it. */
+          async frozenForDisplay(account: string): Promise<boolean> {
+            const value = await this.etcd.get(`/freeze/${account}`).serializable(true).string();
+            return value !== null;
+          }
+        }
+
+        export class Payouts {
+          constructor(private readonly store: FreezeStore, private readonly bank: Bank, private readonly queue: HoldQueue) {}
+
+          async send(payout: Payout): Promise<void> {
+            let frozen: boolean;
+            try {
+              frozen = await this.store.isFrozen(payout.account);
+            } catch (err) {
+              await this.queue.hold(payout, err); // no answer is not a "no": try again later
+              return;
+            }
+            if (frozen) throw new AccountFrozen(payout.account);
+            await this.bank.transfer(payout);
+          }
+        }
+      roles: { client: [24, 27], context: [6, 11], strategy: [8, 8], unknown: [9, 9], hold: [28, 29], member: [15, 17] }
+    again:
+      file: freeze.test.ts
+      source: |
+        // freeze.test.ts: cut this worker's member off, then freeze the account
+        test("no payout leaves after a freeze", async () => {
+          const c = await TestCluster.start(3);
+          c.isolate(2); // the worker talks to member 2
+          await c.freeze(0, "acct-7"); // confirmed by members 0 and 1
+
+          await c.payoutsAt(2).send({ account: "acct-7", cents: 5_000 });
+
+          assert.equal(c.bank.transfers.length, 0);
+          assert.equal(c.queue.held.length, 1);
+        });
+    cost:
+      before: { text: payouts leave a frozen account, value: 0.9 }
+      after: { text: 0 sent · payouts wait while cut off, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: One method
+      note: 'The `etcd3` package builds a read step by step. `.serializable(true)` weakens it, and leaving that out keeps etcd''s linearizable default. `.options({ deadline })` passes a gRPC deadline, so a cut-off member turns into an error you can handle.'
+      seenIn: '`.serializable(true)` on `etcd3` reads. The MongoDB Node driver''s `readConcern: { level: "linearizable" }`.'
+
+  rust:
+    before:
+      file: freeze.rs
+      source: |
+        // freeze.rs: risk freezes an account by writing a key in etcd
+        impl FreezeStore {
+            pub async fn is_frozen(&self, account: &str) -> anyhow::Result<bool> {
+                // serializable: answered by the member we are connected to, fast
+                let opts = GetOptions::new().with_serializable();
+                let resp = self.kv.clone().get(format!("/freeze/{account}"), Some(opts)).await?;
+                Ok(!resp.kvs().is_empty())
+            }
+        }
+
+        impl Payouts {
+            pub async fn send(&self, payout: &Payout) -> anyhow::Result<()> {
+                if self.store.is_frozen(&payout.account).await? {
+                    bail!("account {} is frozen", payout.account);
+                }
+                self.bank.transfer(payout).await
+            }
+        }
+      roles: { client: [12, 16], context: [3, 7], member: [5, 5], hold: [16, 16] }
+      change:
+        - { after: 14, add: ['        }', '        sleep(Duration::from_millis(200)).await; // give the freeze time to arrive', '        if self.store.is_frozen(&payout.account).await? {', '            bail!("account {} is frozen", payout.account);'] }
+    after:
+      file: freeze.rs
+      source: |
+        // freeze.rs: say which reads need the newest value
+        pub enum Freeze { Frozen, Open, Unknown }
+
+        impl FreezeStore {
+            /// Linearizable: a freeze confirmed before the call is always seen.
+            pub async fn state(&self, account: &str) -> Freeze {
+                let mut kv = self.kv.clone();
+                let read = kv.get(format!("/freeze/{account}"), None); // etcd's default
+                match timeout(Duration::from_secs(1), read).await {
+                    Ok(Ok(resp)) if resp.kvs().is_empty() => Freeze::Open,
+                    Ok(Ok(_)) => Freeze::Frozen,
+                    Ok(Err(_)) | Err(_) => Freeze::Unknown,
+                }
+            }
+
+            /// May be behind. Only the dashboard calls it.
+            pub async fn frozen_for_display(&self, account: &str) -> anyhow::Result<bool> {
+                let opts = GetOptions::new().with_serializable();
+                let resp = self.kv.clone().get(format!("/freeze/{account}"), Some(opts)).await?;
+                Ok(!resp.kvs().is_empty())
+            }
+        }
+
+        impl Payouts {
+            pub async fn send(&self, payout: &Payout) -> anyhow::Result<()> {
+                match self.store.state(&payout.account).await {
+                    Freeze::Open => self.bank.transfer(payout).await,
+                    Freeze::Frozen => bail!("account {} is frozen", payout.account),
+                    Freeze::Unknown => self.queue.hold(payout).await, // no answer is not a "no"
+                }
+            }
+        }
+      roles: { client: [25, 26], context: [6, 12], strategy: [8, 8], unknown: [9, 12], hold: [29, 29], member: [17, 20] }
+    again:
+      file: tests/freeze.rs
+      source: |
+        // tests/freeze.rs: cut this worker's member off, then freeze the account
+        #[tokio::test]
+        async fn no_payout_after_freeze() {
+            let c = TestCluster::start(3).await;
+            c.isolate(2); // the worker talks to member 2
+            c.freeze(0, "acct-7").await; // confirmed by members 0 and 1
+
+            c.payouts_at(2).send(&Payout::new("acct-7", 5_000)).await.unwrap();
+
+            assert_eq!(c.bank.transfers(), 0);
+            assert_eq!(c.queue.held(), 1);
+        }
+    cost:
+      before: { text: payouts leave a frozen account, value: 0.9 }
+      after: { text: 0 sent · payouts wait while cut off, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: One option
+      note: 'In `etcd-client`, a read without options is linearizable and `GetOptions::new().with_serializable()` weakens it. An enum with an `Unknown` case suits this problem well, because the compiler makes the caller decide what to do when no majority answers.'
+      seenIn: '`GetOptions::with_serializable` in `etcd-client`. `ensure_linearizable` in `openraft`, with a read-index and a lease policy.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A payout for account 7 is about to go out. The worker asks whether the account is frozen, and it wants the newest confirmed answer.
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: The read goes out with no weakening option. The member it reaches may not answer from its own copy. It first has to learn, through the leader and a majority, how far the confirmed writes go.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: strategy
+  - text: A freeze that was confirmed before the read started is part of that majority's state, so the answer includes it. This is the clock rule of linearizability.
+    nodes: [strategy, context]
+    edges: [context>strategy]
+    role: context
+  - text: When this site is cut off, no majority answers. The read times out, and the worker holds the payout. The site has given up availability to keep the guarantee.
+    nodes: [strategy, hold]
+    edges: [strategy>hold]
+    role: hold
+  - text: The dashboard still reads the local copy. It stays fast and keeps working in the partition, and it may show a freeze late.
+    nodes: [context, member]
+    edges: [context>member]
+    role: member
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A client saves limit = 50 and gets a confirmation. One second later another client reads the limit and gets the old value. Is the store linearizable?
+    options:
+      - text: "No. The read started after the write was confirmed, so it had to return 50 or something newer."
+        correct: true
+        why: Right. Linearizable means the store acts like one copy that follows the clock. A confirmed write is visible to every read that starts later.
+      - text: "Yes, as long as the read returns 50 in the end."
+        why: That describes eventual consistency. Linearizable gives no grace period after the confirmation.
+      - text: "Yes, because the two clients are different, and only your own writes must be visible to you."
+        why: That is read-your-writes, a promise for one session. Linearizable covers all clients together.
+  engineer:
+    question: A three-replica store is split into a side with two replicas and a side with one. It must stay linearizable. What does the lone replica do with a read?
+    options:
+      - text: Refuses it or lets it time out, because it cannot know whether the other side has confirmed a newer write.
+        correct: true
+        why: Right. Any answer could be out of date. Giving up some answers is what "choosing consistency" means in CAP. The side with two replicas keeps working.
+      - text: Answers from its own copy, because CAP only limits writes.
+        why: A stale read breaks linearizability just as much as a lost write. The original proof uses exactly this case.
+      - text: Nothing special. A store with three replicas tolerates one failure, so both sides keep serving.
+        why: The store as a whole survives, through the side that has a majority. The lone replica cannot take part in one until the link is back.
+  deep:
+    question: Client B reads 500, which A wrote, and then writes 50. Client D reads 50 and then 500. Client B never talks to D. Which models allow this?
+    options:
+      - text: Only eventual. The write of 50 depends on the write of 500, and D saw them the wrong way round.
+        correct: true
+        why: Right. Reading a value and then writing makes the write depend on what was read. Causal consistency orders those two writes for everyone, and D's second read goes back behind the first one.
+      - text: Causal and eventual, because A and B are different clients and wrote concurrently.
+        why: They would be concurrent if B had not read 500 first. That read is what links the two writes.
+      - text: Sequential, causal and eventual, because only the clock order is broken.
+        why: Sequential needs one order in which 500 comes before 50 (B read it first) and D's reads need 50 before 500. No single order does both.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: History
+      example: who wrote what, who read what, and when
+      job: The evidence. A set of operations, each with a start, an end and a result.
+    - role: Model
+      example: linearizable, sequential, causal, eventual
+      job: The rule. It accepts some histories and rejects others.
+    - role: Strong read
+      example: IsFrozen
+      job: Asks a majority, sees every confirmed write, and fails when no majority is reachable.
+    - role: Weak read
+      example: FrozenForDisplay
+      job: Answers from the nearest copy. Fast, works alone, and may be behind.
+  useWhen:
+    - "A wrong answer does damage: locks and leases, unique names, account freezes, permission checks, the last item in stock. Use linearizable reads and writes."
+    - A user must see replies after questions and edits after what they edited, across sites that keep working alone. Causal is enough.
+    - Counters, feeds and dashboards, where a value from a moment ago does no harm. Eventual is enough.
+  avoidWhen:
+    - Do not pay for linearizable reads on pages that people only look at. Each one waits for a majority.
+    - Do not pick a weak read for a decision that sends money or grants access.
+  tradeoffs:
+    - A linearizable operation waits for other replicas even on a healthy network. PACELC names this cost, latency against consistency when there is no partition.
+    - During a partition, the side without a majority stops serving linearizable requests. Plan what the caller does then.
+    - Weaker models answer from anywhere, and move the work of handling old values and conflicts into your code.
+    - One store can offer several models. The choice is per read, so name the methods after what they promise.
+  lookalikes:
+    - name: Serializability
+      how: A promise about transactions over many objects. They act as if run one after another, in some order. It says nothing about the clock. Strict serializability adds the clock.
+    - name: The C in ACID
+      how: "Means that data obeys its rules, such as a balance that never goes below zero. The C in CAP means linearizability."
+    - name: Session guarantees
+      how: Read-your-writes and monotonic reads are promises for one user, covered in the lesson on replication lag. The models here cover what all clients see together.
+    - name: Quorum reads
+      how: R + W > N makes a read meet the latest finished write. Without more machinery it does not give linearizability.
+---
+
+## [concept] Consistency models and CAP
+
+**A <Term id="consistency-model">consistency model</Term> says which results reads may return, given the writes that happened. The strongest common one makes many copies act like one, and it cannot survive a network cut without refusing some requests.**
+
+Think of it as a judge. You bring a history, meaning who wrote what, who read what and when. The model says "this could have happened here" or "this could not". A stronger model accepts fewer histories, so your code has fewer surprises to handle.
+
+<Depth level={2}>
+Four models cover most conversations.
+
+- **<Term id="linearizability">Linearizable</Term>:** one order for everybody, and it follows the clock. A read that starts after a write was confirmed sees it.
+- **<Term id="sequential-consistency">Sequential</Term>:** one order for everybody, with each client's own steps in order. A client may be behind the clock.
+- **<Term id="causal-consistency">Causal</Term>:** an effect is never seen before its cause. Unrelated writes may be seen in different orders.
+- **<Term id="eventual-consistency">Eventual</Term>:** once the writes stop, the copies agree. Until then, no promise.
+</Depth>
+
+<Depth level={3}>
+The <Term id="cap-theorem">CAP theorem</Term> is narrower than its slogan. Its consistency is linearizability. Its availability means that every request eventually gets a response. Gilbert and Lynch showed that no service can have both when the network may lose messages. Two replicas that cannot talk either answer, and risk a wrong answer, or stay silent.
+
+It is not a menu with three items. Networks do get cut, so the only choice is what to do when that happens. Many systems fit neither side: a store with asynchronous followers can be neither linearizable nor available in CAP's sense.
+</Depth>
+
+## [problem] A freeze flag read from the nearest copy
+
+The risk team freezes an account by writing a key in etcd. Before each payout, a worker checks for the key. The check was copied from the dashboard, where it had been made fast with a serializable read, which lets the connected etcd member answer from its own copy.
+
+Read it once. The payout worker asks "is this account frozen?" and gets the answer to "was it frozen, as far as this member knows?".
+
+<Depth level={2}>
+Nothing is wrong with the member. It applies all writes in the right order, a little later than the leader. In terms of models, what a client sees through this one member is sequentially consistent and not linearizable. For a dashboard that is fine.
+</Depth>
+
+<Depth level={3}>
+The word is a trap here. In etcd, "serializable" names the weaker read. In databases, serializable is the strongest standard isolation level. The two uses share the idea of some serial order, and neither one mentions the clock.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** a payout that starts after an account freeze is confirmed must never be sent, even while a site is cut off.
+
+Last month a site lost its link for eleven minutes. Risk froze an account, got the confirmation, and the workers in the cut-off site kept paying out of it. The marked lines are the first fix. They wait 200 ms and check again.
+
+<Depth level={2}>
+The second check asks the same member, which is still cut off, and gets the same old answer. On a normal day the pause hides the lag and slows down every payout. A wait cannot turn a sequential read into a linearizable one, because the member has no way to tell that it is behind.
+</Depth>
+
+<Depth level={3}>
+Write the incident as a history and the fault is easy to name. The freeze has an end time. The check starts after it and returns the old state. No placement of the read inside its own interval explains that result, so the history is not linearizable. It is sequentially consistent, because you can place the read before the freeze if you ignore the clock.
+</Depth>
+
+## [morph] Ask for the newest answer, or for none
+
+Drag the slider. The payout check stops accepting whatever the local member knows. It goes through a majority, and when no majority answers, the payout is held.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The change has two halves, and teams often forget the second. The first is the stronger read. The second is a decision about what to do when it fails. If the code treated an error as "not frozen", the worker would still pay from a frozen account during a partition. Holding the payout is the availability you give up.
+
+The dashboard keeps its weak read under a name that says so. Models are chosen per read, not per system.
+</Depth>
+
+<Depth level={3}>
+In Raft-based stores a linearizable read does not have to be written to the log. The leader notes its commit index, exchanges heartbeats with a majority to confirm that it still leads, waits until its state machine has reached that index, and answers. This is the read-index method. A lease skips the heartbeat round and relies on bounded clock drift instead.
+</Depth>
+
+## [walk] Follow one payout check
+
+Account 7 was frozen a moment ago. Follow the check through a healthy network first, then through a cut one. Step through it with the numbered buttons.
+
+<Depth level={3}>
+A freeze that is confirmed after the check returns and before the bank call is a different case. The check and the freeze are correctly ordered, and the payout still leaves. A read tells you about one instant. To close that gap, the freeze and the payout must meet in one place, for example a fencing token that the bank gateway checks (see the lesson on leader election and fencing).
+</Depth>
+
+## [again] The same cut link, with the strong read
+
+The site is cut off again and risk freezes the account. The worker's check gets no answer within a second, and the payout goes to the hold queue. When the link returns, the check succeeds, sees the freeze, and the payout is rejected.
+
+<Depth level={2}>
+Other payouts from that site were held too, including those of healthy accounts. That is the bill. Tell the product owner in those words before choosing the strong read: "while a site is cut off, payouts from it wait". For money that is usually the right trade. For a like button it is not.
+</Depth>
+
+<Depth level={3}>
+There is a price on good days as well. Every strong read waits for a round trip between the leader and a majority. <Term id="pacelc">PACELC</Term> adds this to CAP: if there is a partition, choose availability or consistency; else, choose latency or consistency.
+</Depth>
+
+## [play] Be the judge
+
+Four clients read and write one payout limit. Move the bars, change what the reads returned, and watch four models judge the same history. Then cut the network and send the same requests to two rules.
+
+## [lens] How each language does it
+
+The model is a property of the store. Each client library only lets you choose it per call, and all four etcd clients keep the strong read as the default.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Look for this option in any store you use, and for its default. In etcd the default is linearizable. In Consul, a default read is almost always up to date but can be stale for a short time around a leader change, and `consistent` and `stale` are separate modes. In ZooKeeper, writes are linearizable and reads are not.
+</Depth>
+
+<Depth level={3}>
+You can test the claim. Jepsen records a history while it breaks the network, and hands it to a checker such as Knossos. Porcupine does the same job in Go. They search for an order that explains the history, as the playground does. The search is exponential in the worst case, so real tools split the history by key and keep each part short.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-consistency-models" />
+
+### Judge a history by hand
+
+| Ask | If the answer is no |
+|---|---|
+| Can I place each operation at one instant inside its own bar, so that every read returns the last write? | It is not linearizable |
+| Ignoring the clock, is there one order that keeps each client's steps in order and explains every read? | It is not sequential |
+| Does each client see every write after the writes it depends on? | It is not causal |
+| Do all copies agree some time after the writes stop? | It is not even eventual |
