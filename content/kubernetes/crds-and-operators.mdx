@@ -1,0 +1,543 @@
+---
+title: Custom resources and operators
+track: kubernetes
+group: Control loops
+order: 21
+summary: An operator is a control loop for an object of your own. It compares what is wanted with what exists, takes one safe step, and starts over. It must be able to find its earlier work, so that a crash or a repeated pass does not do the work twice.
+intent: Put the care of an application into a loop that can stop at any point, start again, and arrive at the same result.
+changeRequest: When a shop leaves, delete its database. And the operator is now restarted on every release, sometimes in the middle of its work.
+languages: [go, python, typescript, rust]
+glossary: [k8s-custom-resource-definition, k8s-operator, k8s-deterministic-name, k8s-status-subresource, k8s-finalizer, k8s-status-condition, observed-generation, idempotent-operation]
+
+prerequisites: [kubernetes/desired-state-and-reconcile, kubernetes/api-objects-labels-ownership]
+skills: [kubernetes, design]
+depths: [overview, engineer, deep]
+
+playground:
+  model: kubernetes-crds-and-operators
+  scenarios:
+    - try: "Press Crash during the order with the settings as they are."
+      notice: "You pay for two databases, and no pass will ever find the first one."
+    - try: "Reset, let the name be made from the object's UID, and press the same button."
+      notice: "One database. The second pass finds it under the name that it computed."
+    - try: "Run until nothing is left to do. Then change the size, delete the Secret and delete the database before you run again."
+      notice: "The operator repairs all three without knowing what happened. When nothing differs, a pass does nothing."
+    - try: "Delete the object, once with the finalizer and once without."
+      notice: "Without it, the object is gone at once and the database stays on the bill."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 130, h: 52, title: Shop team, sub: wants a database }
+      after:  { x: 12, y: 24, w: 130, h: 52, title: Shop team, sub: writes 5 lines }
+    - id: context
+      kind: context
+      before: { x: 216, y: 18, w: 332, h: 236, title: Event handler, sub: runs its steps once }
+      after:  { x: 418, y: 24, w: 130, h: 52, title: Operator, sub: compares, acts }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 216, y: 24, w: 130, h: 52, title: "" }
+      after:  { x: 216, y: 24, w: 130, h: 52, title: ShopDatabase, sub: acme }
+    - id: db
+      kind: concrete
+      before: { x: 236, y: 66, w: 292, h: 36, title: a database with a random name }
+      after:  { x: 298, y: 126, w: 250, h: 52, title: database shop-3f9a, sub: always found by its name }
+    - id: secret
+      kind: concrete
+      before: { x: 236, y: 112, w: 292, h: 36, title: a Secret for the shop }
+      after:  { x: 12, y: 126, w: 250, h: 52, title: Secret acme-db, sub: made again if it is missing }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 236, y: 204, w: 292, h: 36, title: a step for deleted shops }
+      after:  { x: 12, y: 208, w: 536, h: 44, title: a shop leaves, sub: "first the database goes, then the object" }
+  edges:
+    - { from: client, to: strategy, label: applies }
+    - { from: context, to: strategy, label: reads }
+    - { from: context, to: db }
+    - { from: strategy, to: secret, label: owns }
+
+code:
+  go:
+    before:
+      file: shopdb.go
+      source: |
+        // shopdb.go: called for every event about a ShopDatabase object
+        func (h *Handler) OnEvent(ctx context.Context, kind watch.EventType, shop *ShopDatabase) error {
+            if kind != watch.Added {
+                return nil
+            }
+            name := "db-" + rand.Text()
+            if err := h.cloud.Create(ctx, name, shop.Spec.SizeGB); err != nil { // billed from now on
+                return err
+            }
+            if err := h.writeSecret(ctx, shop, name); err != nil {
+                return err
+            }
+            return h.setStatus(ctx, shop, name) // the only note about the name
+        }
+      roles: { client: [2, 2], context: [2, 14], db: [6, 9], secret: [10, 12], change: [3, 5] }
+      change:
+        - { after: 2, add: ['    if kind == watch.Deleted { // a shop has left', '        return h.cloud.Delete(ctx, shop.Status.Database)', '    }'] }
+    after:
+      file: shopdb.go
+      source: |
+        // shopdb.go: one pass compares, takes one step, and may run again at any time
+        func (r *ShopReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+            var shop ShopDatabase
+            if err := r.Get(ctx, req.NamespacedName, &shop); err != nil {
+                return ctrl.Result{}, client.IgnoreNotFound(err)
+            }
+            name := "shop-" + string(shop.UID) // the same name in every pass
+            db, err := r.Cloud.Find(ctx, name) // nil if there is none
+            if err != nil {
+                return ctrl.Result{}, err
+            }
+            again := ctrl.Result{RequeueAfter: 10 * time.Second} // the cloud sends no events
+            leaving := !shop.DeletionTimestamp.IsZero()
+            switch {
+            case leaving && db != nil:
+                return again, r.Cloud.Delete(ctx, name)
+            case leaving:
+                controllerutil.RemoveFinalizer(&shop, cleanup)
+                return ctrl.Result{}, r.Update(ctx, &shop)
+            case controllerutil.AddFinalizer(&shop, cleanup): // true if it was missing
+                return ctrl.Result{}, r.Update(ctx, &shop)
+            case db == nil:
+                return again, r.Cloud.Create(ctx, name, shop.Spec.SizeGB)
+            case db.SizeGB != shop.Spec.SizeGB:
+                return again, r.Cloud.Resize(ctx, name, shop.Spec.SizeGB)
+            }
+            return r.publish(ctx, &shop, db) // the Secret and the status, if they differ
+        }
+      roles: { client: [3, 6], context: [2, 28], strategy: [3, 6], db: [7, 11], secret: [27, 27], change: [15, 19], read: [3, 11], hold: [20, 21], act: [22, 25], settled: [27, 27] }
+    again:
+      file: shopdb_test.go
+      source: |
+        // shopdb_test.go: stop after any step, start again, and count
+        func TestShopLeavesNothingBehind(t *testing.T) {
+            for crashAt := range 6 {
+                env := newEnv(t, shop("acme", 20))
+                env.runUntilCrash(crashAt)
+                env.settle()
+                require.Len(t, env.cloud.databases, 1) // one database, wherever it stopped
+                env.deleteShop("acme")
+                env.settle()
+                require.Empty(t, env.cloud.databases)
+            }
+        }
+    cost:
+      before: { text: "2 databases billed, 1 forgotten", value: 0.9 }
+      after: { text: "1 billed, 0 forgotten", value: 0.08 }
+    lens:
+      need: 4
+      needLabel: Core idiom
+      note: 'kubebuilder generates the CRD from your Go structs and their comments. controller-runtime supplies the queue, the cache and the retries, and `controllerutil` the finalizer helpers. It never runs two passes for the same object at once, so a pass needs no lock of its own.'
+      seenIn: 'controller-runtime and kubebuilder. cert-manager is an operator written in Go: its Certificate kind stands for a certificate that must exist and be renewed.'
+
+  python:
+    before:
+      file: shopdb.py
+      source: |
+        # shopdb.py: called for every event about a ShopDatabase object
+        def on_event(kind: str, shop: dict) -> None:
+            if kind != "ADDED":
+                return
+            name = f"db-{uuid.uuid4()}"
+            cloud.create(name, shop["spec"]["sizeGb"])  # billed from now on
+            write_secret(shop, name)
+            set_status(shop, {"database": name})  # the only note about the name
+      roles: { client: [2, 2], context: [2, 8], db: [5, 6], secret: [7, 7], change: [3, 4] }
+      change:
+        - { after: 2, add: ['    if kind == "DELETED":  # a shop has left', '        cloud.delete(shop["status"]["database"])', '        return'] }
+    after:
+      file: shopdb.py
+      source: |
+        # shopdb.py: one pass compares, takes one step, and may run again at any time
+        @kopf.on.create("shopdatabases")
+        @kopf.on.update("shopdatabases")
+        @kopf.on.resume("shopdatabases")  # when the operator starts
+        def reconcile(uid, spec, meta, **_):
+            name = f"shop-{uid}"  # the same name in every pass
+            db = cloud.find(name)  # None if there is none
+            if db is None:
+                cloud.create(name, spec["sizeGb"])
+                raise kopf.TemporaryError("ordered, will look again", delay=10)
+            if db.size_gb != spec["sizeGb"]:
+                cloud.resize(name, spec["sizeGb"])
+                raise kopf.TemporaryError("resized, will look again", delay=10)
+            publish(meta, db)  # the Secret and the status, if they differ
+
+
+        @kopf.on.delete("shopdatabases")  # kopf adds the finalizer, and removes it afterwards
+        def clean_up(uid, **_):
+            name = f"shop-{uid}"
+            if cloud.find(name) is not None:
+                cloud.delete(name)
+                raise kopf.TemporaryError("deleted, will look again", delay=10)
+      roles: { client: [2, 5], context: [2, 22], strategy: [2, 5], db: [6, 7], secret: [14, 14], change: [17, 22], read: [5, 7], hold: [17, 17], act: [8, 13], settled: [14, 14] }
+    again:
+      file: test_shopdb.py
+      source: |
+        # test_shopdb.py: stop after any step, start again, and count
+        @pytest.mark.parametrize("crash_at", range(6))
+        def test_shop_leaves_nothing_behind(env, crash_at):
+            env.create_shop("acme", size_gb=20)
+            env.run_until_crash(crash_at)
+            env.settle()
+            assert len(env.cloud.databases) == 1  # one database, wherever it stopped
+            env.delete_shop("acme")
+            env.settle()
+            assert env.cloud.databases == []
+    cost:
+      before: { text: "2 databases billed, 1 forgotten", value: 0.9 }
+      after: { text: "1 billed, 0 forgotten", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'kopf looks event-driven, with handlers for create, update and delete. It repeats a handler that raises, from its first line. So write each handler as a pass that finds earlier work. `@kopf.on.timer` adds a regular look for changes in the cloud, which send no event.'
+      seenIn: '`kopf` adds a finalizer when an operator has a delete handler. The CRD itself is a YAML file that you write and apply.'
+
+  typescript:
+    before:
+      file: shopdb.ts
+      source: |
+        // shopdb.ts: called for every event about a ShopDatabase object
+        export async function onEvent(kind: string, shop: ShopDatabase): Promise<void> {
+          if (kind !== "ADDED") return;
+          const name = `db-${randomUUID()}`;
+          await cloud.create(name, shop.spec.sizeGb); // billed from now on
+          await writeSecret(shop, name);
+          await setStatus(shop, { database: name }); // the only note about the name
+        }
+      roles: { client: [2, 2], context: [2, 8], db: [4, 5], secret: [6, 6], change: [3, 3] }
+      change:
+        - { after: 2, add: ['  if (kind === "DELETED") return cloud.delete(shop.status!.database!); // a shop has left'] }
+    after:
+      file: shopdb.ts
+      source: |
+        // shopdb.ts: one pass compares, takes one step, and may run again at any time
+        export async function reconcile(key: string): Promise<Next> {
+          const shop = await getShop(key);
+          if (!shop) return DONE;
+          const name = `shop-${shop.metadata.uid}`; // the same name in every pass
+          const db = await cloud.find(name); // undefined if there is none
+          const held = shop.metadata.finalizers?.includes(CLEANUP) ?? false;
+
+          if (shop.metadata.deletionTimestamp) {
+            if (db) { await cloud.delete(name); return AGAIN; }
+            if (held) await removeFinalizer(shop, CLEANUP);
+            return DONE;
+          }
+          if (!held) { await addFinalizer(shop, CLEANUP); return AGAIN; }
+          if (!db) { await cloud.create(name, shop.spec.sizeGb); return AGAIN; }
+          if (db.sizeGb !== shop.spec.sizeGb) { await cloud.resize(name, shop.spec.sizeGb); return AGAIN; }
+          await publish(shop, db); // the Secret and the status, if they differ
+          return DONE;
+        }
+        // AGAIN puts the key back on the queue for 10 seconds later: the cloud sends no events.
+      roles: { client: [3, 4], context: [2, 19], strategy: [3, 4], db: [5, 6], secret: [17, 17], change: [9, 13], read: [3, 7], hold: [14, 14], act: [15, 16], settled: [17, 18] }
+    again:
+      file: shopdb.test.ts
+      source: |
+        // shopdb.test.ts: stop after any step, start again, and count
+        for (const crashAt of [0, 1, 2, 3, 4, 5]) {
+          test(`a shop leaves nothing behind, crash at ${crashAt}`, async () => {
+            const env = newEnv({ name: "acme", sizeGb: 20 });
+            await env.runUntilCrash(crashAt);
+            await env.settle();
+            assert.equal(env.cloud.databases.length, 1); // one database, wherever it stopped
+            await env.deleteShop("acme");
+            await env.settle();
+            assert.equal(env.cloud.databases.length, 0);
+          });
+        }
+    cost:
+      before: { text: "2 databases billed, 1 forgotten", value: 0.9 }
+      after: { text: "1 billed, 0 forgotten", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The client library gives you informers and the API calls. The queue, the retries and the finalizer helpers are yours to write. Make sure that two passes for the same key never overlap: two `await`s in a row are enough for another pass to slip in between.'
+      seenIn: '`CustomObjectsApi` and `ApiextensionsV1Api` in `@kubernetes/client-node`.'
+
+  rust:
+    before:
+      file: shopdb.rs
+      source: |
+        // shopdb.rs: called for every event about a ShopDatabase object
+        pub async fn on_event(kind: Kind, shop: &ShopDatabase, ctx: &Ctx) -> Result<(), Error> {
+            if kind != Kind::Added {
+                return Ok(());
+            }
+            let name = format!("db-{}", Uuid::new_v4());
+            ctx.cloud.create(&name, shop.spec.size_gb).await?; // billed from now on
+            write_secret(ctx, shop, &name).await?;
+            set_status(ctx, shop, &name).await // the only note about the name
+        }
+      roles: { client: [2, 2], context: [2, 10], db: [6, 7], secret: [8, 8], change: [3, 5] }
+      change:
+        - { after: 2, add: ['    if kind == Kind::Deleted {', '        return ctx.cloud.delete(shop.database()).await; // a shop has left', '    }'] }
+    after:
+      file: shopdb.rs
+      source: |
+        // shopdb.rs: one pass compares, takes one step, and may run again at any time
+        async fn reconcile(shop: Arc<ShopDatabase>, ctx: Arc<Ctx>) -> Result<Action, Error> {
+            let api: Api<ShopDatabase> = Api::namespaced(ctx.client.clone(), &shop.namespace().unwrap());
+            finalizer(&api, CLEANUP, shop, |event| async { // adds the finalizer before the first Apply
+                match event {
+                    Event::Apply(shop) => apply(&shop, &ctx).await,
+                    Event::Cleanup(shop) => clean_up(&shop, &ctx).await,
+                }
+            })
+            .await
+            .map_err(|e| Error::Finalizer(Box::new(e)))
+        }
+
+        async fn apply(shop: &ShopDatabase, ctx: &Ctx) -> Result<Action, Error> {
+            let name = cloud_name(shop); // "shop-" and the UID: the same name in every pass
+            match ctx.cloud.find(&name).await? {
+                None => ctx.cloud.create(&name, shop.spec.size_gb).await?,
+                Some(db) if db.size_gb != shop.spec.size_gb => ctx.cloud.resize(&name, shop.spec.size_gb).await?,
+                Some(db) => return publish(ctx, shop, &db).await, // the Secret and the status, if they differ
+            }
+            Ok(Action::requeue(Duration::from_secs(10))) // the cloud sends no events
+        }
+
+        async fn clean_up(shop: &ShopDatabase, ctx: &Ctx) -> Result<Action, Error> {
+            let name = cloud_name(shop);
+            if ctx.cloud.find(&name).await?.is_some() {
+                ctx.cloud.delete(&name).await?;
+                return Err(Error::StillThere); // keeps the finalizer, and tries again
+            }
+            Ok(Action::await_change())
+        }
+      roles: { client: [2, 3], context: [2, 31], strategy: [2, 3], db: [15, 16], secret: [19, 19], change: [24, 31], read: [15, 16], hold: [4, 11], act: [17, 18], settled: [19, 19] }
+    again:
+      file: tests/shopdb.rs
+      source: |
+        // tests/shopdb.rs: stop after any step, start again, and count
+        #[tokio::test]
+        async fn a_shop_leaves_nothing_behind() {
+            for crash_at in 0..6 {
+                let mut env = Env::with_shop("acme", 20).await;
+                env.run_until_crash(crash_at).await;
+                env.settle().await;
+                assert_eq!(env.cloud.databases().len(), 1); // one database, wherever it stopped
+                env.delete_shop("acme").await;
+                env.settle().await;
+                assert!(env.cloud.databases().is_empty());
+            }
+        }
+    cost:
+      before: { text: "2 databases billed, 1 forgotten", value: 0.9 }
+      after: { text: "1 billed, 0 forgotten", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'kube-rs derives the CRD from a struct with `#[derive(CustomResource)]`. Its `finalizer` function splits a pass into `Event::Apply` and `Event::Cleanup`, and removes the finalizer only when the cleanup returns `Ok`. Its docs say that both must be idempotent.'
+      seenIn: '`kube::runtime::finalizer` and `kube::runtime::Controller` in the `kube` crate.'
+
+walk:
+  - text: The operator is told that acme needs a look. It is not told why. It reads the object, computes the name shop-3f9a, and asks the cloud provider whether that database exists.
+    nodes: [context, strategy, db]
+    edges: [context>strategy, context>db]
+    role: read
+  - text: Before the first order, it puts a finalizer on the object. From now on the object cannot vanish without a cleanup.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: hold
+  - text: No database is found, so it orders one under that name and ends the pass. If it crashes here, nothing is lost. The next pass computes the same name and finds the database.
+    nodes: [context, db]
+    edges: [context>db]
+    role: act
+  - text: Wanted and found agree. The operator writes the Secret and the status if they differ, and then it is quiet. The next pass will change nothing.
+    nodes: [strategy, secret]
+    edges: [strategy>secret]
+    role: settled
+
+checks:
+  overview:
+    question: "What does a CustomResourceDefinition do on its own, without an operator?"
+    options:
+      - text: The API server accepts, checks and stores objects of the new kind, and nothing else happens.
+        correct: true
+        why: Right. The definition adds the noun. The operator does the work.
+      - text: It starts the pods that the new kind describes.
+        why: The API server has no idea what your fields mean. Some controller has to act on them.
+      - text: It installs the operator that belongs to it.
+        why: The operator is a program that you deploy yourself, often as a Deployment.
+  engineer:
+    question: "An operator orders a cloud database, crashes, and starts again. What lets the next pass avoid a second order?"
+    options:
+      - text: It computes the same name from the object, and asks the provider for it before it orders.
+        correct: true
+        why: Right. The outside world is the record, and the name is the key to it.
+      - text: It stores the database's name in the status right after the order.
+        why: The crash happened between the two. Whatever you store afterwards can be missing.
+      - text: Kubernetes delivers each event exactly once.
+        why: There is no such promise. After a restart, the operator sees every object again.
+  deep:
+    question: "Every time the operator writes the status, its own write wakes it up, and it writes again. What is the right fix?"
+    options:
+      - text: Write the status only if it differs from what is there, and keep changing values such as the present time out of it.
+        correct: true
+        why: Right. Then a settled pass writes nothing, and nothing wakes the operator.
+      - text: Ignore every event that comes less than a minute after a write.
+        why: A real change in that minute would be missed.
+      - text: Write the status only once, when the object is created.
+        why: Then it stops telling the truth as soon as something changes.
+
+reference:
+  roles:
+    - role: Definition
+      example: "kind ShopDatabase, with sizeGb from 10 to 500"
+      job: Teaches the API server the new kind, and rejects objects that do not fit its schema.
+    - role: Custom object
+      example: "acme, 20 GB"
+      job: Says what is wanted in spec, and shows what was found in status.
+    - role: Operator
+      example: a Deployment with one active pod
+      job: Compares and takes one step, again and again.
+    - role: Finalizer
+      example: "shops.example.com/cleanup"
+      job: Keeps a deleted object until the operator has cleaned up outside.
+    - role: Outside world
+      example: a database at a cloud provider
+      job: Holds what the operator made. Kubernetes neither watches it nor deletes it.
+  useWhen:
+    - Write an operator if the same careful steps are done by hand for many instances of an application.
+    - Use one to manage something outside the cluster with the same tools and the same access rules as everything else.
+    - Look for an existing operator first. Certificates, databases and message brokers have them.
+  avoidWhen:
+    - Do not write one to install a few fixed objects. A Helm chart or plain manifests do that.
+    - Do not use one for work that happens once. That is a Job.
+    - Do not store large or fast-changing data in custom objects. They live in etcd with everything else.
+  tradeoffs:
+    - Users get a small, checked interface. You get a program that must run, be upgraded and be watched like any other.
+    - A finalizer prevents forgotten resources. If the operator is gone, it also prevents the deletion.
+    - One step per pass is easy to test and to resume. It takes a few more passes.
+  lookalikes:
+    - name: Built-in controller
+      how: The same loop for a kind that comes with Kubernetes, such as a ReplicaSet.
+    - name: Terraform
+      how: Also compares and changes. It runs when somebody starts it, and an operator runs all the time.
+    - name: Admission webhook
+      how: Is asked while an object is written, and must answer at once. It cannot follow up later.
+---
+
+## [concept] Custom resources and operators
+
+**An <Term id="k8s-operator">operator</Term> is a control loop for an object of your own. It compares what the object asks for with what exists, takes one safe step, and starts over. It must reach the same result if it runs twice, or if it stops halfway.**
+
+First you teach Kubernetes a new kind with a <Term id="k8s-custom-resource-definition">CustomResourceDefinition</Term>. Now a team can write "ShopDatabase acme, 20 GB" and apply it. Kubernetes stores it and does nothing more. The operator is the program that reads it and makes it true.
+
+<Depth level={2}>
+The [reconcile loop](/kubernetes/desired-state-and-reconcile/) itself is the same as in a built-in controller. What is new is the work. A ReplicaSet counts pods, and all of them are in the API server. An operator often works on things that Kubernetes cannot see: a cloud database, a DNS record, an account at a provider.
+</Depth>
+
+<Depth level={3}>
+The new kind gets the rest of the machinery for free. The API server checks it against the schema, removes fields that the schema does not know, stores it in etcd, and serves watches. `kubectl` and RBAC work with it too.
+</Depth>
+
+## [problem] A handler that does it all at once
+
+Each shop on a platform needs its own database at a cloud provider. A team defines the kind `ShopDatabase` and writes a handler. When an object is added, it orders the database, writes the password into a Secret, and notes the database's name in the status. It has worked for forty shops.
+
+<Depth level={2}>
+The handler treats "added" as "new". After a restart, a watch that starts from a fresh list reports every existing object as added. The handler would order forty more databases. The team knows this, and has added a list of names to skip.
+</Depth>
+
+<Depth level={3}>
+The order and the note about it go to two different systems. No transaction covers both. [Sagas](/distributed-systems/sagas-and-outbox/) have the same gap between two steps, and the same cure: each step must be safe to repeat.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** when a shop leaves, delete its database. And the operator is now restarted on every release, sometimes in the middle of its work.
+
+A step for deleted objects is quickly added. Then a release stops the handler right after an order. The database exists, and its random name was never written down. The restarted handler orders another one. The next month's bill has two databases for acme, and one of them belongs to nobody.
+
+<Depth level={2}>
+The new step has a hole as well. If a shop is deleted while the handler is down, the event is gone, and so is the object. Nothing in the cluster says that there ever was a database.
+</Depth>
+
+<Depth level={3}>
+Writing the name into the status before the order looks like a repair, and it is a good one if every pass then reads it. It has a price: the status can be lost, for example when objects are restored from a backup without it. A name that is computed needs no storage.
+</Depth>
+
+## [morph] Find it, then decide
+
+Drag the slider. The handler with its fixed list of steps becomes a loop around the object. The database gets a <Term id="k8s-deterministic-name">name made from the object's UID</Term>, so each pass can look for it. A <Term id="k8s-finalizer">finalizer</Term> holds the object back until the database is gone.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Look at the order of the steps. The finalizer comes before the database. If it came after, a crash in between would leave a database whose object can vanish. On the way out it is the other way round: first the database, then the finalizer.
+</Depth>
+
+<Depth level={3}>
+Use the UID and not the name of the object. Someone may delete `acme` and create a new `acme`. The new one has another UID, so it does not take over the old shop's database. If you want it to, that is a decision to make on purpose.
+</Depth>
+
+## [walk] Follow a new shop
+
+A team applies the object acme. Step through the passes with the numbered buttons.
+
+<Depth level={3}>
+Asking first and ordering then is safe only if nobody else orders in between. A controller library runs one pass per object at a time, and leader election keeps a second copy of the operator idle. As a last guard, choose a provider call that refuses a name that exists, or one that accepts an [idempotency key](/distributed-systems/reliable-links-and-idempotency/).
+</Depth>
+
+## [again] The same release night
+
+The operator is stopped at a random step and starts again. It looks for the database, finds it, and goes on with what is missing. When a shop leaves, its object stays visible as being deleted for some seconds, until its database is gone. The bill has one line per shop.
+
+<Depth level={2}>
+This gives you a strong test. Stop the operator after every single step, start it again, and check that the end is the same. If it is, crashes and missed events are covered too, because the operator treats them all alike.
+</Depth>
+
+<Depth level={3}>
+Kubernetes sends no event when somebody deletes the database at the provider. The operator has to look again from time to time. That is why the pass asks to be run again later. Spread these visits, because a restart queues every object at once and the provider will limit your calls.
+</Depth>
+
+## [play] Crash it at the worst moment
+
+Run the operator pass by pass. Crash it right after it has ordered a database, change things behind its back, and delete the object. Watch the list of what you pay for.
+
+## [lens] How each language does it
+
+The loop is the same in every language. The libraries differ in how much of it they bring. controller-runtime and kube-rs have the queue, the retries and helpers for finalizers. kopf hides the loop behind decorators. In TypeScript you build more of it yourself.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Whatever the library, keep the decision apart from the action. A pure function that takes the object and what was found, and returns the next step, can be tested without a cluster. The playground on this page is built that way.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="kubernetes-crds-and-operators" />
+
+### What a good status says
+
+The spec belongs to the user and the status to the operator. Turn on the <Term id="k8s-status-subresource">status subresource</Term> in the definition, so that neither can overwrite the other's half.
+
+| Field | What it tells the reader |
+|---|---|
+| `observedGeneration` | which version of the spec the operator has handled. If it is lower than `metadata.generation`, the status is about an older wish |
+| <Term id="k8s-status-condition">conditions</Term> | for each aspect a type, a status, a reason and a message, such as Ready, False, Resizing |
+| the name of the outside resource | where to look at the provider. Treat it as information, and compute it again in each pass |
+
+### An object that will not go away
+
+A deleted object with a finalizer waits for its operator. If the operator was uninstalled first, the object waits for ever. So delete the custom objects first, then the operator, then the definition. Deleting the definition deletes all objects of its kind.
