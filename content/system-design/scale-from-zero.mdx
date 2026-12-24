@@ -1,0 +1,617 @@
+---
+title: From one server to millions of users
+track: system-design
+group: Foundations
+order: 3
+summary: A system serves what its fullest tier can carry. Growing that tier raises the limit and moves it somewhere else; growing any other tier changes nothing. Find the limit, add one box, measure again.
+intent: Know which box to add next, and be able to say in advance what it will and will not fix.
+changeRequest: Demand doubles when the tour goes on sale. Double the web servers so the site can take it.
+languages: [go, python, typescript, rust]
+glossary: [bottleneck-tier, stateless-tier, scale-out, cache-aside, cache-hit-ratio, replication-lag, utilisation, saturation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/back-of-envelope-estimation]
+skills: [scalability, system-design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-scale-from-zero
+  scenarios:
+    - try: "Predict, then press Double web servers."
+      notice: "Served stays at 1,000. The web servers get less busy, the database is still full, and you pay for two more machines."
+    - try: "Press Undo, then Add a cache node, then Double web servers."
+      notice: "The cache takes most reads off the database, so the limit moves to the web servers. Now the same web servers that did nothing raise the total to 2,400."
+    - try: "Go on to 8,000 requests/s and, with a cache in place, add read replicas one at a time."
+      notice: "Each replica helps less than the one before. Every copy must apply every write, so writes set a ceiling that replicas cannot lift."
+    - try: "Reach 30,000 requests/s with no step that changes nothing."
+      notice: "The limit moves between the database, the web servers and even the cache itself. Reading it before each step is the whole skill."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 10, y: 100, w: 96, h: 56, title: Buyers, sub: 2,000/s }
+      after:  { x: 10, y: 18, w: 96, h: 56, title: Buyers, sub: 2,000/s }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Web tier, sub: room to spare }
+      after:  { x: 180, y: 18, w: 136, h: 56, title: Event page, sub: cache first }
+    - id: web
+      kind: concrete
+      before: { x: 200, y: 84, w: 150, h: 48, title: web 1 + 2 }
+      after:  { x: 180, y: 104, w: 136, h: 48, title: web 1 + 2 }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 400, y: 18, w: 150, h: 56, title: "" }
+      after:  { x: 400, y: 18, w: 150, h: 56, title: Shared cache, sub: 90% of reads }
+    - id: db
+      kind: concrete
+      before: { x: 444, y: 100, w: 106, h: 56, title: Database, sub: 100% busy }
+      after:  { x: 430, y: 170, w: 120, h: 56, title: Database, sub: 38% busy }
+    - id: newnode
+      kind: concrete
+      appears: change
+      before: { x: 200, y: 176, w: 150, h: 48, title: web 3 + 4 }
+      after:  { x: 180, y: 182, w: 136, h: 48, title: web 3 + 4 }
+  edges:
+    - { from: client, to: context, label: page }
+    - { from: context, to: strategy, label: get }
+    - { from: context, to: db, label: read }
+    - { from: newnode, to: strategy, label: get }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: events.go
+      source: |
+        // events.go
+        const webServers = 2 // rendered into the deployment
+
+        type Server struct {
+            db   *pgxpool.Pool // one database, shared by every web server
+            page *template.Template
+        }
+
+        func (s *Server) EventPage(w http.ResponseWriter, r *http.Request) {
+            ev, err := loadEvent(r.Context(), s.db, r.PathValue("id")) // 5 queries per view
+            if err != nil {
+                http.Error(w, "event unavailable", http.StatusServiceUnavailable)
+                return
+            }
+            _ = s.page.Execute(w, ev)
+        }
+      roles: { web: [2, 2], db: [5, 5], context: [9, 16] }
+      change:
+        - { line: 2, replace: "const webServers = 4 // rendered into the deployment" }
+    after:
+      file: events.go
+      source: |
+        // events.go
+        const webServers = 4 // helps now, because the database is no longer full
+
+        type Server struct {
+            db    *pgxpool.Pool
+            cache *redis.Client // shared by every web server
+            page  *template.Template
+        }
+
+        func (s *Server) event(ctx context.Context, id string) (Event, error) {
+            key := "event:" + id
+            var ev Event
+            if b, err := s.cache.Get(ctx, key).Bytes(); err == nil && json.Unmarshal(b, &ev) == nil {
+                return ev, nil // most views stop here
+            }
+            ev, err := loadEvent(ctx, s.db, id) // a miss, or the cache is down
+            if err != nil {
+                return Event{}, err
+            }
+            if b, err := json.Marshal(ev); err == nil {
+                s.cache.Set(ctx, key, b, 30*time.Second)
+            }
+            return ev, nil
+        }
+
+        func (s *Server) EventPage(w http.ResponseWriter, r *http.Request) {
+            ev, err := s.event(r.Context(), r.PathValue("id"))
+            if err != nil {
+                http.Error(w, "event unavailable", http.StatusServiceUnavailable)
+                return
+            }
+            _ = s.page.Execute(w, ev)
+        }
+      roles: { web: [2, 2], newnode: [2, 2], strategy: [6, 6], context: [26, 33], hit: [13, 15], db: [16, 19], fill: [20, 22] }
+    again:
+      file: capacity_test.go
+      source: |
+        // capacity_test.go: before the next doubling, ask which tier runs out first
+        type Tier struct {
+            Name   string
+            PerBox int // requests/s one box carried in the load test
+            Boxes  int
+        }
+
+        func (t Tier) Capacity() int { return t.PerBox * t.Boxes }
+
+        func Limit(tiers []Tier) Tier {
+            return slices.MinFunc(tiers, func(a, b Tier) int { return cmp.Compare(a.Capacity(), b.Capacity()) })
+        }
+
+        func TestNextBoxIsAWebServer(t *testing.T) {
+            got := Limit([]Tier{{"web", 600, 4}, {"cache", 11_000, 1}, {"database", 5_200, 1}})
+            if got.Name != "web" || got.Capacity() != 2_400 {
+                t.Fatalf("limit is %s at %d/s", got.Name, got.Capacity())
+            }
+        }
+    cost:
+      before: { text: "2 → 4 web servers · still 1,000/s", value: 0.9 }
+      after: { text: "cache + 4 web servers · 2,400/s", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'A Go server uses every core in one process, so one process per machine is normal. Each process has its own connection pool: `pgxpool` takes `MaxConns`, `database/sql` takes `SetMaxOpenConns`. Multiply by the number of servers before you add more.'
+      seenIn: '`pgxpool.Config.MaxConns`. `sql.DB.SetMaxOpenConns`. `go-redis`. `http.Server.Shutdown` for replacing servers without dropping requests.'
+
+  python:
+    before:
+      file: events.py
+      source: |
+        # events.py
+        WEB_SERVERS = 2  # rendered into the deployment
+
+        app = FastAPI()
+        db: asyncpg.Pool  # one database, shared by every web server
+
+        @app.get("/events/{event_id}")
+        async def event_page(event_id: str) -> Event:
+            event = await load_event(db, event_id)  # 5 queries per view
+            if event is None:
+                raise HTTPException(status_code=404)
+            return event
+      roles: { web: [2, 2], db: [5, 5], context: [7, 12] }
+      change:
+        - { line: 2, replace: "WEB_SERVERS = 4  # rendered into the deployment" }
+    after:
+      file: events.py
+      source: |
+        # events.py
+        WEB_SERVERS = 4  # helps now, because the database is no longer full
+
+        app = FastAPI()
+        db: asyncpg.Pool
+        cache: redis.asyncio.Redis  # shared by every web server
+
+        async def cached_event(event_id: str) -> Event | None:
+            key = f"event:{event_id}"
+            try:
+                if hit := await cache.get(key):
+                    return Event.model_validate_json(hit)  # most views stop here
+            except redis.RedisError:
+                pass  # the cache is down: fall through to the database
+            event = await load_event(db, event_id)
+            if event is not None:
+                with contextlib.suppress(redis.RedisError):
+                    await cache.set(key, event.model_dump_json(), ex=30)
+            return event
+
+        @app.get("/events/{event_id}")
+        async def event_page(event_id: str) -> Event:
+            event = await cached_event(event_id)
+            if event is None:
+                raise HTTPException(status_code=404)
+            return event
+      roles: { web: [2, 2], newnode: [2, 2], strategy: [6, 6], hit: [10, 14], db: [15, 15], fill: [16, 18], context: [21, 26] }
+    again:
+      file: test_capacity.py
+      source: |
+        # test_capacity.py: before the next doubling, ask which tier runs out first
+        @dataclass(frozen=True)
+        class Tier:
+            name: str
+            per_box: int  # requests/s one box carried in the load test
+            boxes: int
+
+            @property
+            def capacity(self) -> int:
+                return self.per_box * self.boxes
+
+        def limit(tiers: list[Tier]) -> Tier:
+            return min(tiers, key=lambda t: t.capacity)
+
+        def test_next_box_is_a_web_server():
+            got = limit([Tier("web", 600, 4), Tier("cache", 11_000, 1), Tier("database", 5_200, 1)])
+            assert (got.name, got.capacity) == ("web", 2_400)
+    cost:
+      before: { text: "2 → 4 web servers · still 1,000/s", value: 0.9 }
+      after: { text: "cache + 4 web servers · 2,400/s", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'With the GIL, a Python web server usually runs several worker processes per machine. Each worker has its own pool, so database connections are pool size × workers × machines. Adding workers can fill the database without serving anyone faster.'
+      seenIn: '`uvicorn --workers`. `asyncpg.create_pool(max_size=...)`. `redis.asyncio.Redis`. Django''s cache framework.'
+
+  typescript:
+    before:
+      file: events.ts
+      source: |
+        // events.ts
+        export const webServers = 2; // rendered into the deployment
+
+        const db = new Pool(); // one database, shared by every web server
+
+        app.get("/events/:id", async (req, res) => {
+          const event = await loadEvent(db, req.params.id); // 5 queries per view
+          if (!event) {
+            res.sendStatus(404);
+            return;
+          }
+          res.render("event", { event });
+        });
+      roles: { web: [2, 2], db: [4, 4], context: [6, 13] }
+      change:
+        - { line: 2, replace: "export const webServers = 4; // rendered into the deployment" }
+    after:
+      file: events.ts
+      source: |
+        // events.ts
+        export const webServers = 4; // helps now, because the database is no longer full
+
+        const db = new Pool();
+        const cache = new Redis(process.env.REDIS_URL!); // shared by every web server
+
+        async function cachedEvent(id: string): Promise<EventData | null> {
+          const key = `event:${id}`;
+          const hit = await cache.get(key).catch(() => null); // cache down: treat as a miss
+          if (hit) return JSON.parse(hit) as EventData; // most views stop here
+
+          const event = await loadEvent(db, id);
+          if (event) {
+            await cache.set(key, JSON.stringify(event), "EX", 30).catch(() => {});
+          }
+          return event;
+        }
+
+        app.get("/events/:id", async (req, res) => {
+          const event = await cachedEvent(req.params.id);
+          if (!event) {
+            res.sendStatus(404);
+            return;
+          }
+          res.render("event", { event });
+        });
+      roles: { web: [2, 2], newnode: [2, 2], strategy: [5, 5], hit: [9, 10], db: [12, 12], fill: [13, 15], context: [19, 26] }
+    again:
+      file: capacity.test.ts
+      source: |
+        // capacity.test.ts: before the next doubling, ask which tier runs out first
+        interface Tier { name: string; perBox: number; boxes: number } // perBox: from the load test
+
+        const capacity = (t: Tier) => t.perBox * t.boxes;
+        const limit = (tiers: Tier[]) => tiers.reduce((a, b) => (capacity(b) < capacity(a) ? b : a));
+
+        test("the next box is a web server", () => {
+          const got = limit([
+            { name: "web", perBox: 600, boxes: 4 },
+            { name: "cache", perBox: 11_000, boxes: 1 },
+            { name: "database", perBox: 5_200, boxes: 1 },
+          ]);
+          assert.equal(got.name, "web");
+          assert.equal(capacity(got), 2_400);
+        });
+    cost:
+      before: { text: "2 → 4 web servers · still 1,000/s", value: 0.9 }
+      after: { text: "cache + 4 web servers · 2,400/s", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'A Node process runs your JavaScript on one thread, so filling a machine takes several processes, through `node:cluster` or several containers. Each process is one more pool on the database: `pg` opens up to 10 connections per `Pool` by default.'
+      seenIn: '`node:cluster`. `pg` `Pool` with `max`. `ioredis`. `server.close()` for draining a server before it is replaced.'
+
+  rust:
+    before:
+      file: events.rs
+      source: |
+        // events.rs
+        pub const WEB_SERVERS: u32 = 2; // rendered into the deployment
+
+        #[derive(Clone)]
+        struct App {
+            db: PgPool, // one database, shared by every web server
+        }
+
+        async fn event_page(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Event>, StatusCode> {
+            let event = load_event(&app.db, &id) // 5 queries per view
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok(Json(event))
+        }
+      roles: { web: [2, 2], db: [6, 6], context: [9, 14] }
+      change:
+        - { line: 2, replace: "pub const WEB_SERVERS: u32 = 4; // rendered into the deployment" }
+    after:
+      file: events.rs
+      source: |
+        // events.rs
+        pub const WEB_SERVERS: u32 = 4; // helps now, because the database is no longer full
+
+        #[derive(Clone)]
+        struct App {
+            db: PgPool,
+            cache: ConnectionManager, // redis::aio, shared by every web server
+        }
+
+        async fn cached_event(app: &App, id: &str) -> Result<Event, sqlx::Error> {
+            let key = format!("event:{id}");
+            let mut cache = app.cache.clone(); // cheap: clones share one connection
+            let hit: Option<String> = cache.get(&key).await.unwrap_or(None); // cache down: a miss
+            if let Some(event) = hit.and_then(|s| serde_json::from_str(&s).ok()) {
+                return Ok(event); // most views stop here
+            }
+            let event = load_event(&app.db, id).await?;
+            if let Ok(json) = serde_json::to_string(&event) {
+                let _: Result<(), _> = cache.set_ex(&key, json, 30).await;
+            }
+            Ok(event)
+        }
+
+        async fn event_page(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Event>, StatusCode> {
+            let event = cached_event(&app, &id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok(Json(event))
+        }
+      roles: { web: [2, 2], newnode: [2, 2], strategy: [7, 7], hit: [13, 16], db: [17, 17], fill: [18, 20], context: [24, 29] }
+    again:
+      file: tests/capacity.rs
+      source: |
+        // tests/capacity.rs: before the next doubling, ask which tier runs out first
+        struct Tier {
+            name: &'static str,
+            per_box: u32, // requests/s one box carried in the load test
+            boxes: u32,
+        }
+
+        impl Tier {
+            fn capacity(&self) -> u32 {
+                self.per_box * self.boxes
+            }
+        }
+
+        fn limit(tiers: &[Tier]) -> Option<&Tier> {
+            tiers.iter().min_by_key(|t| t.capacity())
+        }
+
+        #[test]
+        fn next_box_is_a_web_server() {
+            let tiers = [
+                Tier { name: "web", per_box: 600, boxes: 4 },
+                Tier { name: "cache", per_box: 11_000, boxes: 1 },
+                Tier { name: "database", per_box: 5_200, boxes: 1 },
+            ];
+            let got = limit(&tiers).unwrap();
+            assert_eq!((got.name, got.capacity()), ("web", 2_400));
+        }
+    cost:
+      before: { text: "2 → 4 web servers · still 1,000/s", value: 0.9 }
+      after: { text: "cache + 4 web servers · 2,400/s", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'A tokio server uses every core in one process, and the web tier is often far from full. That makes the database the likely first limit. `PgPoolOptions::max_connections` caps each process; the database sees that number times your servers.'
+      seenIn: '`sqlx::postgres::PgPoolOptions`. `redis::aio::ConnectionManager`. `axum::serve(...).with_graceful_shutdown(...)`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A buyer opens an event page. A load balancer picks any web server. That works because the servers keep nothing about the buyer between requests.
+    nodes: [client, context, web]
+    edges: [client>context]
+    role: context
+  - text: The page asks the shared cache first. In this lesson's numbers nine reads in ten end here, and the database never hears about them.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: hit
+  - text: On a miss the page reads the database. The database now does about a fifth of its earlier work per request, so its limit rises from 1,000 to about 5,200 requests/s.
+    nodes: [context, db]
+    edges: [context>db]
+    role: db
+  - text: The page stores the result for 30 seconds, so the next buyers hit the cache. They may see an event up to 30 seconds old, which is the price of this step.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: fill
+  - text: The limit is now the web tier, at 1,200/s for two servers. The two extra servers that changed nothing before now take the site to 2,400/s.
+    nodes: [newnode, strategy]
+    edges: [newnode>strategy]
+    role: newnode
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: The database is 100% busy and the web servers are half idle. You add two web servers. What happens to the number of requests served?
+    options:
+      - text: It stays about the same.
+        correct: true
+        why: Right. Every request still needs the full database. The new servers only add idle capacity in a tier that already had some.
+      - text: It rises in proportion to the new servers.
+        why: Only when the web tier is the limit. Here it was already half idle.
+      - text: It doubles, because the load balancer spreads the work.
+        why: The balancer spreads work over web servers. The database still gets all of the queries.
+  engineer:
+    question: A cache now answers 90% of reads, and the database is full again. Most of its remaining work is purchases. What raises the limit?
+    options:
+      - text: Splitting the database into shards, so each machine takes part of the writes.
+        correct: true
+        why: Right. The remaining work is writes, and only splitting the data divides writes between machines.
+      - text: More read replicas.
+        why: Every replica applies every write, so replicas cannot lift a limit made of writes.
+      - text: More cache nodes.
+        why: The cache already removed the reads. It does nothing for the writes that are left.
+  deep:
+    question: The health check of each web server runs a query on the shared database. The database slows down for a minute. What can go wrong?
+    options:
+      - text: Every server fails its check at once and the balancer takes the whole web tier out.
+        correct: true
+        why: Right. A shared dependency makes all checks fail together, so a slow minute becomes a full outage. Check that the server itself can answer, and watch the database separately.
+      - text: The balancer sends all traffic to the server with the fastest database.
+        why: All servers share one database, so none is faster.
+      - text: Nothing, because health checks do not count as traffic.
+        why: The check result decides who gets traffic. If all fail, there may be nobody left to send it to.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Load balancer
+      example: a proxy or a cloud load balancer in front of the web tier
+      job: Sends each request to a healthy web server. It must itself be redundant, or it is a new single point of failure.
+    - role: Stateless web tier
+      example: identical servers with sessions in a shared store or a signed cookie
+      job: Lets you add, replace and lose servers without anyone being logged out.
+    - role: Cache and CDN
+      example: Redis for event pages, a CDN for images and scripts
+      job: Take repeated reads away from the database and the web servers.
+    - role: Database primary, replicas, shards
+      example: { go: "pgxpool per role", python: "one asyncpg pool per role", typescript: "one pg Pool per role", rust: "one PgPool per role" }
+      job: The primary takes writes, replicas take reads, shards split both.
+    - role: Queue
+      example: receipts, emails and seat-map images done by workers
+      job: Moves slow work out of the request and evens out short peaks.
+  useWhen:
+    - A tier is measured near its limit, or an estimate says it will be there before you can react.
+    - You are about to buy or add machines and want to know what they will change.
+    - A system got more machines and did not get faster.
+  avoidWhen:
+    - One machine with headroom serves the load. Every added tier is more to run and one more way to fail.
+    - The limit is one slow query or a missing index. Fix that before adding a box.
+    - Nobody has measured which tier is full. Measure first.
+  tradeoffs:
+    - A bigger machine needs no code change, but it has a top size and is still one machine to lose.
+    - A cache or a replica buys read capacity and brings stale reads with it.
+    - A queue makes the page fast and the work late. A backlog is a delay users can notice.
+    - Shards lift the write limit and make joins, transactions and resharding harder, so they come late.
+  lookalikes:
+    - name: Performance tuning
+      how: Makes each request cheaper. Scaling lets more machines share the requests. Cheaper requests raise every limit without a new box.
+    - name: High availability
+      how: Adds copies so a failure is survived. Two half-busy servers are for availability; they do not both count as spare capacity.
+    - name: Microservices
+      how: Split code by function, mostly so teams can work apart. One application behind a load balancer can scale a long way without them.
+---
+
+## [concept] From one server to millions of users
+
+**A system serves only what its fullest tier can carry, so the next box is worth buying only if it goes to that tier.**
+
+The usual path starts with everything on one machine. The database moves to its own machine, web servers multiply behind a load balancer, a cache and replicas take the reads, slow work goes to a queue, and at last the database is split. Each step removes the current <Term id="bottleneck-tier">bottleneck tier</Term> and uncovers the next one.
+
+<Depth level={2}>
+The order of that list is typical, not fixed. A site that serves video may reach its network limit first, and a payments ledger its write limit. Let the measured limit choose the step.
+
+There are four ways to add capacity: a bigger machine, more copies (<Term id="scale-out">scaling out</Term>), split data, and split functions. They can be combined, and the first one needs no code change.
+</Depth>
+
+<Depth level={3}>
+The model behind this page is a minimum. If each tier i can carry cᵢ requests per second, the system carries min(cᵢ). Raising any cᵢ that is not the minimum leaves the result where it was. Real tiers also slow down well before 100%, as the lesson Queues and the utilisation cliff shows, so plan with a target such as 60 to 70% busy.
+</Depth>
+
+## [problem] A ticket site that needs to grow
+
+Two web servers sit behind a load balancer and share one database. Every event page runs five queries. The site serves 1,000 requests a second at its best. The web servers use most of their CPU at that point, so they look like the obvious thing to add.
+
+<Depth level={2}>
+The web tier is ready to grow because it is a <Term id="stateless-tier">stateless tier</Term>. Sessions are in a shared store. If they were in each server's memory, a buyer whose next request landed on another server would be logged out, and no server could be removed safely.
+</Depth>
+
+<Depth level={3}>
+In the numbers used here, a web server carries 600 requests a second and the database does 5,000 read-sized units of work a second. An average request costs 5 units: 4.5 of reads from pages and 0.5 of writes from purchases. So the web tier carries 1,200 and the database 1,000.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** demand doubles when the tour goes on sale. Double the web servers so the site can take it.
+
+The marked line goes from 2 to 4. The deploy is clean, the new servers are healthy, and the site still serves 1,000 requests a second. All four servers now wait on the same full database. The graph that looked worst, web CPU, falls by half, and buyers see the same errors.
+
+<Depth level={2}>
+It can even get worse. Each web server keeps its own pool of database connections. Four servers with 30 connections each want 120, and PostgreSQL's `max_connections` is typically 100 by default. More clients on a full database add contention and no throughput.
+</Depth>
+
+<Depth level={3}>
+Web CPU at 83% was a real reading and the wrong conclusion. The question is which tier reaches its limit first as load rises. A step load test answers it: raise the load until throughput goes flat, then look at which resource is at <Term id="saturation">saturation</Term>. The USE method lesson has a checklist for that second part.
+</Depth>
+
+## [morph] Give the box to the full tier
+
+Drag the slider. A shared cache appears between the page and the database, and the database's share of each request shrinks. The two extra web servers stay, and now they matter.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Before you add a box, write down what you expect: "the cache takes the database from 1,000 to about 5,000, and the limit moves to the web tier at 1,200." If the measurement disagrees, your picture of the system is wrong, and that is worth knowing before the next purchase.
+</Depth>
+
+<Depth level={3}>
+The arithmetic: with 90% hits, reads per request fall from 4.5 units to 0.45, writes stay at 0.5, so a request costs 0.95 units and the database carries 5,000 / 0.95, about 5,260 requests a second. More than half of what is left is writes. That already tells you the step after next. No cache or replica will remove those.
+</Depth>
+
+## [walk] Follow one page view
+
+One event page after the change, tier by tier. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">A cache error and a miss take the same path: `err == nil` is false for both, so the page falls through to the database. That keeps the site up when the cache is down, but all reads then return to the database at once.</Lang>
+<Lang only="python">`redis.RedisError` is the base class for the client's errors, so a refused connection and a timeout both fall through to the database. All reads then return to it at once.</Lang>
+<Lang only="typescript">`.catch(() => null)` turns a cache failure into a miss. By default `ioredis` queues commands while it reconnects, so set limits such as `maxRetriesPerRequest` if a dead cache must fail quickly.</Lang>
+<Lang only="rust">`unwrap_or(None)` turns a cache failure into a miss. `ConnectionManager` reconnects on its own after a dropped connection, and cloning it shares the same underlying connection.</Lang>
+</Depth>
+
+## [again] The same request again
+
+Demand doubles again. This time the first move is a question: which tier runs out first? The code above answers it from load-test numbers. It says the web tier, at 2,400, so this time "double the web servers" is the right answer. The same request was wrong a month ago because the limit was elsewhere.
+
+<Depth level={2}>
+After the web tier passes about 5,200 the database is the limit once more, and now mostly with writes. That is the step where the lesson Replication and sharding starts.
+</Depth>
+
+<Depth level={3}>
+Per-box numbers do not hold forever. Data grows, hit ratios drift and releases make pages dearer. Repeat the load test when they change, and keep the result next to the capacity plan with its date.
+</Depth>
+
+## [play] Grow a ticket site
+
+You run the site through three levels of demand. Each button adds real machines to one tier. The bars show how busy every tier is, and the log says what each step changed. Try to reach the end without a step that changes nothing.
+
+## [lens] How each language does it
+
+The architecture is the same in all four. What differs is how many processes it takes to fill one machine, and so how many connection pools the database sees.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Always work out the total: pool size × processes per machine × machines. When it passes what the database allows, put a pooler such as PgBouncer in between.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-scale-from-zero" />
+
+### What each step adds, and what it can break
+
+| Step | Lifts the limit of | New way to fail |
+|---|---|---|
+| Database on its own machine | CPU and memory shared with the web server | A network hop that can time out |
+| More web servers and a balancer | Web CPU | The balancer; sessions kept in memory |
+| Cache | Database reads | Stale data; a cold cache sends every read back |
+| CDN | Static files and bandwidth | Old files served until they expire |
+| Read replicas | Database reads | <Term id="replication-lag">Replication lag</Term> |
+| Queue | Slow work inside requests, short peaks | A backlog that grows unseen |
+| Shards | Database writes and size | A hot shard; queries that touch every shard |
