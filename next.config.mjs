@@ -4,6 +4,7 @@ const basePath = process.env.BASE_PATH || "";
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: "export",
+  staticPageGenerationTimeout: 180,
   trailingSlash: true,
   basePath,
   images: { unoptimized: true },

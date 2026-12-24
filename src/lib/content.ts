@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
@@ -107,6 +108,22 @@ function fail(file: string, msg: string): never {
   throw new Error(`[content] ${file}: ${msg}`);
 }
 
+// Parsing a lesson's YAML takes far longer than validating it, and every build worker needs every
+// lesson. Keep the parsed form on disk, keyed by the content's hash; validation always runs.
+const PARSE_CACHE = path.join(process.cwd(), "node_modules", ".cache", "mnemonic");
+function readFrontmatter(raw: string): { data: object; content: string } {
+  const file = path.join(PARSE_CACHE, createHash("sha256").update(raw).digest("hex") + ".json");
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* not cached yet */ }
+  const { data, content } = matter(raw, { engines: { yaml: (s: string) => YAML.parse(s) as object } });
+  try {
+    fs.mkdirSync(PARSE_CACHE, { recursive: true });
+    const tmp = `${file}.${process.pid}`; // write then rename, so a parallel worker never reads half a file
+    fs.writeFileSync(tmp, JSON.stringify({ data, content }));
+    fs.renameSync(tmp, file);
+  } catch { /* the cache is only an optimisation */ }
+  return { data, content };
+}
+
 // Parsing and validating a lesson is costly; every page asks for many lessons, so cache them.
 const topicCache = new Map<string, Topic>();
 function parseTopic(file: string): Topic {
@@ -118,8 +135,7 @@ function parseTopic(file: string): Topic {
 }
 
 function parseTopicUncached(file: string): Topic {
-  const raw = fs.readFileSync(file, "utf8");
-  const { data, content } = matter(raw, { engines: { yaml: (s: string) => YAML.parse(s) as object } });
+  const { data, content } = readFrontmatter(fs.readFileSync(file, "utf8"));
   const meta = data as TopicMeta;
   meta.slug = meta.slug || path.basename(file, ".mdx");
   meta.id = `${meta.track}/${meta.slug}`;
