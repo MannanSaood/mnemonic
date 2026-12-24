@@ -1,0 +1,631 @@
+---
+title: CPU quotas and throttling
+track: performance
+group: CPU
+order: 11
+summary: A CPU limit is a budget per 100 ms, shared by every thread in the container. Many threads can spend it in the first quarter and then all stop, which gives a high p99 at a low average on an idle node.
+intent: Recognise throttling from its symptom, prove it with two counters in cpu.stat, and size threads so that the quota lasts the whole period.
+changeRequest: Prices go stale between rebuilds. Rebuild the price table every second instead of every hour.
+languages: [go, python, typescript, rust]
+glossary: [cpu-throttling, cfs-quota, enforcement-period, cpu-burst-allowance, tail-latency, gomaxprocs, container-cgroup]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/cpu-run-queue, linux/cgroups-v2]
+skills: [os, kubernetes]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-cpu-limits-and-throttling
+  scenarios:
+    - try: "Predict the slowest 1%, then press Run."
+      notice: "Average use is 37% of the limit and 5% of the node. Eight threads spend the quota in 25 ms, everything stops for 75 ms, and p99 is 80 ms against a p50 of 5 ms."
+    - try: "Set the threads to 2."
+      notice: "Throttling is gone and p99 is 8 ms. The rebuild takes 160 ms instead of 112 ms, and no request pays for it."
+    - try: "Go back to 8 threads and remove the limit."
+      notice: "The rebuild finishes in 32 ms and p99 is 6 ms, with the same average CPU. The node always had room."
+    - try: "Put the limit back and choose a 10 ms period."
+      notice: "It throttles 75 times instead of 5, for less time each, and p99 drops to 22 ms. A higher nr_throttled is not always worse."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 100, h: 52, title: Requests, sub: 5 ms each }
+      after:  { x: 12, y: 30, w: 100, h: 52, title: Requests, sub: 5 ms each }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: Quote service, sub: limit 2 CPUs }
+      after:  { x: 200, y: 30, w: 138, h: 52, title: Threads, sub: 2 at a time }
+    - id: rebuild
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 64, w: 230, h: 36, title: rebuild every 1 s }
+      after:  { x: 12, y: 200, w: 120, h: 48, title: Rebuild, sub: 240 ms CPU }
+    - id: average
+      kind: concrete
+      before: { x: 210, y: 112, w: 230, h: 36, title: "37% of the limit" }
+      after:  { x: 410, y: 200, w: 138, h: 48, title: cpu.stat, sub: throttled_usec }
+    - id: stop
+      kind: concrete
+      before: { x: 210, y: 160, w: 230, h: 36, title: "p99 80 ms: why?" }
+      after:  { x: 210, y: 200, w: 120, h: 48, title: All stop, sub: until refill }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 410, y: 30, w: 138, h: 52, title: "" }
+      after:  { x: 410, y: 30, w: 138, h: 52, title: Quota, sub: 200 ms per 100 }
+  edges:
+    - { from: client, to: context, label: need }
+    - { from: rebuild, to: context }
+    - { from: context, to: strategy, label: spend }
+    - { from: strategy, to: average, label: counts }
+    - { from: strategy, to: stop }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: main.go
+      source: |
+        // main.go
+        func main() {
+            runtime.GOMAXPROCS(8) // set when this service had a VM to itself
+            go rebuildPrices(time.Hour)
+            log.Fatal(http.ListenAndServe(":8080", quoteHandler()))
+        }
+
+        func rebuildPrices(every time.Duration) {
+            for range time.Tick(every) {
+                var g errgroup.Group
+                g.SetLimit(runtime.GOMAXPROCS(0))
+                for _, shard := range shards { // 240 ms of CPU in total
+                    g.Go(shard.Rebuild)
+                }
+                if err := g.Wait(); err != nil {
+                    log.Printf("rebuild: %v", err)
+                }
+            }
+        }
+
+        // deployment.yaml: limits: { cpu: "2" }. We use half a CPU on average.
+      roles: { client: [5, 5], context: [2, 6], rebuild: [8, 19], stop: [3, 3], average: [21, 21] }
+      change:
+        - { line: 4, replace: "    go rebuildPrices(time.Second)" }
+    after:
+      file: main.go
+      source: |
+        // main.go, built with go 1.25 or later: GOMAXPROCS follows the CPU limit by itself
+        func main() {
+            prometheus.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+                Name: "cgroup_cpu_throttled_seconds_total",
+            }, func() float64 { return cpuStat("throttled_usec") / 1e6 }))
+
+            go rebuildPrices(time.Second)
+            log.Fatal(http.ListenAndServe(":8080", quoteHandler()))
+        }
+
+        // cpuStat reads one field of this container's cpu.stat (cgroup v2).
+        func cpuStat(field string) float64 {
+            data, err := os.ReadFile("/sys/fs/cgroup/cpu.stat")
+            if err != nil {
+                return 0
+            }
+            for line := range strings.Lines(string(data)) {
+                if name, value, _ := strings.Cut(strings.TrimSpace(line), " "); name == field {
+                    n, _ := strconv.ParseFloat(value, 64)
+                    return n
+                }
+            }
+            return 0
+        }
+
+        func rebuildPrices(every time.Duration) {
+            for range time.Tick(every) {
+                var g errgroup.Group
+                g.SetLimit(runtime.GOMAXPROCS(0)) // 2, the CPU limit
+                for _, shard := range shards {
+                    g.Go(shard.Rebuild)
+                }
+                if err := g.Wait(); err != nil {
+                    log.Printf("rebuild: %v", err)
+                }
+            }
+        }
+
+        // deployment.yaml: limits: { cpu: "2" }. Alert when throttled time grows with p99.
+      roles: { client: [8, 8], context: [2, 9], rebuild: [26, 37], strategy: [39, 39], stop: [12, 24], average: [3, 5], demand: [7, 8], spend: [29, 32], halt: [39, 39], prove: [3, 24], fit: [29, 29] }
+    again:
+      file: throttle_test.go
+      source: |
+        // throttle_test.go, run with: docker run --cpus=2 ... go test -run Throttle
+        func TestRebuildIsNotThrottled(t *testing.T) {
+            before := cpuStat("throttled_usec")
+
+            go rebuildPrices(time.Second)
+            time.Sleep(5500 * time.Millisecond) // five rebuilds
+
+            stopped := time.Duration(cpuStat("throttled_usec")-before) * time.Microsecond
+            if stopped > 50*time.Millisecond { // over 375 ms with GOMAXPROCS(8)
+                t.Fatalf("throttled for %v", stopped)
+            }
+        }
+    cost:
+      before: { text: "p99 80 ms at 37% of the limit", value: 0.9 }
+      after: { text: "p99 8 ms at 37% of the limit", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Automatic, 1.25+
+      note: 'Since Go 1.25, GOMAXPROCS defaults to the cgroup CPU limit on Linux, rounded up and never below 2 on a multi-CPU machine. It follows changes to the limit. Setting GOMAXPROCS by hand turns this off, and so does a `go` line of 1.24 or older in go.mod. The garbage collector''s work counts against the quota too.'
+      seenIn: '`runtime.GOMAXPROCS`. `/sched/gomaxprocs:threads` in `runtime/metrics`. `go.uber.org/automaxprocs`, for versions before 1.25.'
+
+  python:
+    before:
+      file: prices.py
+      source: |
+        # prices.py
+        REBUILD_EVERY = 3600  # seconds
+        pool = ProcessPoolExecutor(max_workers=8)  # set when this service had a VM to itself
+
+        def rebuild_forever() -> None:
+            while True:
+                table = {}
+                for part in pool.map(price_shard, SHARDS):  # 240 ms of CPU in total
+                    table |= part
+                publish(table)
+                time.sleep(REBUILD_EVERY)
+
+        @app.get("/quote/{sku}")
+        def quote(sku: str) -> Quote:
+            return price(sku)  # 5 ms
+
+        # deployment.yaml: limits: { cpu: "2" }. We use half a CPU on average.
+      roles: { client: [13, 15], context: [13, 15], rebuild: [5, 11], stop: [3, 3], average: [17, 17] }
+      change:
+        - { line: 2, replace: "REBUILD_EVERY = 1  # seconds" }
+    after:
+      file: prices.py
+      source: |
+        # prices.py
+        REBUILD_EVERY = 1  # seconds
+        CPU_LIMIT = int(os.environ["CPU_LIMIT"])  # deployment.yaml: resourceFieldRef limits.cpu
+        pool = ProcessPoolExecutor(max_workers=max(1, CPU_LIMIT - 1))  # one CPU stays with requests
+
+        def cpu_stat(field: str) -> int:
+            """One field of this container's cpu.stat (cgroup v2)."""
+            lines = Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines()
+            return int(dict(line.split() for line in lines).get(field, 0))
+
+        THROTTLED = Gauge("cgroup_cpu_throttled_seconds", "Time stopped by the CPU limit")
+        THROTTLED.set_function(lambda: cpu_stat("throttled_usec") / 1e6)
+
+        def rebuild_forever() -> None:
+            while True:
+                table = {}
+                for part in pool.map(price_shard, SHARDS):
+                    table |= part
+                publish(table)
+                time.sleep(REBUILD_EVERY)
+
+        @app.get("/quote/{sku}")
+        def quote(sku: str) -> Quote:
+            return price(sku)  # 5 ms
+
+        # deployment.yaml: limits: { cpu: "2" }. Alert when throttled time grows with p99.
+      roles: { client: [22, 24], context: [22, 24], rebuild: [14, 20], strategy: [26, 26], stop: [6, 9], average: [11, 12], demand: [14, 24], spend: [17, 18], halt: [26, 26], prove: [6, 12], fit: [3, 4] }
+    again:
+      file: test_throttle.py
+      source: |
+        # test_throttle.py, run with: docker run --cpus=2 -e CPU_LIMIT=2 ... pytest
+        def test_rebuild_is_not_throttled():
+            before = cpu_stat("throttled_usec")
+
+            threading.Thread(target=rebuild_forever, daemon=True).start()
+            time.sleep(5.5)
+
+            stopped_ms = (cpu_stat("throttled_usec") - before) / 1000
+            assert stopped_ms < 50  # over 375 with 8 workers
+    cost:
+      before: { text: "p99 80 ms at 37% of the limit", value: 0.9 }
+      after: { text: "p99 under 10 ms, same average", value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Do it yourself
+      note: 'The quota covers the whole container, so eight worker processes spend it as fast as eight threads. `os.cpu_count()` and `os.process_cpu_count()` do not read the cgroup quota, and `ProcessPoolExecutor()` sizes itself from them. Pass the limit in and set every pool explicitly. Native libraries such as OpenBLAS start thread pools of their own.'
+      seenIn: '`PYTHON_CPU_COUNT` (3.13+) overrides both counts. `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS`. gunicorn `--workers`, Celery `--concurrency`.'
+
+  typescript:
+    before:
+      file: prices.ts
+      source: |
+        // prices.ts
+        const REBUILD_EVERY_MS = 3_600_000;
+        const pool = new Piscina({ // set when this service had a VM to itself
+          filename: new URL("./price-shard.js", import.meta.url).href,
+          minThreads: 8,
+          maxThreads: 8,
+        });
+
+        async function rebuildForever(): Promise<never> {
+          for (;;) {
+            const parts = await Promise.all(shards.map((s) => pool.run(s))); // 240 ms of CPU in total
+            publish(Object.assign({}, ...parts));
+            await setTimeout(REBUILD_EVERY_MS); // from node:timers/promises
+          }
+        }
+
+        app.get("/quote/:sku", (req, res) => res.json(price(req.params.sku))); // 5 ms
+
+        // deployment.yaml: limits: { cpu: "2" }. We use half a CPU on average.
+      roles: { client: [17, 17], context: [17, 17], rebuild: [9, 15], stop: [3, 7], average: [19, 19] }
+      change:
+        - { line: 2, replace: "const REBUILD_EVERY_MS = 1_000;" }
+    after:
+      file: prices.ts
+      source: |
+        // prices.ts
+        const REBUILD_EVERY_MS = 1_000;
+        const CPU_LIMIT = Number(process.env.CPU_LIMIT); // deployment.yaml: resourceFieldRef limits.cpu
+        const workers = Math.max(1, CPU_LIMIT - 1); // one CPU stays with the event loop
+        const pool = new Piscina({
+          filename: new URL("./price-shard.js", import.meta.url).href,
+          minThreads: workers,
+          maxThreads: workers,
+        });
+
+        /** One field of this container's cpu.stat (cgroup v2). */
+        export function cpuStat(field: string): number {
+          const lines = readFileSync("/sys/fs/cgroup/cpu.stat", "utf8").trim().split("\n");
+          const found = lines.map((l) => l.split(" ")).find(([name]) => name === field);
+          return Number(found?.[1] ?? 0);
+        }
+
+        new Gauge({
+          name: "cgroup_cpu_throttled_seconds",
+          help: "Time stopped by the CPU limit",
+          collect() { this.set(cpuStat("throttled_usec") / 1e6); },
+        });
+
+        export async function rebuildForever(): Promise<never> {
+          for (;;) {
+            const parts = await Promise.all(shards.map((s) => pool.run(s)));
+            publish(Object.assign({}, ...parts));
+            await setTimeout(REBUILD_EVERY_MS); // from node:timers/promises
+          }
+        }
+
+        app.get("/quote/:sku", (req, res) => res.json(price(req.params.sku))); // 5 ms
+
+        // deployment.yaml: limits: { cpu: "2" }. Alert when throttled time grows with p99.
+      roles: { client: [32, 32], context: [32, 32], rebuild: [24, 30], strategy: [34, 34], stop: [11, 16], average: [18, 22], demand: [24, 32], spend: [26, 26], halt: [34, 34], prove: [11, 22], fit: [3, 9] }
+    again:
+      file: throttle.test.ts
+      source: |
+        // throttle.test.ts, run with: docker run --cpus=2 -e CPU_LIMIT=2 ... node --test
+        test("the rebuild is not throttled", async () => {
+          const before = cpuStat("throttled_usec");
+
+          void rebuildForever();
+          await setTimeout(5_500);
+
+          const stoppedMs = (cpuStat("throttled_usec") - before) / 1000;
+          assert.ok(stoppedMs < 50); // over 375 with 8 threads
+        });
+    cost:
+      before: { text: "p99 80 ms at 37% of the limit", value: 0.9 }
+      after: { text: "p99 under 10 ms, same average", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Workers and pools
+      note: 'JavaScript itself runs on one thread, so a plain Node service spends its quota slowly. Worker threads, the libuv pool and V8''s helper threads for garbage collection and compilation add to it. When the quota runs out, the event loop stops with everything else, and `monitorEventLoopDelay` shows it as one long delay.'
+      seenIn: '`piscina` `maxThreads`. `os.availableParallelism`, which reads the cgroup quota from libuv 1.49 on. `UV_THREADPOOL_SIZE`. `node:cluster` worker counts.'
+
+  rust:
+    before:
+      file: main.rs
+      source: |
+        // main.rs
+        #[tokio::main]
+        async fn main() -> anyhow::Result<()> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(8) // set when this service had a VM to itself
+                .build()?;
+            thread::spawn(move || rebuild_prices(&pool, Duration::from_secs(3600)));
+
+            let app = Router::new().route("/quote/{sku}", get(quote)); // 5 ms
+            axum::serve(TcpListener::bind("0.0.0.0:8080").await?, app).await?;
+            Ok(())
+        }
+
+        fn rebuild_prices(pool: &rayon::ThreadPool, every: Duration) {
+            loop {
+                let table = pool.install(|| shards().par_iter().map(price_shard).collect()); // 240 ms of CPU
+                publish(table);
+                thread::sleep(every);
+            }
+        }
+
+        // deployment.yaml: limits: { cpu: "2" }. We use half a CPU on average.
+      roles: { client: [9, 10], context: [2, 12], rebuild: [14, 20], stop: [4, 6], average: [22, 22] }
+      change:
+        - { line: 7, replace: "    thread::spawn(move || rebuild_prices(&pool, Duration::from_secs(1)));" }
+    after:
+      file: main.rs
+      source: |
+        // main.rs
+        #[tokio::main]
+        async fn main() -> anyhow::Result<()> {
+            let cpus = thread::available_parallelism()?.get(); // reads the cgroup quota: 2
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(cpus.saturating_sub(1).max(1)) // one CPU stays with requests
+                .build()?;
+            thread::spawn(move || rebuild_prices(&pool, Duration::from_secs(1)));
+            tokio::spawn(export_throttling());
+
+            let app = Router::new().route("/quote/{sku}", get(quote)); // 5 ms
+            axum::serve(TcpListener::bind("0.0.0.0:8080").await?, app).await?;
+            Ok(())
+        }
+
+        /// One field of this container's cpu.stat (cgroup v2).
+        fn cpu_stat(field: &str) -> u64 {
+            let stat = fs::read_to_string("/sys/fs/cgroup/cpu.stat").unwrap_or_default();
+            stat.lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(name, _)| *name == field)
+                .and_then(|(_, value)| value.parse().ok())
+                .unwrap_or(0)
+        }
+
+        async fn export_throttling() {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                gauge!("cgroup_cpu_throttled_seconds").set(cpu_stat("throttled_usec") as f64 / 1e6);
+            }
+        }
+
+        fn rebuild_prices(pool: &rayon::ThreadPool, every: Duration) {
+            loop {
+                let table = pool.install(|| shards().par_iter().map(price_shard).collect());
+                publish(table);
+                thread::sleep(every);
+            }
+        }
+
+        // deployment.yaml: limits: { cpu: "2" }. Alert when throttled time grows with p99.
+      roles: { client: [11, 12], context: [2, 14], rebuild: [34, 40], strategy: [42, 42], stop: [16, 24], average: [26, 32], demand: [8, 12], spend: [36, 36], halt: [42, 42], prove: [16, 32], fit: [4, 7] }
+    again:
+      file: main.rs (tests)
+      source: |
+        // main.rs, mod tests; run with: docker run --cpus=2 ... cargo test throttled
+        #[test]
+        fn the_rebuild_is_not_throttled() {
+            let before = cpu_stat("throttled_usec");
+
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            thread::spawn(move || rebuild_prices(&pool, Duration::from_secs(1)));
+            thread::sleep(Duration::from_millis(5500));
+
+            let stopped = Duration::from_micros(cpu_stat("throttled_usec") - before);
+            assert!(stopped < Duration::from_millis(50)); // over 375 ms with 8 threads
+        }
+    cost:
+      before: { text: "p99 80 ms at 37% of the limit", value: 0.9 }
+      after: { text: "p99 under 10 ms, same average", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Good defaults
+      note: '`std::thread::available_parallelism` reads the cgroup quota on Linux and rounds down, with a minimum of 1. Tokio and rayon both size their pools from it by default. That gives two pools of the full limit, so together they can run twice as many threads as the quota sustains. Size them with each other in mind.'
+      seenIn: '`rayon::ThreadPoolBuilder::num_threads`. `RAYON_NUM_THREADS`. `TOKIO_WORKER_THREADS`. `std::thread::available_parallelism`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A period starts, and the kernel fills the quota. A 2 CPU limit is 200 ms of CPU time per 100 ms. The rebuild starts and wants 240 ms, beside the requests.
+    nodes: [client, rebuild, context]
+    edges: [client>context, rebuild>context]
+    role: demand
+  - text: Every running thread spends from the same quota. Eight threads use 8 ms of it per millisecond, so 200 ms is gone after 25 ms.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: spend
+  - text: The quota is empty, so the kernel stops every thread in the container, those serving requests included. For 75 ms nothing runs, although the node is idle. The next period refills the quota.
+    nodes: [strategy, stop]
+    edges: [strategy>stop]
+    role: halt
+  - text: The average for the second is 0.74 CPU, so CPU graphs look fine. cpu.stat has the evidence. nr_throttled went up by one, and throttled_usec by the time spent stopped.
+    nodes: [strategy, average]
+    edges: [strategy>average]
+    role: prove
+  - text: With no more running threads than the limit has CPUs, the container can spend at most 200 ms in 100 ms. The quota lasts the period, and requests keep moving while the rebuild runs.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: fit
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: "A container has a limit of 2 CPUs on a node with 16, and the node is almost idle. Can its threads be stopped for lack of CPU?"
+    options:
+      - text: Yes. Once its threads have used the quota for the current period, they all wait for the next one.
+        correct: true
+        why: Right. The limit is a hard budget per period. The kernel enforces it whether or not other CPUs are free.
+      - text: No. A limit applies only when CPUs are scarce.
+        why: That describes a weight, which is what a CPU request becomes. A limit is a cap and holds on an idle node too.
+      - text: Only if its average use is above 2 CPUs.
+        why: The kernel does not look at averages. It counts CPU time in each period, so one busy quarter of a period is enough.
+  engineer:
+    question: "A service with a 1 CPU limit runs 4 busy threads, and its slowest requests take about 75 ms longer than the rest. Average CPU is 30%. What explains the 75 ms?"
+    options:
+      - text: Four threads use the 100 ms quota in 25 ms, then wait the remaining 75 ms of the period.
+        correct: true
+        why: Right. Confirm it with nr_throttled and throttled_usec in cpu.stat. Then run fewer threads, or raise or remove the limit.
+      - text: The threads wait in the run queue behind other containers.
+        why: At a low average that needs a burst from someone else, and the delay would vary. A steady figure that matches period minus burn time points to the quota.
+      - text: Garbage collection takes 75 ms.
+        why: It can add CPU use and so help to spend the quota. The wait itself comes from the period, which is why it fits the arithmetic.
+  deep:
+    question: "You cut the period from 100 ms to 10 ms and keep the same limit in CPUs. nr_throttled rises tenfold and p99 falls. Why?"
+    options:
+      - text: Each stop now lasts at most 10 ms instead of up to 100, so there are more of them and each delays a request less.
+        correct: true
+        why: Right. The count measures how many periods were cut short. A request feels how long the stops last, so read throttled time beside the count.
+      - text: The container gets more CPU per second with a shorter period.
+        why: Quota and period shrink together, 200 ms per 100 or 20 ms per 10. The CPU time per second is the same.
+      - text: Short periods let threads save up unused quota.
+        why: Unused quota is dropped at the refill unless cpu.max.burst is set, whatever the period.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: cpu.max
+      example: "200000 100000"
+      job: Quota and period in microseconds, 200 ms of CPU time per 100 ms here, which is 2 CPUs. "max" means no limit.
+    - role: cpu.stat
+      example: nr_periods, nr_throttled, throttled_usec
+      job: How many periods passed, how many ran out of quota, and how long threads were stopped.
+    - role: cpu.max.burst
+      example: "0 by default"
+      job: How much unused quota may be carried forward, up to one full quota.
+    - role: cpu.weight
+      example: "100 by default"
+      job: A share that matters only when CPUs are contended. It never stops a thread on an idle node.
+  useWhen:
+    - p99 is high while average CPU is well under the limit. Check cpu.stat before anything else.
+    - Slow requests are late by a steady amount that fits inside the period.
+    - "You set a CPU limit: size every thread and process pool from it, not from the node's CPU count."
+  avoidWhen:
+    - Do not put a tight limit on a latency-sensitive service that works in bursts. A CPU request alone already gives it a fair share when CPUs are scarce.
+    - Do not raise the thread count to fix slow requests under a limit. More threads spend the quota sooner.
+  tradeoffs:
+    - A limit makes a service behave the same on a busy and an idle node, and stops it from using CPU nobody else wants.
+    - Fewer threads avoid throttling and make a single large job slower, 160 ms instead of 112 ms in the playground.
+    - A shorter period gives shorter stops and more overhead, and leaves less room for a burst.
+    - A burst allowance absorbs a rare spike. It allows more interference with neighbours, and it does nothing for a container that is always near its limit.
+  lookalikes:
+    - name: Run-queue latency
+      how: Threads wait because the CPUs are busy with other threads. Throttled threads wait while CPUs may be idle.
+    - name: CPU pinning
+      how: A cpuset gives a container certain CPUs and no quota. It can use them fully at all times and can use no others.
+    - name: Memory limit
+      how: Memory cannot be handed back every 100 ms, so going over a memory limit ends with a kill where CPU ends with a wait.
+---
+
+## [concept] CPU quotas and throttling
+
+**A CPU limit is a budget of CPU time per period. All threads in the container spend from it together. When it is gone, the kernel stops all of them until the next period: that is <Term id="cpu-throttling">throttling</Term>.**
+
+A limit of 2 CPUs means 200 ms of CPU time in every 100 ms. Two threads can never spend it early. Eight can spend it in 25 ms, and then the container stands still for 75.
+
+<Depth level={2}>
+The <Term id="cfs-quota">quota</Term> and the <Term id="enforcement-period">period</Term> are in `cpu.max`. Dashboards average CPU over many periods, so they cannot show one that ran out. `cpu.stat` can: `nr_throttled` counts those periods, and `throttled_usec` adds up the time threads were stopped.
+</Depth>
+
+<Depth level={3}>
+The kernel does not charge a central account for every tick. It hands quota to each CPU in slices, 5 ms by default, as threads there need it. A thread is throttled when its CPU has used its slice and the global pool is empty. Most of an unused slice goes back when the CPU's threads go to sleep; up to 1 ms may stay behind. So a container can go slightly over its quota in one period, and can be throttled while a little of it sits unused on other CPUs.
+</Depth>
+
+## [problem] A quote service with room to spare
+
+A quote service answers 100 requests a second at 5 ms of CPU each. Once an hour it rebuilds its price table on 8 threads, a number chosen when it had a VM to itself. Now it runs in a container with a limit of 2 CPUs and uses half a CPU on average.
+
+Read it with the usual mental model: a limit of 2 CPUs is a speed, and a service that averages a quarter of it is far away from it.
+
+<Depth level={2}>
+A limit is closer to a prepaid card that is topped up ten times a second. What matters is how fast you spend between top-ups, and 8 running threads spend at 8 CPUs.
+</Depth>
+
+<Depth level={3}>
+This has gone wrong once an hour since the move to the container. One stop of 75 ms an hour touches about 8 of 360,000 requests, too few to show in p99 or even p99.9.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** prices go stale between rebuilds. Rebuild the price table every second instead of every hour.
+
+The marked line is the only change. Average use rises from 0.5 to 0.74 CPU, which is 37% of the limit and 5% of the node. The p99 rises from 5 ms to 80 ms.
+
+<Depth level={2}>
+Each rebuild spends the quota in 25 ms, and every request that arrives in the next 75 ms waits. That is about 8 requests out of each 100, more than enough to own the p99. The p50 stays at 5 ms, so most graphs look healthy.
+</Depth>
+
+<Depth level={3}>
+The usual reactions make it worse or miss it. More rebuild threads spend the quota sooner. More replicas divide the requests, and each replica still stops during its own rebuild. A CPU profile looks normal, because stopped threads are not sampled.
+</Depth>
+
+## [morph] Fit the threads to the budget
+
+Drag the slider. The limit turns from a number beside the service into a quota that the threads spend and the kernel refills. The rebuild drops from 8 threads to what the limit can sustain, and `cpu.stat` becomes a metric.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+There are four ways out. Run no more threads than the limit has CPUs. Raise the limit until the burst fits. Remove the limit and rely on the CPU request, which protects neighbours through a weight. Or set a <Term id="cpu-burst-allowance">burst allowance</Term>, if your platform exposes `cpu.max.burst`. Start with the threads: it needs no agreement from anyone else.
+</Depth>
+
+<Depth level={3}>
+Threads equal to the limit is a rule for the whole container. Two pools of 2 threads each can still run 4 at once. Garbage collectors, compilers and native libraries bring threads of their own, so a little throttling may remain. Judge it by throttled time and p99, and do not chase zero.
+</Depth>
+
+## [walk] Follow one period
+
+One period of 100 ms with 8 threads, then the same work with 2. Step through it with the numbered buttons.
+
+<Depth level={3}>
+In cgroup v2, `throttled_usec` in the kernel source adds up the stopped time of each CPU's run queue in the group. Eight threads stopped on 8 CPUs for 75 ms can therefore add about 600 ms. Compare it over time, and do not read it as wall-clock time. The figures in `cpu.stat` cover only the cgroup's own limit. A stop caused by a limit on a parent cgroup shows up in `cpu.stat.local`, on kernels that have that file.
+
+<Lang only="go">A limit of 1 CPU still gives GOMAXPROCS 2, because the runtime never goes lower on a multi-CPU machine. Two busy threads can spend a 1 CPU quota in half the period, so set GOMAXPROCS=1 yourself if that shows up in p99.</Lang>
+<Lang only="python">The pool's processes and the web server are separate processes in one cgroup. The kernel stops them together, so moving the rebuild to other processes does not isolate it. A separate container with its own limit does.</Lang>
+<Lang only="typescript">While the container is stopped, timers and sockets are not served either. Everything that became ready meanwhile runs at the start of the next period, so one stop delays a batch of callbacks.</Lang>
+<Lang only="rust">With a limit below 2 CPUs, `available_parallelism` returns 1 and Tokio starts one worker. That keeps the quota, and it means one task that computes without yielding holds up all the others.</Lang>
+</Depth>
+
+## [again] The same rebuild, every second
+
+The rebuild still runs every second and uses the same 240 ms of CPU. No more threads run at once than the limit allows, so the quota lasts, and p99 is back under 10 ms. The test above runs five rebuilds inside a 2 CPU container and fails if the kernel stopped it for long.
+
+<Depth level={2}>
+Export the throttled time next to request latency and look at them together. On Kubernetes, cAdvisor publishes `container_cpu_cfs_throttled_periods_total` and `container_cpu_cfs_periods_total`. Their ratio is the share of periods that ran out.
+</Depth>
+
+<Depth level={3}>
+The rebuild takes longer than it did with 8 throttled threads. That is the honest price. If the rebuild itself had to be fast, a higher limit would be the right fix: with no limit the same work takes 32 ms in the playground, and nobody waits.
+</Depth>
+
+## [play] Spend a quota
+
+A simulated container on an idle 16-CPU node. You set the limit, the number of threads, the period and whether unused quota is kept, and watch when the threads stop and which requests pay.
+
+## [lens] How each language sizes its threads
+
+Some runtimes read the CPU limit and some count the node's CPUs. Any runtime that does the second will start too many threads in a small container on a large node.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Log the number of threads each pool starts with, next to the CPU limit. The mismatch is obvious in a startup log and hard to find in a latency graph.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-cpu-limits-and-throttling" />
+
+### Read it from inside the container
+
+On cgroup v2, both files are at the root of the container's cgroup mount:
+
+```
+cat /sys/fs/cgroup/cpu.max      # 200000 100000: quota and period, in microseconds
+cat /sys/fs/cgroup/cpu.stat     # nr_periods, nr_throttled, throttled_usec, and more
+```
+
+Take `cpu.stat` twice, a few seconds apart, while the service is slow. If `nr_throttled` grew, divide its growth by the growth of `nr_periods` to get the share of periods that ran out. On cgroup v1 the same counters exist, with the time reported in nanoseconds as `throttled_time`.
