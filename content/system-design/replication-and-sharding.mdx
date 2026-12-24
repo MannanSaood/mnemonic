@@ -1,0 +1,651 @@
+---
+title: Replication and sharding
+track: system-design
+group: Building blocks
+order: 5
+summary: Replicas are full copies, so they divide reads and repeat every write. Shards hold different rows, so they divide writes, but only as evenly as the shard key does. One popular key value makes one hot shard.
+intent: Tell from the read and write numbers whether you need copies or shards, and choose a key that keeps the shards even.
+changeRequest: Metering goes live and usage events reach 2,400 writes a second. Add two more replicas so the database keeps up.
+languages: [go, python, typescript, rust]
+glossary: [data-shard, shard-key, hot-shard, logical-shard, scatter-gather, replication-lag, split-brain, hash-slot]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/scale-from-zero]
+skills: [databases, scalability, distributed-systems]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-replication-and-sharding
+  scenarios:
+    - try: "Predict, then add two replicas under Metering is live."
+      notice: "The reads on each machine shrink. The 2,400 writes stay on every one of them, so all three machines are now overloaded, not one."
+    - try: "Set the shards to 4 with account_id as the key, then add one replica."
+      notice: "Now each machine applies only its own shard's writes, and everything fits on 8 machines."
+    - try: "Keep the shards and change the key to region, then to day. Try 8 shards."
+      notice: "Region has three values and one of them is popular. Day sends every new event to one shard. Extra shards sit idle."
+    - try: "Switch to One huge account. Try account_id, then the split key."
+      notice: "One account's rows share one key value, so they fill one shard. Splitting that account evens out the writes, and its reads now ask every shard."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 100, w: 100, h: 56, title: Metering, sub: "2,400 w/s" }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Metering, sub: "2,400 w/s" }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Usage store, sub: one data set }
+      after:  { x: 180, y: 18, w: 130, h: 56, title: Usage store, sub: picks a shard }
+    - id: primary
+      kind: concrete
+      before: { x: 200, y: 84, w: 150, h: 48, title: Primary }
+      after:  { x: 430, y: 18, w: 120, h: 44, title: Shard 1 }
+    - id: replica
+      kind: concrete
+      before: { x: 200, y: 176, w: 150, h: 48, title: Replica 1 + 2 }
+      after:  { x: 180, y: 210, w: 130, h: 44, title: Replicas }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 112, w: 130, h: 60, title: "" }
+      after:  { x: 180, y: 112, w: 130, h: 60, title: Shard key, sub: account_id }
+    - id: shards
+      kind: concrete
+      appears: after
+      before: { x: 430, y: 90, w: 120, h: 44, title: "" }
+      after:  { x: 430, y: 90, w: 120, h: 44, title: Shard 2-4 }
+    - id: newnode
+      kind: concrete
+      appears: change
+      before: { x: 442, y: 100, w: 110, h: 56, title: Replica 3+4, sub: all writes }
+      after:  { x: 430, y: 162, w: 120, h: 48, title: Shard 5, sub: its own rows }
+  edges:
+    - { from: client, to: context, label: event }
+    - { from: context, to: strategy }
+    - { from: strategy, to: primary }
+    - { from: strategy, to: shards, label: write }
+    - { from: strategy, to: newnode }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: usage_store.go
+      source: |
+        // usage_store.go
+        var replicaHosts = []string{"usage-r1", "usage-r2"}
+
+        type Store struct {
+            primary  *pgxpool.Pool
+            replicas []*pgxpool.Pool // one per host: full copies, reads only
+            next     atomic.Uint64
+        }
+
+        func (s *Store) Record(ctx context.Context, e Event) error {
+            _, err := s.primary.Exec(ctx, insertUsage, e.ID, e.Account, e.Units, e.At)
+            return err
+        }
+
+        func (s *Store) MonthTotal(ctx context.Context, account string, month time.Time) (int64, error) {
+            replica := s.replicas[s.next.Add(1)%uint64(len(s.replicas))]
+            var total int64
+            err := replica.QueryRow(ctx, monthTotal, account, month).Scan(&total)
+            return total, err
+        }
+      roles: { replica: [2, 2], context: [4, 8], primary: [10, 13] }
+      change:
+        - { line: 2, replace: 'var replicaHosts = []string{"usage-r1", "usage-r2", "usage-r3", "usage-r4"}' }
+    after:
+      file: usage_store.go
+      source: |
+        // usage_store.go
+        const logicalShards = 1024 // never changes; machines take over whole logical shards
+
+        type Shard struct{ primary, replica *pgxpool.Pool }
+
+        type Store struct {
+            shards    []*Shard
+            placement [logicalShards]*Shard // which machine holds each logical shard
+            split     map[string]bool       // accounts too big for one shard
+        }
+
+        func (s *Store) shard(key string) *Shard {
+            return s.placement[crc32.ChecksumIEEE([]byte(key))%logicalShards]
+        }
+
+        func (s *Store) shardFor(e Event) *Shard {
+            if s.split[e.Account] {
+                bucket := crc32.ChecksumIEEE([]byte(e.ID)) % 64
+                return s.shard(fmt.Sprintf("%s/%d", e.Account, bucket))
+            }
+            return s.shard(e.Account)
+        }
+
+        func (s *Store) Record(ctx context.Context, e Event) error {
+            _, err := s.shardFor(e).primary.Exec(ctx, insertUsage, e.ID, e.Account, e.Units, e.At)
+            return err
+        }
+
+        func (s *Store) MonthTotal(ctx context.Context, account string, month time.Time) (int64, error) {
+            ask := []*Shard{s.shard(account)}
+            if s.split[account] {
+                ask = s.shards // its rows are everywhere
+            }
+            var total atomic.Int64
+            g, ctx := errgroup.WithContext(ctx)
+            for _, sh := range ask {
+                g.Go(func() error {
+                    var part int64
+                    err := sh.replica.QueryRow(ctx, monthTotal, account, month).Scan(&part)
+                    total.Add(part)
+                    return err
+                })
+            }
+            err := g.Wait()
+            return total.Load(), err
+        }
+      roles: { context: [6, 10], strategy: [12, 14], newnode: [8, 8], write: [24, 27], split: [16, 22], primary: [25, 25], shards: [7, 8], read: [29, 46], replica: [39, 39] }
+    again:
+      file: usage_store_test.go
+      source: |
+        // usage_store_test.go: one account makes 40% of the events and no shard gets a third
+        func TestBiggestAccountDoesNotFillOneShard(t *testing.T) {
+            s := newTestStore(4, "acct_7") // 4 shards, acct_7 is split
+            writes := map[*Shard]int{}
+            for i := range 100_000 {
+                e := Event{ID: fmt.Sprintf("evt_%d", i), Account: "acct_7"}
+                if i%10 >= 4 {
+                    e.Account = fmt.Sprintf("acct_%d", 1000+i%5000)
+                }
+                writes[s.shardFor(e)]++
+            }
+            for sh, n := range writes {
+                if n > 33_000 {
+                    t.Fatalf("shard %p got %d of 100000 writes", sh, n)
+                }
+            }
+        }
+    cost:
+      before: { text: "5 machines · each does 2,400 writes/s", value: 1 }
+      after: { text: "4 shards · about 600 writes/s each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Most Go teams keep one pool per shard and a small routing function like this one. GORM''s `dbresolver` plugin sends reads to replicas and writes to sources. For sharded MySQL, Vitess puts the routing in a proxy so the application sees one database.'
+      seenIn: '`gorm.io/plugin/dbresolver`. Vitess and its vindexes. `errgroup.WithContext` for asking every shard.'
+
+  python:
+    before:
+      file: usage_store.py
+      source: |
+        # usage_store.py
+        REPLICA_HOSTS = ["usage-r1", "usage-r2"]
+
+        class UsageStore:
+            def __init__(self, primary: asyncpg.Pool, replicas: list[asyncpg.Pool]) -> None:
+                self.primary = primary
+                self.replicas = itertools.cycle(replicas)  # full copies, reads only
+
+            async def record(self, e: Event) -> None:
+                await self.primary.execute(INSERT_USAGE, e.id, e.account, e.units, e.at)
+
+            async def month_total(self, account: str, month: datetime) -> int:
+                replica = next(self.replicas)
+                return await replica.fetchval(MONTH_TOTAL, account, month)
+      roles: { replica: [2, 2], context: [4, 7], primary: [9, 10] }
+      change:
+        - { line: 2, replace: 'REPLICA_HOSTS = ["usage-r1", "usage-r2", "usage-r3", "usage-r4"]' }
+    after:
+      file: usage_store.py
+      source: |
+        # usage_store.py
+        LOGICAL_SHARDS = 1024  # never changes; machines take over whole logical shards
+
+        @dataclass(frozen=True)
+        class Shard:
+            primary: asyncpg.Pool
+            replica: asyncpg.Pool
+
+        class UsageStore:
+            def __init__(self, shards: list[Shard], placement: list[int], split: set[str]) -> None:
+                self.shards = shards
+                self.placement = placement  # logical shard -> index in shards
+                self.split = split  # accounts too big for one shard
+
+            def shard(self, key: str) -> Shard:
+                return self.shards[self.placement[zlib.crc32(key.encode()) % LOGICAL_SHARDS]]
+
+            def shard_for(self, e: Event) -> Shard:
+                if e.account in self.split:
+                    return self.shard(f"{e.account}/{zlib.crc32(e.id.encode()) % 64}")
+                return self.shard(e.account)
+
+            async def record(self, e: Event) -> None:
+                await self.shard_for(e).primary.execute(INSERT_USAGE, e.id, e.account, e.units, e.at)
+
+            async def month_total(self, account: str, month: datetime) -> int:
+                # a split account has rows everywhere, so ask every shard
+                ask = self.shards if account in self.split else [self.shard(account)]
+                parts = await asyncio.gather(*(s.replica.fetchval(MONTH_TOTAL, account, month) for s in ask))
+                return sum(parts)
+      roles: { context: [9, 13], strategy: [15, 16], split: [18, 21], write: [23, 24], primary: [24, 24], shards: [11, 12], newnode: [12, 12], read: [26, 30], replica: [29, 29] }
+    again:
+      file: test_usage_store.py
+      source: |
+        # test_usage_store.py: one account makes 40% of the events and no shard gets a third
+        def test_biggest_account_does_not_fill_one_shard():
+            store = make_store(shards=4, split={"acct_7"})
+            writes = Counter()
+            for i in range(100_000):
+                account = "acct_7" if i % 10 < 4 else f"acct_{1000 + i % 5000}"
+                shard = store.shard_for(Event(id=f"evt_{i}", account=account, units=1, at=NOW))
+                writes[store.shards.index(shard)] += 1
+            assert len(writes) == 4
+            assert max(writes.values()) < 33_000
+    cost:
+      before: { text: "5 machines · each does 2,400 writes/s", value: 1 }
+      after: { text: "4 shards · about 600 writes/s each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Django calls a database router''s `db_for_read` and `db_for_write` to pick a connection, which covers replicas well. SQLAlchemy ships `ShardedSession`, which asks your `shard_chooser` where a new row goes and your `execute_chooser` which shards a query must visit.'
+      seenIn: 'Django database routers. `sqlalchemy.ext.horizontal_shard.ShardedSession`. `asyncio.gather` for asking every shard.'
+
+  typescript:
+    before:
+      file: usage-store.ts
+      source: |
+        // usage-store.ts
+        export const replicaHosts = ["usage-r1", "usage-r2"];
+
+        export class UsageStore {
+          private next = 0;
+          constructor(private primary: Pool, private replicas: Pool[]) {} // full copies, reads only
+
+          async record(e: UsageEvent): Promise<void> {
+            await this.primary.query(INSERT_USAGE, [e.id, e.account, e.units, e.at]);
+          }
+
+          async monthTotal(account: string, month: Date): Promise<number> {
+            const replica = this.replicas[this.next++ % this.replicas.length];
+            const { rows } = await replica.query(MONTH_TOTAL, [account, month]);
+            return Number(rows[0].total); // pg returns bigint as a string
+          }
+        }
+      roles: { replica: [2, 2], context: [4, 6], primary: [8, 10] }
+      change:
+        - { line: 2, replace: 'export const replicaHosts = ["usage-r1", "usage-r2", "usage-r3", "usage-r4"];' }
+    after:
+      file: usage-store.ts
+      source: |
+        // usage-store.ts
+        import { crc32 } from "node:zlib";
+
+        const LOGICAL_SHARDS = 1024; // never changes; machines take over whole logical shards
+
+        export interface Shard { primary: Pool; replica: Pool }
+
+        export class UsageStore {
+          constructor(
+            readonly shards: Shard[],
+            private placement: number[], // logical shard -> index in shards
+            private split: Set<string>, // accounts too big for one shard
+          ) {}
+
+          private shard(key: string): Shard {
+            return this.shards[this.placement[crc32(key) % LOGICAL_SHARDS]];
+          }
+
+          shardFor(e: Pick<UsageEvent, "id" | "account">): Shard {
+            return this.shard(this.split.has(e.account) ? `${e.account}/${crc32(e.id) % 64}` : e.account);
+          }
+
+          async record(e: UsageEvent): Promise<void> {
+            await this.shardFor(e).primary.query(INSERT_USAGE, [e.id, e.account, e.units, e.at]);
+          }
+
+          async monthTotal(account: string, month: Date): Promise<number> {
+            // a split account has rows everywhere, so ask every shard
+            const ask = this.split.has(account) ? this.shards : [this.shard(account)];
+            const parts = await Promise.all(ask.map((s) => s.replica.query(MONTH_TOTAL, [account, month])));
+            return parts.reduce((sum, { rows }) => sum + Number(rows[0].total), 0);
+          }
+        }
+      roles: { context: [8, 13], strategy: [15, 17], split: [19, 21], write: [23, 25], primary: [24, 24], shards: [10, 11], newnode: [11, 11], read: [27, 32], replica: [30, 30] }
+    again:
+      file: usage-store.test.ts
+      source: |
+        // usage-store.test.ts: one account makes 40% of the events and no shard gets a third
+        test("the biggest account does not fill one shard", () => {
+          const store = makeStore({ shards: 4, split: ["acct_7"] });
+          const writes = new Map(store.shards.map((s) => [s, 0]));
+          for (let i = 0; i < 100_000; i++) {
+            const account = i % 10 < 4 ? "acct_7" : `acct_${1000 + (i % 5000)}`;
+            const shard = store.shardFor({ id: `evt_${i}`, account });
+            writes.set(shard, writes.get(shard)! + 1);
+          }
+          assert.ok(Math.max(...writes.values()) < 33_000);
+        });
+    cost:
+      before: { text: "5 machines · each does 2,400 writes/s", value: 1 }
+      after: { text: "4 shards · about 600 writes/s each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The ORMs cover replicas: Prisma through `@prisma/extension-read-replicas`, Drizzle through `withReplicas`. Shard routing is usually your own function over several `pg` pools, or a database that shards for you behind one connection string.'
+      seenIn: '`@prisma/extension-read-replicas`. Drizzle `withReplicas`. `Promise.all` for asking every shard.'
+
+  rust:
+    before:
+      file: usage_store.rs
+      source: |
+        // usage_store.rs
+        pub const REPLICA_HOSTS: &[&str] = &["usage-r1", "usage-r2"];
+
+        pub struct UsageStore {
+            primary: PgPool,
+            replicas: Vec<PgPool>, // one per host: full copies, reads only
+            next: AtomicUsize,
+        }
+
+        impl UsageStore {
+            pub async fn record(&self, e: &Event) -> sqlx::Result<()> {
+                sqlx::query(INSERT_USAGE)
+                    .bind(&e.id).bind(&e.account).bind(e.units).bind(e.at)
+                    .execute(&self.primary).await?;
+                Ok(())
+            }
+
+            pub async fn month_total(&self, account: &str, month: DateTime<Utc>) -> sqlx::Result<i64> {
+                let i = self.next.fetch_add(1, Ordering::Relaxed) % self.replicas.len();
+                sqlx::query_scalar(MONTH_TOTAL).bind(account).bind(month).fetch_one(&self.replicas[i]).await
+            }
+        }
+      roles: { replica: [2, 2], context: [4, 8], primary: [11, 16] }
+      change:
+        - { line: 2, replace: 'pub const REPLICA_HOSTS: &[&str] = &["usage-r1", "usage-r2", "usage-r3", "usage-r4"];' }
+    after:
+      file: usage_store.rs
+      source: |
+        // usage_store.rs
+        const LOGICAL_SHARDS: usize = 1024; // never changes; machines take over whole logical shards
+
+        pub struct Shard {
+            primary: PgPool,
+            replica: PgPool,
+        }
+
+        pub struct UsageStore {
+            shards: Vec<Shard>,
+            placement: Vec<usize>, // logical shard -> index in shards
+            split: HashSet<String>, // accounts too big for one shard
+        }
+
+        impl UsageStore {
+            fn shard(&self, key: &str) -> usize {
+                self.placement[crc32fast::hash(key.as_bytes()) as usize % LOGICAL_SHARDS]
+            }
+
+            pub fn shard_for(&self, account: &str, event_id: &str) -> usize {
+                if self.split.contains(account) {
+                    let bucket = crc32fast::hash(event_id.as_bytes()) % 64;
+                    return self.shard(&format!("{account}/{bucket}"));
+                }
+                self.shard(account)
+            }
+
+            pub async fn record(&self, e: &Event) -> sqlx::Result<()> {
+                sqlx::query(INSERT_USAGE)
+                    .bind(&e.id).bind(&e.account).bind(e.units).bind(e.at)
+                    .execute(&self.shards[self.shard_for(&e.account, &e.id)].primary).await?;
+                Ok(())
+            }
+
+            pub async fn month_total(&self, account: &str, month: DateTime<Utc>) -> sqlx::Result<i64> {
+                let ask = if self.split.contains(account) {
+                    &self.shards[..] // its rows are everywhere
+                } else {
+                    std::slice::from_ref(&self.shards[self.shard(account)])
+                };
+                let parts: Vec<i64> = futures::future::try_join_all(ask.iter().map(|s| {
+                    sqlx::query_scalar(MONTH_TOTAL).bind(account).bind(month).fetch_one(&s.replica)
+                })).await?;
+                Ok(parts.iter().sum())
+            }
+        }
+      roles: { context: [9, 13], strategy: [16, 18], split: [20, 26], write: [28, 33], primary: [31, 31], shards: [10, 11], newnode: [11, 11], read: [35, 45], replica: [42, 42] }
+    again:
+      file: tests/usage_store.rs
+      source: |
+        // tests/usage_store.rs: one account makes 40% of the events and no shard gets a third
+        #[test]
+        fn biggest_account_does_not_fill_one_shard() {
+            let store = make_store(4, &["acct_7"]);
+            let mut writes = [0u32; 4];
+            for i in 0..100_000 {
+                let account = if i % 10 < 4 { "acct_7".to_string() } else { format!("acct_{}", 1000 + i % 5000) };
+                writes[store.shard_for(&account, &format!("evt_{i}"))] += 1;
+            }
+            assert!(writes.iter().all(|&n| n < 33_000), "{writes:?}");
+        }
+    cost:
+      before: { text: "5 machines · each does 2,400 writes/s", value: 1 }
+      after: { text: "4 shards · about 600 writes/s each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`sqlx` has a pool type and no opinion on replicas or shards, so routing is plain code over a `Vec<PgPool>`. Returning an index or a reference to a shard keeps ownership simple: the store owns every pool for its whole life.'
+      seenIn: '`sqlx::PgPool`. `futures::future::try_join_all` for asking every shard. `crc32fast` for a stable hash.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A usage event arrives. The store builds the shard key from it. For most accounts that is the account ID alone.
+    nodes: [client, context]
+    edges: [client>context]
+    role: write
+  - text: The key is hashed to one of 1,024 logical shards, and a table says which machine holds that one. The same key always gives the same machine.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: strategy
+  - text: One primary stores the row. The other shards never see it. With four shards each applies about 600 writes a second out of 2,400.
+    nodes: [strategy, primary, shards]
+    edges: [strategy>primary, strategy>shards]
+    role: primary
+  - text: The biggest account would fill its shard, so its key gets a bucket number from the event ID. Its rows spread over every shard.
+    nodes: [strategy, shards]
+    edges: [strategy>shards]
+    role: split
+  - text: A dashboard asks for a monthly total. For a normal account one replica of one shard answers. For the split account every shard answers and the store adds up the parts.
+    nodes: [context, replica]
+    edges: []
+    role: read
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A database cannot keep up with its writes. Which change divides the writes between machines?
+    options:
+      - text: Splitting the rows into shards.
+        correct: true
+        why: Right. Each row lives on one shard, so each machine applies only its part of the writes.
+      - text: Adding read replicas.
+        why: A replica is a full copy and applies every write. It divides reads only.
+      - text: Moving reads to a cache.
+        why: That removes reads. All writes still go to the same primary.
+  engineer:
+    question: Orders are sharded by country over 8 shards. One country has 70% of the orders, and its shard is full. What helps?
+    options:
+      - text: Use a key with many values and no dominant one, such as customer ID.
+        correct: true
+        why: Right. Rows with one key value cannot be separated, so the key itself must split the popular group.
+      - text: Go from 8 to 16 shards and keep the key.
+        why: All of that country's rows still share one value and land together. The new shards stay almost empty.
+      - text: Add replicas to the full shard.
+        why: Each replica applies all of that shard's writes. This helps only if the shard is full of reads.
+  deep:
+    question: Replication is asynchronous. The primary of one shard dies and a replica is promoted. What can be lost?
+    options:
+      - text: Writes that were confirmed to clients but had not reached the replica yet.
+        correct: true
+        why: Right. The primary confirms before the replica has the change. The loss is as large as the replication lag at that moment.
+      - text: Nothing, because a replica is a full copy.
+        why: It is a full copy of everything it has received so far. The last moments may be missing.
+      - text: Every row on all the other shards.
+        why: The shards are separate databases. Losing one primary does not touch the others.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Primary
+      example: one PostgreSQL primary per shard
+      job: Takes all writes for its rows and sends its log to the replicas.
+    - role: Replica
+      example: a hot standby that serves read-only queries
+      job: Applies every write of its primary. Shares the reads and can take over after a failure.
+    - role: Shard key
+      example: account_id, tenant_id, customer_id
+      job: Decides which rows stay together. It sets how even the load is and which queries stay cheap.
+    - role: Shard map
+      example: { go: "placement array", python: "placement list", typescript: "placement array", rust: "placement Vec" }
+      job: Says which machine holds each logical shard, so data can move without changing any key.
+  useWhen:
+    - Replicas, when reads are the load or when you need a machine ready to take over.
+    - Shards, when one primary cannot take the writes, or the data no longer fits on one machine.
+    - Both, which is common. Each shard then has its own replicas.
+  avoidWhen:
+    - A bigger machine, an index or batching still solves it. Sharding is hard to undo.
+    - Most queries join or total across all customers. They would have to ask every shard.
+    - You want a backup. A replica copies a mistaken delete as faithfully as any other write.
+  tradeoffs:
+    - Sharding by account keeps an account's rows together and makes the biggest account the limit.
+    - Splitting a big account evens out writes and turns its reads into scatter-gather queries.
+    - Synchronous replication avoids losing confirmed writes and adds at least one round trip to every commit.
+    - Transactions and unique constraints work inside a shard. Across shards you need extra machinery.
+  lookalikes:
+    - name: Table partitioning
+      how: Splits one table into parts inside one database. Helps with deletes and scans; all writes still go to one machine.
+    - name: Consistent hashing
+      how: One way to decide which machine holds a key while machines come and go. It does not make a popular key less popular.
+    - name: Multi-leader replication
+      how: Several copies accept writes. Every copy still applies all of them, and conflicting writes must be resolved.
+---
+
+## [concept] Replication and sharding
+
+**Replicas are copies of the same rows, so they share the reads. Shards hold different rows, so they share the writes.**
+
+A replica must apply every write that its primary applied, or it would not be a copy. Ten replicas means the same write is done eleven times. A <Term id="data-shard">shard</Term> stores only its own rows, so a write happens on one shard and the others never hear of it.
+
+<Depth level={2}>
+The <Term id="shard-key">shard key</Term> decides which rows stay together, and it is the hard part of the design. A good key has many values, no value with a large part of the traffic, and it appears in the queries you run most. If one value is too popular you get a <Term id="hot-shard">hot shard</Term>, one full machine among idle ones.
+</Depth>
+
+<Depth level={3}>
+Let R and W be the reads and writes per second, k the shards and r the replicas per shard. With a perfectly even key, each machine does W/k + R/(k(1+r)). Only k divides W. As r grows the reads per machine approach zero and the total approaches W/k, a floor no replica can lower. With an uneven key, replace W/k with the hottest shard's own share.
+</Depth>
+
+## [problem] One primary, two replicas
+
+A billing product stores usage events in one PostgreSQL database. Writes go to the primary. Dashboards read monthly totals from two replicas in turn. Each machine can do about 1,000 operations a second, and the setup has handled busy dashboards well. When reads grew, a replica was added and the problem went away.
+
+<Depth level={2}>
+That history teaches a habit: the database is slow, so add a replica. It was right each time, because the load was reads each time.
+</Depth>
+
+<Depth level={3}>
+A PostgreSQL standby in hot standby mode accepts read-only queries. It cannot take a share of the writes, because its data must be exactly what the primary's log says. Reads from it can be slightly old. The lesson Replication lag and session guarantees covers which reads can live with that.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** metering goes live and usage events reach 2,400 writes a second. Add two more replicas so the database keeps up.
+
+The marked line grows the list from two replicas to four. The primary still receives all 2,400 writes a second, more than twice what it can do. The four replicas must apply the same 2,400, so they fall further and further behind. Five machines are overloaded where there were three.
+
+<Depth level={2}>
+Moving the last reads off the primary does not help either. The reads were not the problem. Look at the primary's load split by reads and writes before choosing: only the read part can go to replicas.
+</Depth>
+
+<Depth level={3}>
+<Term id="replication-lag">Replication lag</Term> has a second cost here. With asynchronous replication, a crash loses the writes that were confirmed but not yet shipped. PostgreSQL's documentation puts the loss in proportion to the delay at failover. A replica that is minutes behind is a poor thing to fail over to.
+</Depth>
+
+## [morph] Split the rows
+
+Drag the slider. The single data set comes apart into shards. A shard key appears between the store and the machines, and each write now goes to one of them.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The key is `account_id`, because every dashboard query is about one account. Such a query goes to one shard. A question about all accounts becomes a <Term id="scatter-gather">scatter-gather query</Term>, which must ask every shard and wait for the slowest.
+
+The code hashes the key to one of 1,024 <Term id="logical-shard">logical shards</Term> and looks up the machine in a table. To add a machine, copy some logical shards to it and change their entries. No key changes its logical shard.
+</Depth>
+
+<Depth level={3}>
+Taking the hash modulo the number of machines would also spread the rows, and then move most of them whenever that number changed. A fixed count of small partitions avoids that. Redis Cluster does the same with its 16,384 <Term id="hash-slot">hash slots</Term>. The Consistent hashing lesson covers a second answer to the same problem.
+</Depth>
+
+## [walk] Follow one event and one dashboard
+
+One write and one read through the sharded store. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">Each goroutine writes its own `part` and adds it to an `atomic.Int64`. `errgroup.WithContext` cancels the remaining queries as soon as one shard fails, because a total with a missing part would be wrong.</Lang>
+<Lang only="python">`asyncio.gather` raises the first error, so a failed shard fails the whole total. That is right for billing. A page that can show a partial result would pass `return_exceptions=True` and say so.</Lang>
+<Lang only="typescript">`Promise.all` rejects on the first error, so a failed shard fails the whole total. That is right for billing. A page that can show a partial result would use `Promise.allSettled` and say so.</Lang>
+<Lang only="rust">`try_join_all` returns the first error and drops the other futures. That is right for billing, because a total with a missing part is wrong. `slice::from_ref` views one shard as a slice, so both branches have the same type.</Lang>
+</Depth>
+
+## [again] The same growth again
+
+Writes grow again, and this time one customer makes 40% of them. Another shard takes over some logical shards, which handles the general growth. The big customer needs the second half of the code: its key gets one of 64 buckets, so its events spread. The test above sends 100,000 events, 40% of them from one account, and checks that none of four shards gets a third.
+
+<Depth level={2}>
+The price shows up on the read side. The big account's total now asks every shard. That is acceptable for one account and would be wasteful for all of them, so only accounts on the list are split. The other common answer is to give the big customer a shard of its own, which works while one machine can hold it.
+</Depth>
+
+<Depth level={3}>
+Marking an account as split needs no data copy. Its old rows stay on the home shard, and reads ask every shard, so they are still found. The order of the rollout matters: every server must read from all shards before any server writes to them. Otherwise some totals miss the new rows for a while.
+</Depth>
+
+## [play] Copies or shards?
+
+A usage store under three kinds of traffic. Set the replicas, the shards and the key, and read the work on every machine. Red is writes and teal is reads. Find a design that fits for each kind of traffic, then try to do it with fewer machines.
+
+## [lens] How each language does it
+
+Libraries help with replicas, since "send reads there" is easy to automate. Shard routing depends on your key, so it is usually a small function of your own or the job of a database that shards by itself.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Use a hash that is the same in every language and every release. Python's built-in `hash()` of a string changes from process to process, and Go's `maphash` is seeded per process. CRC-32 and similar fixed functions are safe for placement.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-replication-and-sharding" />
+
+### Keys that look good and are not
+
+| Shard key | What goes wrong |
+|---|---|
+| Country, plan, status | Few values. The number of useful shards is at most the number of values. |
+| Creation date | Every new row has today's value, so all writes go to one shard. |
+| An increasing ID, split by range | New IDs are always the highest, so the last range takes every insert. Hash it first. |
+| Tenant, with one very big tenant | Even for most, and full for one. Split or isolate that tenant. |
+
+### After a failover
+
+When a replica takes over, the old primary must be stopped from accepting writes when it comes back. Two primaries for one shard is <Term id="split-brain">split brain</Term>, and the two sets of rows cannot simply be merged.
