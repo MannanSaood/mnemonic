@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compile } from "@mdx-js/mdx";
 import remarkGfm from "remark-gfm";
-import { CHAR, crosses, drawEdge, fitScale, planEdge, type Box } from "../src/lib/diagram-geometry.ts";
+import { CHAR, crosses, drawEdge, fitScale, layoutEdges, type Box } from "../src/lib/diagram-geometry.ts";
 import { getTopic, listRoadmaps, listTopics, prepareCode } from "../src/lib/content.ts";
 import type { DiagramSpec } from "../src/lib/types.ts";
 
@@ -25,11 +25,14 @@ function diagramProblems(d: DiagramSpec): string[] {
       }
     }
   }
+  const { plans, labels } = layoutEdges(Object.fromEntries(d.nodes.map((n) => [n.id, n.after])), d.edges, d);
   for (const e of d.edges) {
     if (e.kind === "implements") continue;
+    const key = `${e.from}>${e.to}`;
+    if (labels[key]?.hits) out.push(`no room for the label "${e.label}" (${key}): shorten it or widen the gap`);
     const a = d.nodes.find((n) => n.id === e.from)!.after, b = d.nodes.find((n) => n.id === e.to)!.after;
     const others = d.nodes.filter((n) => n.id !== e.from && n.id !== e.to);
-    const { points } = drawEdge(a, b, planEdge(a, b, others.map((n) => n.after), d));
+    const points = drawEdge(a, b, plans[key]);
     for (const o of others) {
       if (holds(o.after, a) || holds(o.after, b) || holds(a, o.after) || holds(b, o.after)) continue;
       if (points.some((p, i) => i > 0 && crosses(points[i - 1], p, o.after))) out.push(`the arrow ${e.from} > ${e.to} passes behind ${o.id}: leave a gap of 18 between columns`);
@@ -47,6 +50,11 @@ for (const f of files) {
     if (t.reference) await compile(t.reference, { remarkPlugins: [remarkGfm] }).catch((e) => { throw new Error(`MDX in [reference]: ${e.message}`); });
     await prepareCode(t.meta);
     const drawn = t.meta.diagram ? diagramProblems(t.meta.diagram) : [];
+    const prose = [...t.steps.map((s) => s.mdx), t.reference ?? ""].join("\n");
+    for (const [, url] of prose.matchAll(/\]\((\/[^)\s]*)\)/g)) {
+      const id = url.split("#")[0].replace(/^\/|\/$/g, "").replace(/\/reference$/, "");
+      if (!fs.existsSync(path.join("content", `${id}.mdx`))) throw new Error(`link to a missing lesson: ${url} (write /track/lesson/)`);
+    }
     if (drawn.length) throw new Error(`diagram: ${drawn.join("; ")}`);
     console.log(`ok   ${t.meta.id}`);
   } catch (e) {

@@ -11,7 +11,6 @@ export type Plan =
   | { kind: "lane"; axis: "x" | "y"; at: number }
   /** vertically through a gap between two columns at x, then across, just before b */
   | { kind: "jog"; route: "down" | "up"; x: number };
-export interface Drawn { points: Point[]; lx: number; ly: number; anchor: "start" | "middle" | "end" }
 
 const MIN_GAP = 6;
 /** space left between the arrow tip and the box it points to */
@@ -82,8 +81,8 @@ export function crosses(p: Point, q: Point, b: Box, margin = 2): boolean {
 const free = (pts: Point[], obstacles: Box[]) =>
   pts.every((p, i) => i === 0 || !obstacles.some((o) => crosses(pts[i - 1], p, o)));
 
-/** `others` are all the other boxes; `paired` means a second arrow runs from b to a. */
-export function planEdge(a: Box, b: Box, others: Box[], size: { width: number; height: number }, paired = false): Plan {
+/** `others` are all the other boxes; `paired` means a second arrow runs from b to a; `taken` are the ends of arrows already drawn. */
+export function planEdge(a: Box, b: Box, others: Box[], size: { width: number; height: number }, paired = false, taken: Point[] = []): Plan {
   const obstacles = others.filter((o) => !inside(o, a) && !inside(o, b) && !inside(a, o) && !inside(b, o));
   const route = routeOf(a, b);
   const home = paired ? (route === "right" || route === "down" ? 0.32 : 0.68) : 0.5;
@@ -118,26 +117,82 @@ export function planEdge(a: Box, b: Box, others: Box[], size: { width: number; h
   ];
   const length = (pts: Point[]) => pts.reduce((s, p, i) => (i ? s + Math.abs(p[0] - pts[i - 1][0]) + Math.abs(p[1] - pts[i - 1][1]) : 0), 0);
   const outside = (at: number, lo: number, len: number) => at <= lo - MIN_GAP || at >= lo + len + MIN_GAP;
+  // two arrows ending on one spot read as one arrow with two heads
+  const crowded = (pts: Point[]) => [pts[0], pts[3]].filter((p) => taken.some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 10)).length * 90;
   const usable = lanes
     .filter((p) => p.kind === "lane" && (p.axis === "x" ? outside(p.at, a.y, a.h) && outside(p.at, b.y, b.h) : outside(p.at, a.x, a.w) && outside(p.at, b.x, b.w)))
     .map((plan) => ({ plan, pts: pointsOf(a, b, plan) }))
     .filter(({ pts }) => free(pts, [...obstacles, a, b]))
-    .sort((p, q) => length(p.pts) - length(q.pts));
+    .sort((p, q) => length(p.pts) + crowded(p.pts) - length(q.pts) - crowded(q.pts));
   return usable[0]?.plan ?? first;
 }
 
-/** The arrow for one frame, and where its label goes. */
-export function drawEdge(a: Box, b: Box, plan: Plan, label = "", width = Infinity): Drawn {
-  const points = pointsOf(a, b, plan);
-  const [p, q] = plan.kind === "lane" ? [points[1], points[2]] : [points[0], points[1]];
-  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
-  const vertical = plan.kind === "lane" ? plan.axis === "y" : plan.route === "down" || plan.route === "up"; // a jog starts vertically
-  if (!vertical) {
-    const below = plan.kind === "line" && plan.route === "left" && plan.fa > 0.5;
-    return { points, lx: mx, ly: my + (below ? 14 : -8), anchor: "middle" };
+/** The arrow for one frame. */
+export const drawEdge = (a: Box, b: Box, plan: Plan): Point[] => pointsOf(a, b, plan);
+
+export interface EdgeIn { from: string; to: string; label?: string; kind?: string }
+export interface Label { x: number; y: number; /** how many boxes or labels it still covers */ hits: number }
+export interface Layout { plans: Record<string, Plan>; labels: Record<string, Label> }
+
+const keyOf = (e: EdgeIn) => `${e.from}>${e.to}`;
+const overlap = (p: Box, q: Box) => p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h;
+/** the space a label takes when its text is centred on x with its baseline at y */
+const labelBox = (text: string, x: number, y: number): Box => ({ x: x - (text.length * CHAR.edge) / 2, y: y - 8, w: text.length * CHAR.edge, h: 10 });
+
+/** Plans every arrow of a finished layout, then finds each label a place where it can be read. */
+export function layoutEdges(boxes: Record<string, Box>, edges: EdgeIn[], size: { width: number; height: number }): Layout {
+  const calls = edges.filter((e) => e.kind !== "implements");
+  const plans: Record<string, Plan> = {};
+  const drawn: { key: string; points: Point[] }[] = [];
+  const othersOf = (e: EdgeIn) => Object.keys(boxes).filter((id) => id !== e.from && id !== e.to).map((id) => boxes[id]);
+  const plan = (e: EdgeIn, taken: Point[]) =>
+    planEdge(boxes[e.from], boxes[e.to], othersOf(e), size, calls.some((o) => o.from === e.to && o.to === e.from), taken);
+  // detours last, so they can keep away from the ends of the direct arrows
+  const direct = calls.filter((e) => plan(e, []).kind === "line");
+  for (const e of [...direct, ...calls.filter((e) => !direct.includes(e))]) {
+    const key = keyOf(e);
+    plans[key] = plan(e, drawn.flatMap((d) => [d.points[0], d.points[d.points.length - 1]]));
+    drawn.push({ key, points: pointsOf(boxes[e.from], boxes[e.to], plans[key]) });
   }
-  const fits = mx + 7 + label.length * CHAR.edge <= width;
-  return { points, lx: fits ? mx + 7 : mx - 7, ly: my + 3, anchor: fits ? "start" : "end" };
+
+  // a box that holds other boxes is a frame: a label may stand inside it
+  const all = Object.values(boxes);
+  const solid = all.filter((b) => !all.some((o) => o !== b && inside(b, o)));
+  const labels: Record<string, Label> = {};
+  const placed: Box[] = [];
+  for (const e of calls) {
+    if (!e.label) continue;
+    const key = keyOf(e), text = e.label, half = (text.length * CHAR.edge) / 2;
+    const { points } = drawn.find((d) => d.key === key)!;
+    const a = boxes[e.from], b = boxes[e.to];
+    const spots: Point[] = [];
+    for (const f of [0.5, 0.35, 0.65, 0.2, 0.8]) {
+      for (let i = 1; i < points.length; i++) {
+        const [p, q] = [points[i - 1], points[i]];
+        const x = p[0] + (q[0] - p[0]) * f, y = p[1] + (q[1] - p[1]) * f;
+        if (Math.abs(q[0] - p[0]) < 1) spots.push([x + 7 + half, y + 3], [x - 7 - half, y + 3]);
+        else spots.push([x, y - 8], [x, y + 14]);
+      }
+    }
+    // no room beside the arrow: just above or below the two boxes, over the gap
+    const mx = (points[0][0] + points[points.length - 1][0]) / 2;
+    spots.push([mx, Math.min(a.y, b.y) - 5], [mx, Math.max(a.y + a.h, b.y + b.h) + 12]);
+
+    const longest = points.length === 2 ? [points[0], points[1]] : [points[1], points[2]];
+    const home: Point = [(longest[0][0] + longest[1][0]) / 2, (longest[0][1] + longest[1][1]) / 2 - 3];
+    let best: { spot: Point; cost: number; hits: number } | null = null;
+    for (const spot of spots) {
+      const r = labelBox(text, spot[0], spot[1]);
+      const out = r.x < 2 || r.y < 2 || r.x + r.w > size.width - 2 || r.y + r.h > size.height - 2;
+      const hits = solid.filter((o) => overlap(r, o)).length + placed.filter((o) => overlap(r, o)).length + (out ? 1 : 0);
+      const struck = drawn.filter((d) => d.points.some((p, i) => i > 0 && crosses(d.points[i - 1], p, r, 1))).length;
+      const cost = hits * 1000 + struck * 40 + Math.hypot(spot[0] - home[0], spot[1] - home[1]);
+      if (!best || cost < best.cost) best = { spot, cost, hits };
+    }
+    labels[key] = { x: best!.spot[0], y: best!.spot[1], hits: best!.hits };
+    placed.push(labelBox(text, best!.spot[0], best!.spot[1]));
+  }
+  return { plans, labels };
 }
 
 /** Width of one character, measured in the diagram font at its normal size. */

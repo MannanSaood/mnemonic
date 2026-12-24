@@ -3,7 +3,7 @@
 // t = 0 is the before design, t = 1 the after design. Every box, label and edge is
 // interpolated from t, so a slider or an animation can drive it.
 import { useEffect, useMemo, useRef } from "react";
-import { CHAR, drawEdge, fitScale, planEdge } from "@/lib/diagram-geometry";
+import { CHAR, drawEdge, fitScale, layoutEdges } from "@/lib/diagram-geometry";
 import { pick, type DiagramSpec, type Lang } from "@/lib/types";
 
 export type ChangeMode = "none" | "ghost" | "fresh";
@@ -48,16 +48,11 @@ export function Diagram({ spec, t, lang, change, litNodes = [], litEdges = [], m
   const drawK = clamp(t * 1.4 - 0.4);
   const kindOf = Object.fromEntries(spec.nodes.map((n) => [n.id, n]));
 
-  // arrows are planned on the finished layout, so none changes its way around in mid-animation
-  const plans = useMemo(() => {
-    const at = Object.fromEntries(spec.nodes.map((n) => [n.id, n.after]));
-    return Object.fromEntries(spec.edges.map((e) => [edgeId(e.from, e.to), planEdge(
-      at[e.from], at[e.to],
-      spec.nodes.filter((n) => n.id !== e.from && n.id !== e.to).map((n) => n.after),
-      spec,
-      spec.edges.some((o) => o.from === e.to && o.to === e.from && o.kind !== "implements"),
-    )]));
-  }, [spec]);
+  // arrows and labels are planned on the finished layout, so none changes its way around in mid-animation
+  const { plans, labels } = useMemo(
+    () => layoutEdges(Object.fromEntries(spec.nodes.map((n) => [n.id, n.after])), spec.edges, spec),
+    [spec],
+  );
 
   // the marker: a small square that travels along edges at constant speed
   useEffect(() => {
@@ -106,16 +101,15 @@ export function Diagram({ spec, t, lang, change, litNodes = [], litEdges = [], m
           const id = edgeId(e.from, e.to);
           const a = geo[e.from], b = geo[e.to];
           const toNode = kindOf[e.to], fromNode = kindOf[e.from];
-          let d: string, lx: number, ly: number, anchor: "start" | "middle" | "end" = "middle";
+          let d: string, lx: number, ly: number;
           if (e.kind === "implements") {
             const sx = a.x + a.w / 2, sy = a.y;
             const tx = Math.min(Math.max(sx, b.x + 12), b.x + b.w - 12), ty = b.y + b.h + 2;
             d = `M${sx},${sy} C${sx},${sy - 40} ${tx},${ty + 40} ${tx},${ty}`;
             lx = (sx + tx) / 2 + 44; ly = (sy + ty) / 2 + 4;
           } else {
-            const l = drawEdge(a, b, plans[id], e.label, spec.width);
-            d = "M" + l.points.map((p) => p.join(",")).join(" L");
-            ({ lx, ly, anchor } = l);
+            d = "M" + drawEdge(a, b, plans[id]).map((p) => p.join(",")).join(" L");
+            lx = labels[id]?.x ?? 0; ly = labels[id]?.y ?? 0;
           }
           let vis = t > 0.3 ? 1 : 0;
           if (fromNode?.appears === "change" || toNode?.appears === "change") vis = change === "fresh" ? vis : 0;
@@ -130,7 +124,7 @@ export function Diagram({ spec, t, lang, change, litNodes = [], litEdges = [], m
                 className={"edge" + (litEdges.includes(id) ? " lit" : "")}
                 markerEnd={drawK > 0.9 ? (e.kind === "implements" ? "url(#mn-hollow)" : "url(#mn-arrow)") : undefined}
               />
-              {e.label && <text className="elabel" x={lx} y={ly} textAnchor={anchor} opacity={clamp(t * 3 - 2)}>{e.label}</text>}
+              {e.label && <text className="elabel" x={lx} y={ly} textAnchor="middle" opacity={clamp(t * 3 - 2)}>{e.label}</text>}
             </g>
           );
         })}

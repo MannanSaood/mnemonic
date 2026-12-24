@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CHAR, crosses, drawEdge, fitScale, planEdge, routeOf, type Box } from "../src/lib/diagram-geometry.ts";
+import { CHAR, crosses, drawEdge, fitScale, layoutEdges, planEdge, routeOf, type Box } from "../src/lib/diagram-geometry.ts";
 
 const box = (x: number, y: number, w = 100, h = 50): Box => ({ x, y, w, h });
 const size = { width: 560, height: 270 };
-const draw = (a: Box, b: Box, others: Box[] = [], paired = false) => drawEdge(a, b, planEdge(a, b, others, size, paired)).points;
+const draw = (a: Box, b: Box, others: Box[] = [], paired = false) => drawEdge(a, b, planEdge(a, b, others, size, paired));
 const clear = (pts: [number, number][], o: Box) => pts.every((p, i) => i === 0 || !crosses(pts[i - 1], p, o));
 
 test("a box to the right is joined side to side, a box to the left from its right side", () => {
@@ -54,10 +54,17 @@ test("a box that contains one of the ends does not block the arrow", () => {
   assert.equal(draw(box(0, 100), box(300, 100), [box(250, 50, 200, 150)]).length, 2);
 });
 
-test("a label beside a vertical arrow moves to the left when it would leave the drawing", () => {
-  const a = box(450, 0), b = box(450, 150), plan = planEdge(a, b, [], size);
-  assert.equal(drawEdge(a, b, plan, "ok", size.width).anchor, "start");
-  assert.equal(drawEdge(a, b, plan, "a long edge label", size.width).anchor, "end");
+test("a label that has no room in the gap moves out of it and off the boxes", () => {
+  const boxes = { a: box(12, 40, 120, 48), b: box(160, 40, 120, 48) };
+  const l = layoutEdges(boxes, [{ from: "a", to: "b", label: "a long label" }], size).labels["a>b"];
+  assert.equal(l.hits, 0);
+  assert.ok(l.y <= 40 || l.y >= 96);
+});
+
+test("a label never leaves the drawing or covers another label", () => {
+  const boxes = { a: box(450, 10), b: box(450, 200), c: box(300, 10) };
+  const { labels } = layoutEdges(boxes, [{ from: "a", to: "b", label: "a long edge label" }, { from: "c", to: "b", label: "another label" }], size);
+  assert.deepEqual(Object.values(labels).map((l) => l.hits), [0, 0]);
 });
 
 test("labels that fit keep their size, wider ones shrink to fit, never below the floor", () => {
