@@ -1,0 +1,571 @@
+---
+title: "Framing a design: requirements, trade-offs, a first sketch"
+track: system-design
+group: Foundations
+order: 2
+summary: The requirements choose the design. Settle how often data is read per write, how old an answer may be and how much is stored, then draw the simplest thing that meets them. Change one of the three and a different design wins.
+intent: Turn a request into a few numbers that rule designs out, so the first sketch is the simplest one that works and you know what would make you redraw it.
+changeRequest: Sellers refund from this page. The sales total must include the payment they took a moment ago.
+languages: [go, python, typescript, rust]
+glossary: [deciding-requirement, reads-per-write, staleness-budget, running-total, functional-requirement, architecturally-significant-requirement, back-of-envelope-estimate, cache-aside]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/back-of-envelope-estimation]
+skills: [system-design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-framing-a-design
+  scenarios:
+    - try: "Predict, then set Delay allowed to none."
+      notice: "The cache drops out and the running total wins. Nothing about the traffic or the data changed, only what the reader is promised."
+    - try: "Reset, then set Delay allowed to 5 s."
+      notice: "A cache would be fresh enough now, but 2,000 entries refilled every 5 seconds are too much for one database. The delay decides the load as well."
+    - try: "Reset, then set Tile reads per payment to 1."
+      notice: "Adding up on every read is enough. The cache still works and is now a part you run for no reason."
+    - try: "Set Payments stored to 8 TB, then try to make each of the six designs win."
+      notice: "Data size moves the winner to the other column. Reads and delay move it between rows. The run at the bottom counts how often your own sketch survived."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 60, w: 104, h: 56, title: Seller, sub: opens tile }
+      after:  { x: 8, y: 18, w: 104, h: 56, title: Seller, sub: opens tile }
+    - id: context
+      kind: context
+      before: { x: 178, y: 18, w: 160, h: 236, title: Dashboard API, sub: sums, then caches }
+      after:  { x: 178, y: 18, w: 150, h: 56, title: Dashboard API, sub: reads one row }
+    - id: tile
+      kind: concrete
+      before: { x: 198, y: 110, w: 120, h: 56, title: Tile cache, sub: up to 60 s old }
+      after:  { x: 420, y: 140, w: 130, h: 56, title: Running total, sub: 1 row per seller }
+    - id: db
+      kind: concrete
+      before: { x: 420, y: 110, w: 130, h: 56, title: Payments, sub: adds up the day }
+      after:  { x: 420, y: 18, w: 130, h: 56, title: Payments, sub: every payment }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 178, y: 140, w: 150, h: 60, title: "" }
+      after:  { x: 178, y: 140, w: 150, h: 60, title: Requirements, sub: three numbers }
+    - id: latest
+      kind: concrete
+      appears: change
+      before: { x: 8, y: 160, w: 104, h: 56, title: New payment, sub: not in total }
+      after:  { x: 8, y: 140, w: 104, h: 56, title: New payment, sub: in the total }
+  edges:
+    - { from: client, to: context, label: read }
+    - { from: latest, to: context }
+    - { from: context, to: db, label: insert }
+    - { from: context, to: tile }
+    - { from: strategy, to: tile, label: decide }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: tile.go
+      source: |
+        // tile.go: the Sales today tile, drawn as "API + cache + database" in the first meeting
+        const tileAge = 60 * time.Second
+
+        const sumDay = `SELECT COALESCE(SUM(cents), 0)::bigint FROM payments WHERE seller = $1 AND day = $2`
+
+        func (s *Store) SalesToday(ctx context.Context, seller, day string) (int64, error) {
+            key := "tile:" + seller + ":" + day
+            if cents, err := s.rdb.Get(ctx, key).Int64(); err == nil {
+                return cents, nil
+            }
+            var cents int64
+            if err := s.db.QueryRow(ctx, sumDay, seller, day).Scan(&cents); err != nil {
+                return 0, err
+            }
+            s.rdb.Set(ctx, key, cents, tileAge) // best effort
+            return cents, nil
+        }
+      roles: { client: [6, 6], context: [6, 15], tile: [7, 10], db: [11, 14], latest: [15, 15] }
+      change:
+        - { line: 2, replace: 'const tileAge = 1 * time.Second // as close to "now" as a cache gets' }
+    after:
+      file: totals.go
+      source: |
+        // totals.go: the Sales today tile
+        // Agreed with the seller team, June:
+        //   200 payments/s, 20 tile reads per payment
+        //   the total includes every payment already confirmed to the seller
+        //   50 GB of payments
+        // Redraw this when one of them changes.
+        const insertPayment = `INSERT INTO payments (id, seller, day, cents) VALUES ($1, $2, $3, $4)`
+        const addToTotal = `INSERT INTO seller_days (seller, day, cents) VALUES ($1, $2, $3)
+            ON CONFLICT (seller, day) DO UPDATE SET cents = seller_days.cents + EXCLUDED.cents`
+        const readTotal = `SELECT cents FROM seller_days WHERE seller = $1 AND day = $2`
+
+        func (s *Store) Record(ctx context.Context, p Payment) error {
+            return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+                if _, err := tx.Exec(ctx, insertPayment, p.ID, p.Seller, p.Day, p.Cents); err != nil {
+                    return err
+                }
+                _, err := tx.Exec(ctx, addToTotal, p.Seller, p.Day, p.Cents)
+                return err
+            })
+        }
+
+        func (s *Store) SalesToday(ctx context.Context, seller, day string) (int64, error) {
+            var cents int64
+            err := s.db.QueryRow(ctx, readTotal, seller, day).Scan(&cents)
+            if errors.Is(err, pgx.ErrNoRows) {
+                return 0, nil // no payment yet today
+            }
+            return cents, err
+        }
+      roles: { strategy: [2, 6], traffic: [3, 3], fresh: [4, 4], size: [5, 5], latest: [12, 19], db: [14, 14], tile: [8, 10], context: [22, 28], client: [22, 22] }
+    again:
+      file: totals_test.go
+      source: |
+        // totals_test.go: the requirement, written as a test
+        func TestTotalIncludesThePaymentJustTaken(t *testing.T) {
+            ctx, s := t.Context(), newStore(t) // a real Postgres in a container
+            for i, cents := range []int64{1_000, 250, -1_000} { // the last one is a refund
+                p := Payment{ID: fmt.Sprint(i), Seller: "acme", Day: "2026-06-01", Cents: cents}
+                if err := s.Record(ctx, p); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            got, err := s.SalesToday(ctx, "acme", "2026-06-01")
+            if err != nil || got != 250 {
+                t.Fatalf("total = %d, %v; want 250", got, err)
+            }
+        }
+    cost:
+      before: { text: "8× one database · still up to 1 s old", value: 1 }
+      after: { text: "92% of one database · exact", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Same everywhere
+      note: 'Nothing about framing depends on Go. What helps is keeping the numbers next to the code that exists because of them, and turning each into a test or a benchmark. `pgx.BeginFunc` commits when the function returns nil and rolls back otherwise, so the payment and the total cannot drift apart.'
+      seenIn: '`pgx.BeginFunc` for the transaction. `testing.B` for measuring what a query costs. `t.Context` (Go 1.24).'
+
+  python:
+    before:
+      file: tile.py
+      source: |
+        # tile.py: the Sales today tile, drawn as "API + cache + database" in the first meeting
+        TILE_AGE = 60  # seconds
+
+        SUM_DAY = "SELECT COALESCE(SUM(cents), 0)::bigint FROM payments WHERE seller = %s AND day = %s"
+
+        def sales_today(conn: psycopg.Connection, rdb: redis.Redis, seller: str, day: date) -> int:
+            key = f"tile:{seller}:{day}"
+            if (cached := rdb.get(key)) is not None:
+                return int(cached)
+            cents = conn.execute(SUM_DAY, (seller, day)).fetchone()[0]
+            rdb.set(key, cents, ex=TILE_AGE)
+            return cents
+      roles: { client: [6, 6], context: [6, 12], tile: [7, 9], db: [10, 10], latest: [11, 11] }
+      change:
+        - { line: 2, replace: 'TILE_AGE = 1  # as close to "now" as a cache gets' }
+    after:
+      file: totals.py
+      source: |
+        # totals.py: the Sales today tile
+        # Agreed with the seller team, June:
+        #   200 payments/s, 20 tile reads per payment
+        #   the total includes every payment already confirmed to the seller
+        #   50 GB of payments
+        # Redraw this when one of them changes.
+        INSERT_PAYMENT = "INSERT INTO payments (id, seller, day, cents) VALUES (%s, %s, %s, %s)"
+        ADD_TO_TOTAL = """
+            INSERT INTO seller_days (seller, day, cents) VALUES (%s, %s, %s)
+            ON CONFLICT (seller, day) DO UPDATE SET cents = seller_days.cents + EXCLUDED.cents"""
+        READ_TOTAL = "SELECT cents FROM seller_days WHERE seller = %s AND day = %s"
+
+        def record(conn: psycopg.Connection, p: Payment) -> None:
+            with conn.transaction():
+                conn.execute(INSERT_PAYMENT, (p.id, p.seller, p.day, p.cents))
+                conn.execute(ADD_TO_TOTAL, (p.seller, p.day, p.cents))
+
+        def sales_today(conn: psycopg.Connection, seller: str, day: date) -> int:
+            row = conn.execute(READ_TOTAL, (seller, day)).fetchone()
+            return row[0] if row else 0  # no payment yet today
+      roles: { strategy: [2, 6], traffic: [3, 3], fresh: [4, 4], size: [5, 5], latest: [13, 16], db: [15, 15], tile: [8, 11], context: [18, 20], client: [18, 18] }
+    again:
+      file: test_totals.py
+      source: |
+        # test_totals.py: the requirement, written as a test
+        def test_total_includes_the_payment_just_taken(conn):  # a real Postgres in a container
+            day = date(2026, 6, 1)
+            for i, cents in enumerate([1_000, 250, -1_000]):  # the last one is a refund
+                record(conn, Payment(id=str(i), seller="acme", day=day, cents=cents))
+            assert sales_today(conn, "acme", day) == 250
+    cost:
+      before: { text: "8× one database · still up to 1 s old", value: 1 }
+      after: { text: "92% of one database · exact", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Same everywhere
+      note: 'Framing does not depend on Python. Keep the numbers in the module that exists because of them, and write each one as a test. In psycopg 3, `with conn.transaction()` commits at the end of the block and rolls back if it raises, so the payment and the total cannot drift apart.'
+      seenIn: '`psycopg.Connection.transaction()`. pytest fixtures around a real database. `timeit` for a first idea of what a query costs.'
+
+  typescript:
+    before:
+      file: tile.ts
+      source: |
+        // tile.ts: the Sales today tile, drawn as "API + cache + database" in the first meeting
+        const TILE_AGE = 60; // seconds
+
+        const SUM_DAY =
+          "SELECT COALESCE(SUM(cents), 0)::bigint AS cents FROM payments WHERE seller = $1 AND day = $2";
+
+        export async function salesToday(db: Pool, cache: Cache, seller: string, day: string): Promise<number> {
+          const key = `tile:${seller}:${day}`;
+          const cached = await cache.get(key);
+          if (cached !== null) return Number(cached);
+          const { rows } = await db.query<{ cents: string }>(SUM_DAY, [seller, day]);
+          await cache.set(key, rows[0].cents, { EX: TILE_AGE });
+          return Number(rows[0].cents);
+        }
+      roles: { client: [7, 7], context: [7, 13], tile: [8, 10], db: [11, 11], latest: [12, 12] }
+      change:
+        - { line: 2, replace: 'const TILE_AGE = 1; // as close to "now" as a cache gets' }
+    after:
+      file: totals.ts
+      source: |
+        // totals.ts: the Sales today tile
+        // Agreed with the seller team, June:
+        //   200 payments/s, 20 tile reads per payment
+        //   the total includes every payment already confirmed to the seller
+        //   50 GB of payments
+        // Redraw this when one of them changes.
+        const INSERT_PAYMENT = "INSERT INTO payments (id, seller, day, cents) VALUES ($1, $2, $3, $4)";
+        const ADD_TO_TOTAL = `INSERT INTO seller_days (seller, day, cents) VALUES ($1, $2, $3)
+          ON CONFLICT (seller, day) DO UPDATE SET cents = seller_days.cents + EXCLUDED.cents`;
+        const READ_TOTAL = "SELECT cents FROM seller_days WHERE seller = $1 AND day = $2";
+
+        export async function record(db: Pool, p: Payment): Promise<void> {
+          const tx = await db.connect(); // one connection for the whole transaction
+          try {
+            await tx.query("BEGIN");
+            await tx.query(INSERT_PAYMENT, [p.id, p.seller, p.day, p.cents]);
+            await tx.query(ADD_TO_TOTAL, [p.seller, p.day, p.cents]);
+            await tx.query("COMMIT");
+          } catch (err) {
+            await tx.query("ROLLBACK");
+            throw err;
+          } finally {
+            tx.release();
+          }
+        }
+
+        export async function salesToday(db: Pool, seller: string, day: string): Promise<number> {
+          const { rows } = await db.query<{ cents: string }>(READ_TOTAL, [seller, day]);
+          return Number(rows[0]?.cents ?? 0); // no row: no payment yet today
+        }
+      roles: { strategy: [2, 6], traffic: [3, 3], fresh: [4, 4], size: [5, 5], latest: [12, 18], db: [16, 16], tile: [8, 10], context: [27, 29], client: [27, 27] }
+    again:
+      file: totals.test.ts
+      source: |
+        // totals.test.ts: the requirement, written as a test
+        test("the total includes the payment just taken", async () => {
+          const db = await freshDatabase(); // a real Postgres in a container
+          const amounts = [1_000, 250, -1_000]; // the last one is a refund
+          for (const [i, cents] of amounts.entries()) {
+            await record(db, { id: String(i), seller: "acme", day: "2026-06-01", cents });
+          }
+          assert.equal(await salesToday(db, "acme", "2026-06-01"), 250);
+        });
+    cost:
+      before: { text: "8× one database · still up to 1 s old", value: 1 }
+      after: { text: "92% of one database · exact", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Same everywhere
+      note: 'Framing does not depend on TypeScript. Keep the numbers next to the code that exists because of them. With `pg`, run a transaction on one client from `pool.connect()`, because two calls to `pool.query` may use two connections. `pg` returns `bigint` columns as strings, which is why the total goes through `Number`.'
+      seenIn: '`pool.connect()` and `client.release()` in `pg`. `node:test` against a real database.'
+
+  rust:
+    before:
+      file: tile.rs
+      source: |
+        // tile.rs: the Sales today tile, drawn as "API + cache + database" in the first meeting
+        const TILE_AGE: u64 = 60; // seconds
+
+        const SUM_DAY: &str =
+            "SELECT COALESCE(SUM(cents), 0)::bigint FROM payments WHERE seller = $1 AND day = $2";
+
+        pub async fn sales_today(s: &mut Store, seller: &str, day: NaiveDate) -> anyhow::Result<i64> {
+            let key = format!("tile:{seller}:{day}");
+            if let Some(cents) = s.redis.get::<_, Option<i64>>(&key).await? {
+                return Ok(cents);
+            }
+            let cents: i64 = sqlx::query_scalar(SUM_DAY).bind(seller).bind(day).fetch_one(&s.db).await?;
+            let () = s.redis.set_ex(&key, cents, TILE_AGE).await?;
+            Ok(cents)
+        }
+      roles: { client: [7, 7], context: [7, 13], tile: [8, 10], db: [12, 12], latest: [13, 13] }
+      change:
+        - { line: 2, replace: 'const TILE_AGE: u64 = 1; // as close to "now" as a cache gets' }
+    after:
+      file: totals.rs
+      source: |
+        // totals.rs: the Sales today tile
+        // Agreed with the seller team, June:
+        //   200 payments/s, 20 tile reads per payment
+        //   the total includes every payment already confirmed to the seller
+        //   50 GB of payments
+        // Redraw this when one of them changes.
+        const INSERT_PAYMENT: &str = "INSERT INTO payments (id, seller, day, cents) VALUES ($1, $2, $3, $4)";
+        const ADD_TO_TOTAL: &str = "INSERT INTO seller_days (seller, day, cents) VALUES ($1, $2, $3)
+            ON CONFLICT (seller, day) DO UPDATE SET cents = seller_days.cents + EXCLUDED.cents";
+        const READ_TOTAL: &str = "SELECT cents FROM seller_days WHERE seller = $1 AND day = $2";
+
+        pub async fn record(db: &PgPool, p: &Payment) -> sqlx::Result<()> {
+            let mut tx = db.begin().await?;
+            sqlx::query(INSERT_PAYMENT)
+                .bind(&p.id).bind(&p.seller).bind(p.day).bind(p.cents)
+                .execute(&mut *tx).await?;
+            sqlx::query(ADD_TO_TOTAL)
+                .bind(&p.seller).bind(p.day).bind(p.cents)
+                .execute(&mut *tx).await?;
+            tx.commit().await
+        }
+
+        pub async fn sales_today(db: &PgPool, seller: &str, day: NaiveDate) -> sqlx::Result<i64> {
+            let cents: Option<i64> =
+                sqlx::query_scalar(READ_TOTAL).bind(seller).bind(day).fetch_optional(db).await?;
+            Ok(cents.unwrap_or(0)) // no payment yet today
+        }
+      roles: { strategy: [2, 6], traffic: [3, 3], fresh: [4, 4], size: [5, 5], latest: [12, 20], db: [14, 16], tile: [8, 10], context: [23, 26], client: [23, 23] }
+    again:
+      file: totals_test.rs
+      source: |
+        // tests/totals.rs: the requirement, written as a test
+        #[sqlx::test] // gives each test its own database, with the migrations applied
+        async fn total_includes_the_payment_just_taken(db: PgPool) -> sqlx::Result<()> {
+            let day = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+            for (i, cents) in [1_000, 250, -1_000].into_iter().enumerate() { // the last one is a refund
+                let p = Payment { id: i.to_string(), seller: "acme".into(), day, cents };
+                record(&db, &p).await?;
+            }
+            assert_eq!(sales_today(&db, "acme", day).await?, 250);
+            Ok(())
+        }
+    cost:
+      before: { text: "8× one database · still up to 1 s old", value: 1 }
+      after: { text: "92% of one database · exact", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Same everywhere
+      note: 'Framing does not depend on Rust. Keep the numbers next to the code that exists because of them. In sqlx, a transaction that is dropped without `commit` rolls back, so an early return through `?` leaves neither the payment nor the total behind.'
+      seenIn: '`sqlx::Transaction`. `#[sqlx::test]` for a database per test. The `criterion` crate for measuring.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Name the two operations. A payment is recorded, and a seller reads the day's total. That is all this part of the system does.
+    nodes: [client, latest, context]
+    edges: [client>context, latest>context]
+    role: context
+  - text: Put numbers on the traffic. 200 payments a second and 20 reads for each make 4,000 reads a second. Adding up a day costs about 20 single-row reads here, so summing every time takes 80,200 units of work a second. One database does 5,000.
+    nodes: [strategy, db]
+    edges: [strategy>tile]
+    role: traffic
+  - text: Ask how old the answer may be. Sellers refund from this page, so the total must include the payment they just took. That rules out every cache that only expires.
+    nodes: [strategy, tile, latest]
+    edges: [strategy>tile]
+    role: fresh
+  - text: Try the next simplest idea. Update one row per seller together with each payment. Writes cost 3 units and reads cost 1, which makes 4,600 units a second. One database carries that, barely.
+    nodes: [context, tile, db]
+    edges: [context>tile, context>db]
+    role: latest
+  - text: Check the size last. 50 GB fits on one machine, so stop drawing. The numbers stay at the top of the file, because the day one of them changes this design may be the wrong one.
+    nodes: [strategy, db]
+    edges: []
+    role: size
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A team asks you to design a page that shows a seller's sales. What do you settle first?
+    options:
+      - text: How often it is read for each payment, how old the number may be, and how much data there is.
+        correct: true
+        why: Right. Those three rule out most designs before you draw any.
+      - text: Which cache and which database to use.
+        why: Those are answers. Without the numbers you cannot tell whether you need a cache at all.
+      - text: How to make it handle as much growth as possible.
+        why: Growth you did not estimate leads to parts you run for nothing. Write the number down, then leave room above it.
+  engineer:
+    question: A report is read about once per write, may be a minute old, and the data fits on one machine that is half busy. Someone proposes a cache because staleness is allowed. What do you say?
+    options:
+      - text: Leave it out. The database already carries the load, and the allowed delay is permission, not a reason.
+        correct: true
+        why: Right. A requirement that a simpler design already meets does not justify another part.
+      - text: Add it, since the requirement allows old data.
+        why: It would work. It also adds an expiry, an invalidation question and one more thing that can fail, and it solves nothing you measured.
+      - text: Keep a running total instead.
+        why: That is more work again, on every write and in every backfill, for a load that is already fine.
+  deep:
+    question: "The requirements say: writes accepted in Europe and the US, every read sees the last write from anywhere, and every read and write done in 10 ms. A round trip between the regions takes 80 ms. Which design meets them?"
+    options:
+      - text: None. One of the requirements has to give, and it is better to say so before drawing.
+        correct: true
+        why: Right. For a read to see a write from the other region, either the write or the read must wait for news to cross, about 40 ms one way. Neither may wait here, so relax the freshness, the time, or where writes are accepted.
+      - text: A database in each region with asynchronous copying.
+        why: Writes are fast, and a read in the other region can miss the last write. That breaks the second requirement.
+      - text: A cache in each region.
+        why: A cache makes reads fast by returning something older. A write from the other region cannot be in it yet after 10 ms.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Reads per write
+      example: 20 tile reads for each payment
+      job: Says where the work belongs. Many reads per write favour doing the work once, when the write happens.
+    - role: Allowed delay
+      example: the total includes the payment just confirmed, or it may be 60 s old
+      job: Says whether an old answer is acceptable, and so whether an expiring cache or a lagging replica is allowed.
+    - role: Data size
+      example: 50 GB now, 8 TB in five years
+      job: Says whether one machine can hold it, and so whether you need shards.
+    - role: First sketch
+      example: API, one database, one row per seller
+      job: The fewest parts that meet the numbers. Everything else needs a requirement that asks for it.
+  useWhen:
+    - A new service or feature starts and people are already naming technologies.
+    - Two people argue for different designs. They usually assume different requirements.
+    - A requirement changes and you must know whether the design still holds.
+  avoidWhen:
+    - The change is small and easy to undo. Build it and look.
+    - Nobody can give a number yet. Build the simplest version and measure, then come back.
+  tradeoffs:
+    - Exact answers cost work at write time, or a lot of work at read time.
+    - Allowing a delay makes reads cheap and means that somebody will see an old number. Decide who and for how long.
+    - More machines hold more data and make every query that spans them harder.
+    - Leaving out a part you do not need now is cheap if you write down the number that would bring it back.
+  lookalikes:
+    - name: Back-of-envelope estimation
+      how: Produces the numbers. Framing decides which numbers matter and what they rule out.
+    - name: Architecture decision record
+      how: Keeps the decision and its reasons afterwards. The requirements you settle here are its context section.
+    - name: Product requirements document
+      how: Says what users can do. It often leaves out how fast, how fresh and how much, which are what choose the design.
+---
+
+## [concept] Framing a design
+
+**The requirements choose the design, so settle them before you draw boxes.**
+
+Most requests say what the system does and leave out how well. The missing part decides. How often is the data read for each write? How old may an answer be? How much is stored? Each answer rules designs out. What is left is usually a short list, and you take the simplest one on it.
+
+<Depth level={2}>
+A <Term id="functional-requirement">functional requirement</Term> says what the system does, such as showing today's sales. It rarely separates one design from another. A <Term id="deciding-requirement">deciding requirement</Term> does. Test each one by changing it in your head. If the drawing stays the same, it can wait. If the drawing changes, get the number now and write it down.
+</Depth>
+
+<Depth level={3}>
+Each requirement is a constraint, and constraints interact. The <Term id="staleness-budget">allowed delay</Term> looks like a promise to readers and is also a load number, because a cache that may be 60 seconds old refills a twelfth as often as one that may be 5 seconds old. Some sets have no solution at all. Finding that out from three numbers is much cheaper than finding it out from a finished system.
+</Depth>
+
+## [problem] The boxes came first
+
+A payments dashboard gets a tile that shows each seller's sales today. In the first meeting someone draws an API, a cache and a database, because pages that are read a lot have a cache. The code follows the drawing. The first reader adds up the day, and the others get the cached number for a minute. It is fast and it works.
+
+<Depth level={2}>
+Nothing here is a mistake yet. For 20 reads per payment and a number that may be a minute old, this is the simplest design that works. The problem is that nobody wrote those two facts down. The design depends on them, and nobody will notice when they stop being true.
+</Depth>
+
+<Depth level={3}>
+The cached version is <Term id="cache-aside">cache-aside</Term>. With 2,000 sellers watching, each entry is refilled about once a minute, so the database runs some 33 sums a second instead of 4,000. That saving comes entirely from the 60 seconds.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** sellers refund from this page. The sales total must include the payment they took a moment ago.
+
+The marked line is what usually happens. The cache time drops from 60 seconds to 1. The total can still be a second behind, so the request is not met. And 2,000 sellers now cause up to 2,000 sums a second in place of 33. At about 20 units each that is 40,200 units of work a second, 8 times what the database can do. The page is now slower and still wrong.
+
+<Depth level={2}>
+The request sounds like a detail about one tile. It changed the allowed delay from a minute to nothing, and that was one of the two facts holding the design up. When a small request needs a strange patch, check whether a deciding requirement has just moved.
+</Depth>
+
+<Depth level={3}>
+Deleting the cache entry on each payment looks like a way out. A reader who started adding up before the payment can still store the old sum after the delete, so the promise holds most of the time. The caching lesson shows that race and how a lease closes it.
+</Depth>
+
+## [morph] Let the numbers draw it
+
+Drag the slider. The three numbers move to the front, and the cache becomes a row that holds each seller's <Term id="running-total">running total</Term>. Recording a payment also adds to that row, in the same transaction. Reading the tile is one row. A payment that is confirmed is in the total.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Work in this order. List the few operations. Put a rate and a size on each. Ask what each reader is promised. Then try designs from the simplest upwards and stop at the first one that meets everything. Say what you gave up in one sentence: "Every payment costs three times the work, and in return the total is exact."
+</Depth>
+
+<Depth level={3}>
+A running total has its own limit. All payments of one seller on one day update the same row, and in PostgreSQL the second transaction waits until the first one commits. If a commit takes 2 ms, one seller cannot pass about 500 payments a second. That is a fourth number, payments per second for the largest seller, and it would lead to several rows per seller that are added up on read.
+</Depth>
+
+## [walk] From three numbers to a sketch
+
+The tile again, this time starting from the numbers. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The units are rough on purpose. "A sum costs about 20 single-row reads" came from timing two queries. A factor of 16 between need and capacity does not depend on the second digit.
+</Depth>
+
+<Depth level={3}>
+The last design runs at 92% of the database in this estimate, which is too close for comfort. Queues grow quickly near full load. Say so in the design and name the next step. The reads are single rows of a small table, so a larger machine or a split by seller both work, and neither changes the code above much.
+</Depth>
+
+## [again] The same request, and the next one
+
+The request is now a test. Record two payments and a refund, and the total is right at once. When someone proposes to put the cache back, the test says what would break.
+
+The next request will move another number. A long history export makes the data 8 TB, or a partner polls the total every second. You do not have to defend the drawing. Go back to the numbers at the top of the file and see whether the same design still wins.
+
+<Depth level={2}>
+Write down what would make you redraw: "Holds up to about 4,400 reads a second and 2 TB." That sentence turns a surprise into a planned change.
+</Depth>
+
+<Depth level={3}>
+Tests can check the promise. They cannot check the traffic. Put the other two numbers on a dashboard, reads per write and stored bytes, with an alert well before the limit you wrote down.
+</Depth>
+
+## [play] Turn one requirement
+
+Six designs for the same tile, and three requirements to turn. The design marked in green is the simplest one that works. Pick a sketch, change a requirement, and see whether it survives.
+
+## [lens] How each language does it
+
+The language hardly matters here. Every version keeps the agreed numbers next to the code, makes the write and the total one transaction, and turns the promise into a test.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+The language starts to matter when a deciding requirement is about latency or memory per connection. Framing tells you whether you have such a requirement.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-framing-a-design" />
+
+### Which answer leads where
+
+| Requirement | One answer | Another answer |
+|---|---|---|
+| <Term id="reads-per-write">Reads per write</Term> | About 1: do the work when it is read | 20 or more: do it once, on write or in a cache |
+| Delay allowed | A minute: an expiring cache or a replica will do | None: keep the answer up to date in the same transaction |
+| Data size | Fits on one machine: one database | Does not fit: shards, and a key to split by |
+| Loss allowed | None: confirm after the data is on more than one machine | Some: confirm early and copy later |
+
+Three questions find most of the deciding requirements. How many times is each piece of data read after it is written? What happens if this answer is a minute old? How much is there in three years?
