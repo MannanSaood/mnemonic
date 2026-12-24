@@ -1,0 +1,585 @@
+---
+title: Task execution and thread pools
+track: concurrency
+group: Foundations
+order: 23
+summary: "Pool size and queue length decide what happens under load. Tasks that wait for other tasks in the same pool can stop it for ever, and a queue without a bound hides overload as waiting time."
+intent: Decide what may run in one pool, size it for the work, put a bound on its queue, and make sure that no task waits for another task behind it.
+changeRequest: Long statements were too slow, so their pages are now rendered in parallel on the service's worker pool. On the first of the month, statement generation stopped and the CPU was idle.
+languages: [go, python, typescript, rust]
+glossary: [thread-pool, pool-starvation-deadlock, bounded-queue, rejection-policy, counting-semaphore, backpressure, partial-deadlock]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/deadlock-and-liveness]
+skills: [concurrency, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-thread-pools
+  scenarios:
+    - try: "Predict, then switch from 3 at once to 4 at once."
+      notice: "Three statements finish in 150 ms. Four never finish. All 4 workers wait for pages, and the 12 pages wait in the queue for a worker."
+    - try: "Give the pool 6 workers, then send 8 at once."
+      notice: "Four statements work again and eight stop it. A bigger pool only moves the number that breaks it."
+    - try: "Go back to 4 workers and 4 at once. Try both other designs."
+      notice: "The same 4 threads finish all statements, in 140 ms with two pools and in 90 ms when nobody waits."
+    - try: "Keep two pools, choose one every 10 ms, and compare the queue with and without a bound."
+      notice: "Both finish 18 statements in 600 ms. Without a bound 42 more are open and the waits keep growing. With a bound, 36 were told no at once and the slowest answer took 180 ms."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: requests
+      kind: client
+      before: { x: 12, y: 109, w: 112, h: 52, title: requests, sub: statements }
+      after:  { x: 12, y: 109, w: 112, h: 52, title: requests, sub: statements }
+    - id: statements
+      kind: context
+      before: { x: 206, y: 26, w: 342, h: 218, title: one pool, sub: "you think: more tasks, more speed" }
+      after:  { x: 212, y: 109, w: 130, h: 52, title: statements, sub: "4 workers, bounded" }
+    - id: pages
+      kind: strategy
+      appears: after
+      before: { x: 418, y: 109, w: 130, h: 52, title: "" }
+      after:  { x: 418, y: 109, w: 130, h: 52, title: pages, sub: "4 workers, no waits" }
+  edges:
+    - { from: requests, to: statements, label: submit }
+    - { from: statements, to: pages, label: render }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: statements.go
+      source: |
+        // statements.go: one pool of 4 workers does all the work of this service.
+        type Service struct {
+            pool *Pool // 4 goroutines that run tasks from a channel with room for 10,000
+        }
+
+        func (s *Service) Request(acc Account) {
+            s.pool.Submit(func() { s.makeStatement(acc) })
+        }
+
+        // makeStatement runs on the pool.
+        func (s *Service) makeStatement(acc Account) {
+            data := load(acc)
+            pages := make([]Page, len(data.Sections))
+            var wg sync.WaitGroup
+            for i, section := range data.Sections {
+                wg.Add(1)
+                s.pool.Submit(func() {
+                    defer wg.Done()
+                    pages[i] = render(section)
+                })
+            }
+            wg.Wait()
+            store(acc, join(pages))
+        }
+      roles: { requests: [6, 8], statements: [2, 4] }
+      change:
+        - { line: 17, replace: "        s.pool.Submit(func() { // queued behind every other statement" }
+        - { line: 22, replace: "    wg.Wait() // holds one of the 4 workers until its pages are done" }
+    after:
+      file: statements.go
+      source: |
+        // statements.go: a task never waits for a task in its own pool.
+        type Service struct {
+            statements *Pool // 4 goroutines, room for 20 waiting tasks
+            pages      *Pool // 4 goroutines, for tasks that wait for nobody
+        }
+
+        // Request refuses at once when 20 statements are already waiting.
+        func (s *Service) Request(acc Account) error {
+            if !s.statements.TrySubmit(func() { s.makeStatement(acc) }) {
+                return ErrBusy
+            }
+            return nil
+        }
+
+        // makeStatement runs on the statements pool.
+        func (s *Service) makeStatement(acc Account) {
+            data := load(acc)
+            pages := make([]Page, len(data.Sections))
+            var wg sync.WaitGroup
+            for i, section := range data.Sections {
+                wg.Add(1)
+                s.pages.Submit(func() {
+                    defer wg.Done()
+                    pages[i] = render(section)
+                })
+            }
+            wg.Wait()
+            store(acc, join(pages))
+        }
+      roles: { requests: [7, 13], statements: [3, 3], pages: [4, 4], admit: [9, 11], split: [20, 26], wait: [27, 27], finish: [28, 28] }
+    again:
+      file: or let nobody wait
+      source: |
+        // The other repair, with a single pool: the last page to finish does the rest.
+        func (s *Service) makeStatement(acc Account) {
+            data := load(acc)
+            pages := make([]Page, len(data.Sections)) // at least one section
+            var left atomic.Int64
+            left.Store(int64(len(pages)))
+            for i, section := range data.Sections {
+                s.pool.Submit(func() {
+                    pages[i] = render(section)
+                    if left.Add(-1) == 0 {
+                        store(acc, join(pages))
+                    }
+                })
+            }
+        } // returns at once, and the worker takes the next task
+    cost:
+      before: { text: "0 statements an hour · 4 workers waiting · CPU idle", value: 0.95 }
+      after: { text: "every accepted statement finishes · the rest get an error at once", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'Goroutines are cheap, so you rarely need a pool to avoid starting them. You need a limit on how many work at once, and a buffered channel or `errgroup.SetLimit` gives you one. The same trap applies: calling `g.Go` from inside a task of a group that is at its limit blocks that task.'
+      seenIn: '`errgroup.Group` with `SetLimit`, worker loops over a channel, and `http.Transport`, whose `MaxConnsPerHost` makes requests wait for a connection.'
+
+  python:
+    before:
+      file: statements.py
+      source: |
+        # statements.py: one pool of 4 workers does all the work of this service.
+        pool = ThreadPoolExecutor(max_workers=4)
+
+        def request(account: Account) -> None:
+            pool.submit(make_statement, account)
+
+        def make_statement(account: Account) -> None:  # runs on the pool
+            data = load(account)
+            jobs = [pool.submit(render, section) for section in data.sections]
+            pages = [job.result() for job in jobs]
+            store(account, join(pages))
+      roles: { requests: [4, 5], statements: [2, 2] }
+      change:
+        - { line: 9, replace: "    jobs = [pool.submit(render, section) for section in data.sections]  # queued behind the others" }
+        - { line: 10, replace: "    pages = [job.result() for job in jobs]  # holds one of the 4 workers" }
+    after:
+      file: statements.py
+      source: |
+        # statements.py: a task never waits for a task in its own pool.
+        statements = ThreadPoolExecutor(max_workers=4)
+        pages_pool = ThreadPoolExecutor(max_workers=4)  # for tasks that wait for nobody
+        admitted = threading.BoundedSemaphore(24)  # 4 running and 20 waiting
+
+        def request(account: Account) -> None:
+            if not admitted.acquire(blocking=False):
+                raise Busy
+            job = statements.submit(make_statement, account)
+            job.add_done_callback(lambda _: admitted.release())
+
+        def make_statement(account: Account) -> None:  # runs on the statements pool
+            data = load(account)
+            jobs = [pages_pool.submit(render, section) for section in data.sections]
+            pages = [job.result() for job in jobs]
+            store(account, join(pages))
+      roles: { requests: [6, 10], statements: [2, 2], pages: [3, 3], admit: [7, 10], split: [14, 14], wait: [15, 15], finish: [16, 16] }
+    again:
+      file: or let nobody wait
+      source: |
+        # The other repair, with a single pool: the last page to finish does the rest.
+        class Job:
+            def __init__(self, account: Account, pages: int) -> None:
+                self.account = account
+                self.pages: list[Page | None] = [None] * pages
+                self.left = pages
+                self.lock = threading.Lock()
+
+            def render_page(self, i: int, section: Section) -> None:
+                self.pages[i] = render(section)
+                with self.lock:
+                    self.left -= 1
+                    last = self.left == 0
+                if last:
+                    store(self.account, join(self.pages))
+
+        def make_statement(account: Account) -> None:
+            data = load(account)
+            job = Job(account, len(data.sections))
+            for i, section in enumerate(data.sections):
+                pool.submit(job.render_page, i, section)
+    cost:
+      before: { text: "0 statements an hour · 4 workers waiting · CPU idle", value: 0.95 }
+      after: { text: "every accepted statement finishes · the rest get an error at once", value: 0.06 }
+    lens:
+      need: 4
+      needLabel: A lot
+      note: 'The documentation of `ThreadPoolExecutor` shows this very deadlock. Its queue has no bound and no option for one, so you add the limit yourself. Threads help when tasks wait for the network or a disk. For pure Python computation, use a process pool.'
+      seenIn: '`concurrent.futures.ThreadPoolExecutor` and `ProcessPoolExecutor`, and `loop.run_in_executor` in asyncio, which uses a thread pool by default.'
+
+  typescript:
+    before:
+      file: statements.ts
+      source: |
+        // statements.ts: at most 4 jobs at once in this service.
+        import pLimit from "p-limit";
+
+        const limit = pLimit(4);
+
+        export function request(account: Account): Promise<void> {
+          return limit(() => makeStatement(account));
+        }
+
+        async function makeStatement(account: Account): Promise<void> {
+          const data = await load(account);
+          const jobs = data.sections.map((section) => limit(() => render(section)));
+          const pages = await Promise.all(jobs);
+          await store(account, join(pages));
+        }
+      roles: { requests: [6, 8], statements: [4, 4] }
+      change:
+        - { line: 12, replace: "  const jobs = data.sections.map((section) => limit(() => render(section))); // queued behind the others" }
+        - { line: 13, replace: "  const pages = await Promise.all(jobs); // holds one of the 4 slots" }
+    after:
+      file: statements.ts
+      source: |
+        // statements.ts: a job never waits for a job under its own limit.
+        import pLimit from "p-limit";
+
+        const statements = pLimit(4);
+        const pagesLimit = pLimit(4); // for jobs that wait for nobody
+
+        export async function request(account: Account): Promise<void> {
+          if (statements.pendingCount >= 20) throw new BusyError();
+          return statements(() => makeStatement(account));
+        }
+
+        async function makeStatement(account: Account): Promise<void> {
+          const data = await load(account);
+          const jobs = data.sections.map((section) => pagesLimit(() => render(section)));
+          const pages = await Promise.all(jobs);
+          await store(account, join(pages));
+        }
+      roles: { requests: [7, 10], statements: [4, 4], pages: [5, 5], admit: [8, 9], split: [14, 14], wait: [15, 15], finish: [16, 16] }
+    again:
+      file: or hold a slot only while working
+      source: |
+        // The other repair, with a single limit: a job that waits holds no slot.
+        async function makeStatement(account: Account): Promise<void> {
+          const data = await limit(() => load(account)); // slot taken and given back
+          const jobs = data.sections.map((section) => limit(() => render(section)));
+          const pages = await Promise.all(jobs); // no slot held here
+          await limit(() => store(account, join(pages)));
+        }
+    cost:
+      before: { text: "0 statements an hour · 4 slots waiting · CPU idle", value: 0.95 }
+      after: { text: "every accepted statement finishes · the rest get an error at once", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'A limit on promises has slots where a pool has workers, and the trap is the same. The README of `p-limit` warns about nested use. Node also has a real pool: libuv runs file system calls and `dns.lookup` on 4 threads by default, so slow lookups can hold up file reads. `UV_THREADPOOL_SIZE` changes the number.'
+      seenIn: '`p-limit`, the `piscina` pool of worker threads, and the libuv thread pool under `fs` and `dns.lookup`.'
+
+  rust:
+    before:
+      file: statements.rs
+      source: |
+        // statements.rs: at most 4 jobs at once in this service.
+        static SLOTS: Semaphore = Semaphore::const_new(4); // tokio::sync::Semaphore
+
+        pub async fn request(account: Account) -> Result<(), Error> {
+            let _slot = SLOTS.acquire().await.expect("never closed");
+            let data = load(&account).await?;
+            let jobs: Vec<_> = data.sections.into_iter()
+                .map(|section| tokio::spawn(render_page(section)))
+                .collect();
+            let mut pages = Vec::new();
+            for job in jobs {
+                pages.push(job.await??);
+            }
+            store(&account, join(pages)).await
+        }
+
+        async fn render_page(section: Section) -> Result<Page, Error> {
+            let _slot = SLOTS.acquire().await.expect("never closed");
+            spawn_blocking(move || render(&section)).await?
+        }
+      roles: { requests: [4, 15], statements: [2, 2] }
+      change:
+        - { line: 5, replace: "    let _slot = SLOTS.acquire().await.expect(\"never closed\"); // held until the statement is stored" }
+        - { line: 18, replace: "    let _slot = SLOTS.acquire().await.expect(\"never closed\"); // the same 4 slots" }
+    after:
+      file: statements.rs
+      source: |
+        // statements.rs: a job never waits for a job under its own limit.
+        static STATEMENTS: Semaphore = Semaphore::const_new(20); // waiting here costs no thread
+        static PAGES: Semaphore = Semaphore::const_new(4); // for jobs that wait for nobody
+
+        pub async fn request(account: Account) -> Result<(), Error> {
+            let _slot = STATEMENTS.try_acquire().map_err(|_| Error::Busy)?;
+            let data = load(&account).await?;
+            let jobs: Vec<_> = data.sections.into_iter()
+                .map(|section| tokio::spawn(render_page(section)))
+                .collect();
+            let mut pages = Vec::new();
+            for job in jobs {
+                pages.push(job.await??);
+            }
+            store(&account, join(pages)).await
+        }
+
+        async fn render_page(section: Section) -> Result<Page, Error> {
+            let _slot = PAGES.acquire().await.expect("never closed");
+            spawn_blocking(move || render(&section)).await?
+        }
+      roles: { requests: [5, 16], statements: [2, 2], pages: [3, 3], admit: [6, 6], split: [8, 10], wait: [11, 14], finish: [15, 15] }
+    again:
+      file: or hold a slot only while working
+      source: |
+        // The other repair, with a single limit: a job that waits holds no slot.
+        async fn with_slot<T>(work: impl Future<Output = T>) -> T {
+            let _slot = SLOTS.acquire().await.expect("never closed");
+            work.await // the slot goes back when this returns
+        }
+
+        pub async fn request(account: Account) -> Result<(), Error> {
+            let data = with_slot(load(&account)).await?;
+            let jobs: Vec<_> = data.sections.into_iter()
+                .map(|section| tokio::spawn(render_page(section)))
+                .collect();
+            let mut pages = Vec::new();
+            for job in jobs {
+                pages.push(job.await??); // no slot held here
+            }
+            with_slot(store(&account, join(pages))).await
+        }
+    cost:
+      before: { text: "0 statements an hour · 4 slots waiting · CPU idle", value: 0.95 }
+      after: { text: "every accepted statement finishes · the rest get an error at once", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'In async code a semaphore plays the pool, and its permits are the workers. Tokio also has a real pool behind `spawn_blocking`. Its queue has no bound, and its documentation advises a semaphore to limit CPU-heavy work. With rayon, use `join` and parallel iterators for nested work, since a worker that waits there can run other tasks.'
+      seenIn: '`tokio::task::spawn_blocking`, `tokio::sync::Semaphore`, and `rayon::ThreadPool`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A request asks for a statement. If too many are already in line, it gets an error now, and nothing is queued.
+    nodes: [requests, statements]
+    edges: [requests>statements]
+    role: admit
+  - text: A statement task starts. It loads its data and hands every page to the other limit.
+    nodes: [statements, pages]
+    edges: [statements>pages]
+    role: split
+  - text: Now it waits. It holds its place among the statements, but page tasks do not need that place.
+    nodes: [statements]
+    role: wait
+    edges: []
+  - text: The page tasks render and wait for nobody. So their queue always moves, however many statements are waiting for it.
+    nodes: [pages]
+    edges: [statements>pages]
+    role: pages
+  - text: The last page is done. The statement joins its pages, stores the file and frees its place for the next one.
+    nodes: [statements, pages]
+    edges: [statements>pages]
+    role: finish
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A pool has 8 workers. All 8 run tasks that wait for results of tasks in the same pool's queue. What happens?
+    options:
+      - text: Nothing more. No worker is free to run what they wait for.
+        correct: true
+        why: Right. The pool has stopped for good, with an idle CPU and a queue that is not empty.
+      - text: The queued tasks run after a short delay.
+        why: They need a worker, and every worker is held by a task that waits for them.
+      - text: The pool starts extra workers.
+        why: A fixed pool does not. Even a pool that can grow has a maximum, and then the same thing happens there.
+  engineer:
+    question: Under load, a service answers more and more slowly for ten minutes and then runs out of memory. The pool's workers are all busy. Which change shows the overload earliest?
+    options:
+      - text: Put a bound on the queue and refuse work when it is full.
+        correct: true
+        why: Right. Work then arrives faster than it leaves for a moment only, and callers learn at once that they must hold back or try elsewhere.
+      - text: Make the queue longer, so that no work is lost.
+        why: The queue was never full. More room means longer waits and more memory, and the work still arrives faster than it is done.
+      - text: Raise the memory limit.
+        why: It postpones the crash. By then most callers have given up on answers that are still being computed.
+  deep:
+    question: "A task uses the CPU for 2 ms and then waits 18 ms for a database. The host has 8 cores. How many threads keep the cores busy, and what else limits the number?"
+    options:
+      - text: "About 80, and the database must allow that many calls at once."
+        correct: true
+        why: "Right. A thread uses the CPU for a tenth of its time, so 8 × (1 + 18/2) = 80. If the database serves only 20 at a time, 20 is the useful number."
+      - text: 8, because there are 8 cores.
+        why: That fits work that only computes. Here each thread would wait 90% of the time, and so would the cores.
+      - text: As many as possible, since waiting threads are free.
+        why: Every thread needs memory, and beyond the point where a core or the database is busy, more threads only add waiting.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Worker
+      example: { go: "a goroutine that loops over a channel", python: "a thread of the executor", typescript: "a slot of the limit", rust: "a permit, or a blocking thread" }
+      job: Runs one task at a time. While its task waits, it does nothing else.
+    - role: Queue
+      example: { go: "make(chan func(), 20)", python: "inside the executor, without a bound", typescript: "inside the limit, without a bound", rust: "the waiters of the semaphore" }
+      job: Holds tasks that no worker has taken yet. Its bound decides how long a wait can get.
+    - role: Admission
+      example: { go: TrySubmit, python: "admitted.acquire(blocking=False)", typescript: "pendingCount >= 20", rust: "try_acquire()" }
+      job: Refuses work that would only wait, while the caller can still react.
+    - role: Leaf pool
+      example: { go: s.pages, python: pages_pool, typescript: pagesLimit, rust: PAGES }
+      job: Runs tasks that never wait for other tasks, so it always makes progress.
+  useWhen:
+    - Many short tasks arrive, and something must limit how many run at once.
+    - One kind of work must not take all the threads from another. Give each its own pool.
+    - A library call blocks its thread, and your event loop must stay free.
+  avoidWhen:
+    - "Tasks wait for each other. Combine their results without waiting, or use a pool built for nested work."
+    - Starting a thread or a goroutine is cheap for you, and nothing needs a limit.
+    - A task may run for hours. It takes a worker away for good, so give it its own thread.
+  tradeoffs:
+    - A small pool leaves cores idle when tasks wait. A big one moves the queue into the database behind it.
+    - A short queue refuses work in a brief burst. A long one makes everybody wait after the burst.
+    - Separate pools keep kinds of work apart, and threads that are idle in one cannot help in the other.
+  lookalikes:
+    - name: Deadlock with locks
+      how: The same circle of waiting. Here the scarce thing is a worker, so no lock appears in the dump.
+    - name: Semaphore
+      how: Limits how many run at once and has no threads of its own. Its permits can be used up in the same way.
+    - name: Event loop
+      how: One thread runs many tasks, because a task that waits gives the thread back. A blocking call takes that away.
+---
+
+## [concept] Workers, a queue and a promise
+
+**A thread pool is a fixed set of workers and a queue. Under load, two settings decide what happens: how many workers there are, and how long the queue may get. And one mistake stops it for good: a task that waits for another task in the same pool.**
+
+A <Term id="thread-pool">pool</Term> separates what has to be done from who does it and when. You submit a task and it runs when a worker is free. That also means it may not run for a while, and code that forgets this can wait for ever.
+
+<Depth level={2}>
+Three questions describe any pool. How many tasks run at once? How many may wait? What happens to the next one after that? Many ready-made pools answer the second with "any number". Then the third question never comes up, and overload shows only as slowness.
+
+The deadlock has a simple rule. If a task can hold a worker while it waits for something that needs a worker of the same pool, enough such tasks at once stop the pool.
+</Depth>
+
+<Depth level={3}>
+This is a deadlock with all the usual conditions, and a worker is the resource that is held. See [Deadlock, livelock and starvation](/concurrency/deadlock-and-liveness/) for the general case. Tools that look for cycles between locks do not see it, because no lock is involved.
+</Depth>
+
+## [problem] Pages in parallel
+
+A service writes monthly statements. A pool of 4 workers makes them, so that the host is never overloaded. Long statements were slow, because their pages were rendered one after the other.
+
+So each statement now hands its pages to the pool and waits until they are done. In tests a statement is three times as fast.
+
+<Depth level={2}>
+It is a reasonable change. The pool exists, it has free workers, and page tasks are small. In a test with one statement, one worker waits and three render.
+</Depth>
+
+<Depth level={3}>
+The waiting line looks harmless because it reads like a function call that takes a moment.
+<Lang only="go">`wg.Wait()` parks the goroutine. Other goroutines run on, but the pool counts its 4 workers and not the threads of the runtime.</Lang>
+<Lang only="python">`job.result()` blocks the worker thread until the other task has run.</Lang>
+<Lang only="typescript">`await` gives the thread back, so the event loop is free. The slot of the limit is not given back until the outer function has finished.</Lang>
+<Lang only="rust">`.await` gives the thread back to Tokio. The permit in `_slot` stays taken until the end of the function.</Lang>
+</Depth>
+
+## [pain] The first of the month
+
+**What happened:** on the first of the month many customers ask for a statement at the same moment. Four statements started together, each handed over its pages, and each waited. All 4 workers were taken by waiting statements, and the pages sat in the queue. Nothing moved again until the restart.
+
+The marked lines are the two halves. The pages queue behind the statements, and each statement keeps its worker while it waits.
+
+<Depth level={2}>
+It gets slow before it stops. With 3 statements on 4 workers, a single worker renders all 9 pages. So the first sign is a pool that is slow while the CPU has little to do.
+
+Making the pool bigger looks like a cure. It moves the number of simultaneous statements that is needed, and the next busy day finds it.
+</Depth>
+
+<Depth level={3}>
+To recognise it, take a stack dump. Every worker stands on the same waiting line, the queue is not empty, and the CPU is idle.
+
+The open door hides it further. New requests are still accepted, so callers see no error, only silence. A runtime that detects deadlocks reports one only if the whole process is stuck. Here the HTTP server still answers.
+</Depth>
+
+## [morph] One pool for those who wait, one for those who work
+
+Drag the slider. The single pool becomes two. Statements wait in theirs, and pages render in the other. A page waits for nobody, so its pool always moves, and so the statements finish.
+
+The first queue now has a bound. When 20 are waiting, the next request gets an error at once.
+
+<Depth level={2}>
+Order your pools like locks: work may wait only for pools further down, and the last one runs tasks that wait for nothing.
+
+**How many workers?** For work that computes all the time, about one per core. For work that also waits, each thread uses a core for only part of its time. So take cores × (1 + wait time / compute time), and check what the system behind it can take. [Queues and the utilisation cliff](/performance/queues-and-utilisation/) shows how much headroom to leave.
+
+**How long a queue?** Decide how long a caller may wait, and divide by the time one task takes per worker. A task of 50 ms on 4 workers clears about 80 a second. A queue of 20 then means a wait of up to 250 ms.
+</Depth>
+
+<Depth level={3}>
+When the queue is full, the <Term id="rejection-policy">rejection policy</Term> decides. You can refuse, which suits a public API. You can make the sender wait, which slows down a producer you control. You can run the task on the sender's own thread, which slows it down as well. Or you can drop the oldest task, which fits data that is out of date anyway.
+
+Making the sender wait is dangerous inside a pool. If a worker submits to its own full queue and waits for room, the pool can stop at that line too.
+
+<Lang only="go">That is what a plain channel send does. The `pages` pool may have a bounded channel, because its workers never submit anything.</Lang>
+<Lang only="python">`ThreadPoolExecutor` never makes the sender wait. By default it has as many threads as CPUs plus 4, and never more than 32.</Lang>
+<Lang only="typescript">`p-limit` never makes the caller wait to submit. Each queued call is a promise and a closure that stay in memory, so an endless queue shows up as heap growth.</Lang>
+<Lang only="rust">Tokio's documentation of the blocking pool says it plainly: the queue applies no backpressure and could grow without bound. The default limit of that pool is 512 threads.</Lang>
+</Depth>
+
+## [walk] Follow one statement
+
+One request through both limits. Step through who holds what while the pages are rendered.
+
+<Depth level={3}>
+The page queue needs no bound of its own here. Only running statements add to it, and there is a limit on those. Work that comes from inside is limited by the work that was let in.
+</Depth>
+
+## [again] The next first of the month
+
+A hundred customers ask at once. A few statements run, twenty wait, and the others hear "try again in a minute". Every accepted statement is finished.
+
+The added code is a second repair that needs no second pool.
+<Lang only="go">Nobody waits: the last page to finish joins the pages. A counter tells it that it was the last.</Lang><Lang only="python">Nobody waits: the last page to finish joins the pages. A counter tells it that it was the last.</Lang><Lang only="typescript">A statement takes a slot for each piece of work and holds none while it waits.</Lang><Lang only="rust">A statement takes a slot for each piece of work and holds none while it waits.</Lang>
+
+<Depth level={2}>
+The second repair uses all threads for either kind of work, so it is faster on the same number. The price is code that is split into pieces, and errors that must find their way to the last step. If one page fails, somebody still has to count it, or the statement is never finished and never reported.
+</Depth>
+
+<Depth level={3}>
+Some pools solve it from inside. A worker that has to wait looks for other queued tasks and runs those in the meantime. Fork-join pools with work stealing do this for tasks that they forked themselves. It does not help when the task waits for something the pool knows nothing about, such as a lock or a future from elsewhere.
+</Depth>
+
+## [play] Stop the pool, then get it moving
+
+Statements arrive at a pool with 4 workers. Predict what one statement more does, then change the size, the design and the queue.
+
+Finish with the steady rush. It never stops the two-pool design, and shows what a queue without a bound does to the waiting time.
+
+## [lens] Threads, slots and permits
+
+Python has a real thread pool, and this deadlock is in its documentation. Go, Node and Tokio do not block a thread while a task waits, so there the pool is a limit. The limit can be used up by waiting tasks in just the same way.
+
+<Depth level={2}>
+Look for hidden pools. Several libraries in one process may share a default executor, and one of them can take all its workers. Give work that blocks for long its own pool, and name its threads, so that a stack dump tells you whose they are.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-thread-pools" />
+
+### Before you add a pool
+
+1. Which tasks may wait for other tasks, and in which pool do those run?
+2. Does the work compute or wait? That gives the number of workers.
+3. How long may a caller wait? That gives the bound of the queue.
+4. What does the caller see when the queue is full?
+5. Can you see queue length, waiting time and refusals on a dashboard?
