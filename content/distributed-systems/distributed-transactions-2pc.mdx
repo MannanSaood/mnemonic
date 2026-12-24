@@ -1,0 +1,739 @@
+---
+title: "Two-phase commit"
+track: distributed-systems
+group: Transactions
+order: 22
+summary: Two-phase commit makes several databases commit together or not at all. The price is that a database that voted yes is stuck, with its locks, until it hears the decision.
+intent: Get one all-or-nothing result across databases, and know who can move on when the coordinator dies.
+changeRequest: Every wallet debit must have its ledger entry. Last month 14 payments were debited and never booked.
+languages: [go, python, typescript, rust]
+glossary: [two-phase-commit, transaction-coordinator, prepared-transaction, in-doubt-transaction, presumed-abort, heuristic-decision, commit-point, saga]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/raft-log-replication, databases/transactions-and-acid]
+skills: [transactions, consensus]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-distributed-transactions-2pc
+  scenarios:
+    - try: "Collect the three yes votes, crash the coordinator, and wait two or three times."
+      notice: "All three databases are in doubt. Their rows stay locked and the line of waiting customers grows. Asking each other does not help, because nobody has heard a decision."
+    - try: "Reset, collect only two votes, crash the coordinator and let the databases ask each other."
+      notice: "The third database has not voted, so no commit can have been decided. They agree to abort and the rows are free."
+    - try: "Reset, collect three votes, write the decision, then crash. Wait, and restart the coordinator."
+      notice: "It reads commit from its log and finishes the job. The payment was decided the moment that line reached the disk, before any database knew."
+    - try: "Do the same again, but force Wallet to abort before you restart."
+      notice: "The coordinator tells the other two to commit. The customer kept the money and the shop has it too. A forced result is a guess, and this time it was wrong."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 100, h: 52, title: Checkout, sub: one payment }
+      after:  { x: 12, y: 30, w: 100, h: 52, title: Checkout, sub: one payment }
+    - id: context
+      kind: context
+      before: { x: 184, y: 18, w: 180, h: 236, title: Pay, sub: two commits in a row }
+      after:  { x: 184, y: 30, w: 120, h: 52, title: Coordinator, sub: asks for votes }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 184, y: 190, w: 120, h: 52, title: "" }
+      after:  { x: 184, y: 190, w: 120, h: 52, title: Decision, sub: on disk first }
+    - id: wallet
+      kind: concrete
+      before: { x: 440, y: 50, w: 110, h: 52, title: Wallet DB, sub: commits first }
+      after:  { x: 390, y: 30, w: 160, h: 52, title: Wallet DB, sub: "prepared, locked" }
+    - id: ledger
+      kind: concrete
+      before: { x: 440, y: 160, w: 110, h: 52, title: Ledger DB, sub: may never }
+      after:  { x: 390, y: 190, w: 160, h: 52, title: Ledger DB, sub: "prepared, locked" }
+  edges:
+    - { from: client, to: context, label: pay }
+    - { from: context, to: wallet, label: prepare }
+    - { from: context, to: ledger }
+    - { from: context, to: strategy, label: decide }
+    - { from: strategy, to: ledger, label: commit }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: pay.go
+      source: |
+        // pay.go: the wallet and the ledger live in two PostgreSQL databases
+        func (s *Service) Pay(ctx context.Context, p Payment) error {
+            wallet, err := s.wallet.Begin(ctx)
+            if err != nil {
+                return err
+            }
+            defer wallet.Rollback(ctx) // does nothing after a commit
+            ledger, err := s.ledger.Begin(ctx)
+            if err != nil {
+                return err
+            }
+            defer ledger.Rollback(ctx)
+
+            if err := debit(ctx, wallet, p); err != nil {
+                return err
+            }
+            if err := book(ctx, ledger, p); err != nil {
+                return err
+            }
+            if err := wallet.Commit(ctx); err != nil {
+                return err
+            }
+            return ledger.Commit(ctx) // both or neither, we hope
+        }
+      roles: { client: [2, 2], context: [3, 23], wallet: [20, 20], ledger: [23, 23] }
+      change:
+        - { line: 23, replace: '    for range 3 { // the ledger must not miss it: try again' }
+        - { after: 23, add: ['        if err = ledger.Commit(ctx); err == nil {', '            return nil', '        }', '    }', '    return err'] }
+    after:
+      file: pay.go
+      source: |
+        // pay.go: two-phase commit with PostgreSQL's prepared transactions
+        func (s *Service) Pay(ctx context.Context, p Payment) error {
+            gid := "pay-" + p.ID.String() // a UUID we made, safe inside the SQL text
+
+            want := "commit"
+            if prepare(ctx, s.wallet, gid, p, debit) != nil || prepare(ctx, s.ledger, gid, p, book) != nil {
+                want = "abort"
+            }
+            outcome, err := s.decide(ctx, gid, want)
+            if err != nil {
+                return fmt.Errorf("payment %s: outcome unknown: %w", p.ID, err)
+            }
+            for _, db := range []*pgxpool.Pool{s.wallet, s.ledger} {
+                finish(ctx, db, gid, outcome) // on an error, Recover does it later
+            }
+            if outcome == "abort" {
+                return ErrPaymentAborted
+            }
+            return nil
+        }
+
+        type work func(context.Context, pgx.Tx, Payment) error
+
+        // prepare does the work and votes. After a nil error this database can no longer say no.
+        func prepare(ctx context.Context, db *pgxpool.Pool, gid string, p Payment, do work) error {
+            tx, err := db.Begin(ctx)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback(ctx) // once prepared, this only gives the connection back
+            if err := do(ctx, tx, p); err != nil {
+                return err
+            }
+            _, err = tx.Exec(ctx, "PREPARE TRANSACTION '"+gid+"'")
+            return err
+        }
+
+        // decide writes the outcome once. Whoever writes first wins, and everyone gets that answer.
+        func (s *Service) decide(ctx context.Context, gid, want string) (outcome string, err error) {
+            err = s.decisions.QueryRow(ctx, `
+                INSERT INTO decisions (gid, outcome) VALUES ($1, $2)
+                ON CONFLICT (gid) DO UPDATE SET outcome = decisions.outcome
+                RETURNING outcome`, gid, want).Scan(&outcome)
+            return outcome, err
+        }
+
+        func finish(ctx context.Context, db *pgxpool.Pool, gid, outcome string) error {
+            sql := "ROLLBACK PREPARED '" + gid + "'"
+            if outcome == "commit" {
+                sql = "COMMIT PREPARED '" + gid + "'"
+            }
+            _, err := db.Exec(ctx, sql)
+            return err
+        }
+
+        // Recover runs every minute: finish what a crashed coordinator left behind.
+        func (s *Service) Recover(ctx context.Context, db *pgxpool.Pool) error {
+            rows, err := db.Query(ctx, `
+                SELECT gid FROM pg_prepared_xacts
+                WHERE database = current_database() AND gid LIKE 'pay-%'
+                  AND prepared < now() - interval '1 minute'`)
+            if err != nil {
+                return err
+            }
+            gids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+            if err != nil {
+                return err
+            }
+            for _, gid := range gids {
+                outcome, err := s.decide(ctx, gid, "abort") // no decision yet means abort
+                if err != nil {
+                    return err
+                }
+                if err := finish(ctx, db, gid, outcome); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+      roles: { client: [2, 3], context: [5, 7], vote: [24, 34], wallet: [26, 34], strategy: [38, 44], ledger: [47, 52], recover: [56, 74] }
+    again:
+      file: pay_test.go
+      source: |
+        // pay_test.go: stop the coordinator after each step, then recover
+        func TestDebitAndEntryAgree(t *testing.T) {
+            for _, stop := range []string{"after wallet prepared", "after both prepared", "after decision", "after wallet commit"} {
+                t.Run(stop, func(t *testing.T) {
+                    s := newService(t)
+                    s.payAndStop(t, payment, stop)
+                    s.recoverAll(t)
+                    if s.debits(t) != s.entries(t) {
+                        t.Fatalf("debits = %d, entries = %d", s.debits(t), s.entries(t))
+                    }
+                    if got := s.preparedCount(t); got != 0 {
+                        t.Fatalf("%d transactions are still in doubt", got)
+                    }
+                })
+            }
+        }
+    cost:
+      before: { text: 14 debits with no ledger entry, value: 0.85 }
+      after: { text: 0 mismatches · locks held until recovery, value: 0.3 }
+    lens:
+      need: 2
+      needLabel: By hand
+      note: 'Neither `database/sql` nor pgx has a two-phase commit call, so you send the SQL yourself. `PREPARE TRANSACTION` takes a string literal and no parameters. Only ever put an id that your own code made into it.'
+      seenIn: '`PREPARE TRANSACTION` and the `pg_prepared_xacts` view in PostgreSQL. `XA PREPARE` and `XA RECOVER` in MySQL. Spanner, which runs two-phase commit between groups that are each replicated with Paxos.'
+
+  python:
+    before:
+      file: pay.py
+      source: |
+        # pay.py: the wallet and the ledger live in two PostgreSQL databases
+        def pay(wallet: Connection, ledger: Connection, p: Payment) -> None:
+            try:
+                debit(wallet, p)
+                book(ledger, p)
+            except Exception:
+                wallet.rollback()
+                ledger.rollback()
+                raise
+            wallet.commit()
+            ledger.commit()  # both or neither, we hope
+      roles: { client: [2, 2], context: [3, 11], wallet: [10, 10], ledger: [11, 11] }
+      change:
+        - { line: 11, replace: '    for _ in range(3):  # the ledger must not miss it: try again' }
+        - { after: 11, add: ['        try:', '            return ledger.commit()', '        except psycopg.OperationalError as exc:', '            last = exc', '    raise last'] }
+    after:
+      file: pay.py
+      source: |
+        # pay.py: two-phase commit with psycopg's tpc_* methods
+        def pay(wallet: Connection, ledger: Connection, decisions: Connection, p: Payment) -> None:
+            gid = f"pay-{p.id}"
+            want = "commit"
+            prepared: list[Connection] = []
+            try:
+                for db, work in ((wallet, debit), (ledger, book)):
+                    prepare(db, gid, p, work)
+                    prepared.append(db)
+            except Exception:
+                want = "abort"
+            outcome = decide(decisions, gid, want)
+            for db in prepared:
+                with suppress(psycopg.Error):  # recover does it later
+                    finish(db, outcome)
+            if outcome == "abort":
+                raise PaymentAborted(p.id)
+
+        def prepare(db: Connection, gid: str, p: Payment, work: Work) -> None:
+            """Do the work and vote. After this returns, the database can no longer say no."""
+            db.tpc_begin(gid)
+            try:
+                work(db, p)
+                db.tpc_prepare()
+            except Exception:
+                db.tpc_rollback()
+                raise
+
+        def decide(decisions: Connection, gid: str, want: str) -> str:
+            """Write the outcome once. Whoever writes first wins, and everyone gets that answer."""
+            with decisions.transaction():
+                row = decisions.execute(
+                    """INSERT INTO decisions (gid, outcome) VALUES (%s, %s)
+                       ON CONFLICT (gid) DO UPDATE SET outcome = decisions.outcome
+                       RETURNING outcome""",
+                    (gid, want),
+                ).fetchone()
+            return row[0]
+
+        def finish(db: Connection, outcome: str, xid: Xid | None = None) -> None:
+            """Without an id this ends the transaction prepared on this connection."""
+            if outcome == "commit":
+                db.tpc_commit(xid)
+            else:
+                db.tpc_rollback(xid)
+
+        def recover(db: Connection, decisions: Connection) -> None:
+            """Runs every minute: finish what a crashed coordinator left behind."""
+            cutoff = datetime.now(UTC) - timedelta(minutes=1)
+            for xid in db.tpc_recover():
+                ours = xid.database == db.info.dbname and str(xid).startswith("pay-")
+                if ours and xid.prepared < cutoff:
+                    outcome = decide(decisions, str(xid), "abort")  # no decision yet means abort
+                    finish(db, outcome, xid)
+      roles: { client: [2, 3], context: [4, 11], vote: [19, 24], wallet: [21, 24], strategy: [29, 38], ledger: [40, 45], recover: [47, 54] }
+    again:
+      file: test_pay.py
+      source: |
+        # test_pay.py: stop the coordinator after each step, then recover
+        @pytest.mark.parametrize("stop", ["wallet prepared", "both prepared", "decided", "wallet committed"])
+        def test_debit_and_entry_agree(service, stop):
+            service.pay_and_stop(PAYMENT, after=stop)
+
+            service.recover_all()
+
+            assert service.debits() == service.entries()
+            assert service.prepared_count() == 0
+    cost:
+      before: { text: 14 debits with no ledger entry, value: 0.85 }
+      after: { text: 0 mismatches · locks held until recovery, value: 0.3 }
+    lens:
+      need: 2
+      needLabel: In the driver
+      note: 'The Python database API has optional methods for this, and psycopg implements them: `tpc_begin`, `tpc_prepare`, `tpc_commit`, `tpc_rollback` and `tpc_recover`. They came to psycopg 3 in version 3.1. The driver gives you the steps. The decision log and the recovery job are still yours.'
+      seenIn: '`Connection.tpc_begin()` and `tpc_recover()` in psycopg. `Session(twophase=True)` in SQLAlchemy.'
+
+  typescript:
+    before:
+      file: pay.ts
+      source: |
+        // pay.ts: the wallet and the ledger live in two PostgreSQL databases
+        export async function pay(wallet: PoolClient, ledger: PoolClient, p: Payment): Promise<void> {
+          try {
+            await wallet.query("BEGIN");
+            await ledger.query("BEGIN");
+            await debit(wallet, p);
+            await book(ledger, p);
+          } catch (err) {
+            await Promise.allSettled([wallet.query("ROLLBACK"), ledger.query("ROLLBACK")]);
+            throw err;
+          }
+          await wallet.query("COMMIT");
+          await ledger.query("COMMIT"); // both or neither, we hope
+        }
+      roles: { client: [2, 2], context: [3, 13], wallet: [12, 12], ledger: [13, 13] }
+      change:
+        - { line: 13, replace: '  for (let attempt = 1; ; attempt++) { // the ledger must not miss it: try again' }
+        - { after: 13, add: ['    try {', '      await ledger.query("COMMIT");', '      return;', '    } catch (err) {', '      if (attempt === 3) throw err;', '    }', '  }'] }
+    after:
+      file: pay.ts
+      source: |
+        // pay.ts: two-phase commit with PostgreSQL's prepared transactions
+        type Outcome = "commit" | "abort";
+        type Work = (db: PoolClient, p: Payment) => Promise<void>;
+
+        export async function pay(dbs: Databases, p: Payment): Promise<void> {
+          const gid = `pay-${p.id}`; // a UUID we made, safe inside the SQL text
+          let want: Outcome = "commit";
+          try {
+            await prepare(dbs.wallet, gid, p, debit);
+            await prepare(dbs.ledger, gid, p, book);
+          } catch {
+            want = "abort";
+          }
+          const outcome = await decide(dbs.decisions, gid, want);
+          // if one of these fails, recover does it later
+          await Promise.allSettled([finish(dbs.wallet, gid, outcome), finish(dbs.ledger, gid, outcome)]);
+          if (outcome === "abort") throw new PaymentAborted(p.id);
+        }
+
+        /** Does the work and votes. Once this resolves, the database can no longer say no. */
+        async function prepare(pool: Pool, gid: string, p: Payment, work: Work): Promise<void> {
+          const db = await pool.connect();
+          try {
+            await db.query("BEGIN");
+            await work(db, p);
+            await db.query(`PREPARE TRANSACTION '${gid}'`);
+            db.release();
+          } catch (err) {
+            db.release(true); // closing the connection rolls back what was not prepared
+            throw err;
+          }
+        }
+
+        /** Writes the outcome once. Whoever writes first wins, and everyone gets that answer. */
+        async function decide(decisions: Pool, gid: string, want: Outcome): Promise<Outcome> {
+          const { rows } = await decisions.query<{ outcome: Outcome }>(
+            `INSERT INTO decisions (gid, outcome) VALUES ($1, $2)
+             ON CONFLICT (gid) DO UPDATE SET outcome = decisions.outcome
+             RETURNING outcome`,
+            [gid, want],
+          );
+          return rows[0].outcome;
+        }
+
+        async function finish(pool: Pool, gid: string, outcome: Outcome): Promise<void> {
+          await pool.query(`${outcome === "commit" ? "COMMIT" : "ROLLBACK"} PREPARED '${gid}'`);
+        }
+
+        /** Runs every minute: finishes what a crashed coordinator left behind. */
+        export async function recover(pool: Pool, decisions: Pool): Promise<void> {
+          const { rows } = await pool.query<{ gid: string }>(
+            `SELECT gid FROM pg_prepared_xacts
+             WHERE database = current_database() AND gid LIKE 'pay-%'
+               AND prepared < now() - interval '1 minute'`,
+          );
+          for (const { gid } of rows) {
+            const outcome = await decide(decisions, gid, "abort"); // no decision yet means abort
+            await finish(pool, gid, outcome);
+          }
+        }
+      roles: { client: [5, 6], context: [7, 12], vote: [20, 26], wallet: [24, 26], strategy: [34, 42], ledger: [45, 46], recover: [49, 58] }
+    again:
+      file: pay.test.ts
+      source: |
+        // pay.test.ts: stop the coordinator after each step, then recover
+        for (const stop of ["wallet prepared", "both prepared", "decided", "wallet committed"]) {
+          test(`debit and entry agree when stopped after: ${stop}`, async () => {
+            const service = await TestService.start();
+            await service.payAndStop(payment, stop);
+
+            await service.recoverAll();
+
+            assert.equal(await service.debits(), await service.entries());
+            assert.equal(await service.preparedCount(), 0);
+          });
+        }
+    cost:
+      before: { text: 14 debits with no ledger entry, value: 0.85 }
+      after: { text: 0 mismatches · locks held until recovery, value: 0.3 }
+    lens:
+      need: 1
+      needLabel: By hand
+      note: 'node-postgres has no two-phase commit method, so you send the statements as text. A pool makes one point clear: after `PREPARE TRANSACTION` the transaction belongs to the database and no longer to a connection, so any client may finish it.'
+      seenIn: '`PREPARE TRANSACTION` through `client.query`. `XA START`, `XA PREPARE` and `XA COMMIT` in MySQL.'
+
+  rust:
+    before:
+      file: pay.rs
+      source: |
+        // pay.rs: the wallet and the ledger live in two PostgreSQL databases
+        pub async fn pay(wallet: &mut Client, ledger: &mut Client, p: &Payment) -> Result<(), PayError> {
+            // a Transaction rolls back when it is dropped
+            let wallet_tx = wallet.transaction().await?;
+            let ledger_tx = ledger.transaction().await?;
+            debit(&wallet_tx, p).await?;
+            book(&ledger_tx, p).await?;
+            wallet_tx.commit().await?;
+            ledger_tx.commit().await?; // both or neither, we hope
+            Ok(())
+        }
+      roles: { client: [2, 2], context: [4, 9], wallet: [8, 8], ledger: [9, 9] }
+      change:
+        - { line: 9, replace: '    if ledger_tx.commit().await.is_err() {' }
+        - { after: 9, add: ['        // the ledger must not miss it: do it again', '        let retry = ledger.transaction().await?;', '        book(&retry, p).await?;', '        retry.commit().await?;', '    }'] }
+    after:
+      file: pay.rs
+      source: |
+        // pay.rs: two-phase commit with PostgreSQL's prepared transactions
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Outcome { Commit, Abort }
+
+        pub async fn pay(dbs: &Databases, p: &Payment) -> Result<(), PayError> {
+            let gid = format!("pay-{}", p.id); // a UUID we made, safe inside the SQL text
+            let voted = async {
+                prepare(&dbs.wallet, &gid, debit(&dbs.wallet, p)).await?;
+                prepare(&dbs.ledger, &gid, book(&dbs.ledger, p)).await
+            };
+            let want = if voted.await.is_ok() { Outcome::Commit } else { Outcome::Abort };
+
+            let outcome = decide(&dbs.decisions, &gid, want).await?;
+            for db in [&dbs.wallet, &dbs.ledger] {
+                let _ = finish(db, &gid, outcome).await; // on an error, recover does it later
+            }
+            match outcome {
+                Outcome::Commit => Ok(()),
+                Outcome::Abort => Err(PayError::Aborted),
+            }
+        }
+
+        /// Does the work and votes. After `Ok`, this database can no longer say no.
+        async fn prepare(db: &Client, gid: &str, work: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
+            db.batch_execute("BEGIN").await?;
+            if let Err(err) = work.await {
+                db.batch_execute("ROLLBACK").await?;
+                return Err(err);
+            }
+            db.batch_execute(&format!("PREPARE TRANSACTION '{gid}'")).await
+        }
+
+        /// Writes the outcome once. Whoever writes first wins, and everyone gets that answer.
+        async fn decide(decisions: &Client, gid: &str, want: Outcome) -> Result<Outcome, Error> {
+            let sql = "INSERT INTO decisions (gid, committed) VALUES ($1, $2)
+                       ON CONFLICT (gid) DO UPDATE SET committed = decisions.committed
+                       RETURNING committed";
+            let row = decisions.query_one(sql, &[&gid, &(want == Outcome::Commit)]).await?;
+            Ok(if row.get(0) { Outcome::Commit } else { Outcome::Abort })
+        }
+
+        async fn finish(db: &Client, gid: &str, outcome: Outcome) -> Result<(), Error> {
+            let verb = match outcome {
+                Outcome::Commit => "COMMIT",
+                Outcome::Abort => "ROLLBACK",
+            };
+            db.batch_execute(&format!("{verb} PREPARED '{gid}'")).await
+        }
+
+        /// Runs every minute: finishes what a crashed coordinator left behind.
+        pub async fn recover(db: &Client, decisions: &Client) -> Result<(), Error> {
+            let sql = "SELECT gid FROM pg_prepared_xacts
+                       WHERE database = current_database() AND gid LIKE 'pay-%'
+                         AND prepared < now() - interval '1 minute'";
+            for row in db.query(sql, &[]).await? {
+                let gid: String = row.get(0);
+                let outcome = decide(decisions, &gid, Outcome::Abort).await?; // no decision yet means abort
+                finish(db, &gid, outcome).await?;
+            }
+            Ok(())
+        }
+      roles: { client: [5, 6], context: [7, 11], vote: [23, 30], wallet: [25, 30], strategy: [33, 39], ledger: [42, 47], recover: [50, 58] }
+    again:
+      file: tests/pay.rs
+      source: |
+        // tests/pay.rs: stop the coordinator after each step, then recover
+        #[tokio::test]
+        async fn debit_and_entry_agree() {
+            for stop in [Stop::WalletPrepared, Stop::BothPrepared, Stop::Decided, Stop::WalletCommitted] {
+                let service = TestService::start().await;
+                service.pay_and_stop(&payment(), stop).await;
+
+                service.recover_all().await;
+
+                assert_eq!(service.debits().await, service.entries().await, "{stop:?}");
+                assert_eq!(service.prepared_count().await, 0, "{stop:?}");
+            }
+        }
+    cost:
+      before: { text: 14 debits with no ledger entry, value: 0.85 }
+      after: { text: 0 mismatches · locks held until recovery, value: 0.3 }
+    lens:
+      need: 2
+      needLabel: By hand
+      note: 'tokio-postgres has a `Transaction` type that rolls back on drop, and it has no prepared state. The code sends `BEGIN` and `PREPARE TRANSACTION` with `batch_execute`. That call takes no parameters, so only an id your own code made may go into the text.'
+      seenIn: '`Client::batch_execute` in `tokio-postgres`. TiKV, whose transaction protocol is a form of two-phase commit based on Percolator.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The coordinator gives the payment an id and starts phase one. It asks each database to do its part and vote.
+    nodes: [client, context]
+    edges: [client>context]
+    role: context
+  - text: Wallet takes the money, writes the change to disk and answers yes. The row stays locked. From now on Wallet may not commit or abort on its own.
+    nodes: [context, wallet]
+    edges: [context>wallet]
+    role: vote
+  - text: Both votes are yes. The coordinator writes "commit" for this id to its own durable store. This one write is the moment the payment becomes real.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: strategy
+  - text: Phase two. The coordinator tells each database to commit. Each one commits, frees its locks and forgets the prepared transaction.
+    nodes: [strategy, ledger, wallet]
+    edges: [strategy>ledger]
+    role: ledger
+  - text: If the coordinator dies in between, a recovery job finds the prepared transactions, reads the decision and finishes them. If there is no decision, it writes "abort" first, so a late coordinator cannot commit.
+    nodes: [strategy, wallet, ledger]
+    edges: [strategy>ledger]
+    role: recover
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: In two-phase commit, a database answers "yes" to the prepare message. What has it promised?
+    options:
+      - text: That it can commit, even after a crash, and that it will wait for the coordinator's decision.
+        correct: true
+        why: Right. It saved its changes and keeps its locks, so it can go either way. It has given up the right to choose.
+      - text: That it has committed.
+        why: Nothing is visible to others yet. The other databases may still vote no, and then this one must undo its part.
+      - text: That it will commit unless it hears otherwise within a timeout.
+        why: No timeout settles it. If the decision was abort and the message got lost, committing on a timeout would break the all-or-nothing result.
+  engineer:
+    question: Both databases are prepared and the coordinator's machine is gone. Its decision log is on that machine. What is the state of the system?
+    options:
+      - text: Both rows stay locked until the log is readable again or someone forces a result by hand.
+        correct: true
+        why: Right. The decision may already say commit, and neither database can know. This is why the log belongs on replicated storage, and why recovery must run on another machine.
+      - text: Both databases abort when their connections to the coordinator close.
+        why: That holds for an ordinary transaction. A prepared one is no longer tied to a connection and survives even a restart of the database.
+      - text: The databases compare votes, see two yes votes, and commit.
+        why: Two yes votes do not prove a commit. The coordinator may have timed out and written abort before it died.
+  deep:
+    question: Three-phase commit adds a step so that participants can finish without the coordinator. Why is it not the usual fix?
+    options:
+      - text: It assumes that messages arrive within a known time. In a network partition, two sides can each finish with a different result.
+        correct: true
+        why: Right. It turns silence into a decision, and silence can also mean a cut network. Replicating the coordinator with a consensus protocol removes the single point that blocks, without that assumption.
+      - text: It needs twice as many databases.
+        why: The number of participants stays the same. The extra cost is one more round of messages.
+      - text: It cannot abort a transaction once the first phase is done.
+        why: It can abort. The weakness is in how the sides decide when they cannot hear each other.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Coordinator
+      example: Pay
+      job: Asks for votes, decides, tells everyone. Any single no means abort.
+    - role: Participant
+      example: the wallet and ledger databases
+      job: Does its part, saves it, votes. After a yes it holds its locks and waits.
+    - role: Decision log
+      example: the decisions table
+      job: Holds one outcome per transaction. The write to it is the commit point.
+    - role: Recovery job
+      example: Recover
+      job: Finds prepared transactions that nobody finished and finishes them with the logged decision.
+  useWhen:
+    - Two or three databases that you run yourself must change together, the transactions are short, and all of them support a prepared state.
+    - Inside a distributed database, between shards that are each replicated, so that neither the coordinator nor a participant is a single machine.
+  avoidWhen:
+    - The steps cross services owned by different teams, or an outside API. Use a saga, with a compensating action for each step.
+    - The locked rows are ones that many customers share. Every stall of the coordinator becomes a queue.
+    - The two tables could simply live in one database. One local transaction is simpler and never in doubt.
+  tradeoffs:
+    - All or nothing holds across databases, and no reader has to handle half a payment for long.
+    - Every transaction needs two round trips and extra disk writes, and holds its locks during both.
+    - Any participant that is down makes every transaction that touches it fail. The availabilities multiply.
+    - A prepared transaction that nobody finishes blocks others and keeps the database from cleaning up old rows. Alert on its age.
+  lookalikes:
+    - name: Saga
+      how: Commits each step at once and undoes it with a compensating action if a later step fails. Nothing stays locked, and others can see the half-finished state.
+    - name: Consensus (Raft, Paxos)
+      how: A majority is enough, because all servers hold the same data. In two-phase commit each participant holds different data, so every one must agree.
+    - name: Two-phase locking
+      how: Only the name is similar. It is a rule inside one database about when a transaction may take and release locks.
+    - name: Transactional outbox
+      how: Writes the change and a message about it in one local transaction, and delivers the message afterwards. The second system catches up later.
+---
+
+## [concept] Two-phase commit
+
+**<Term id="two-phase-commit">Two-phase commit</Term> makes several databases commit together or not at all. First every database votes. Then a coordinator writes down the decision and tells everyone. A database that voted yes is stuck until it hears that decision.**
+
+The first phase is called prepare. A database that can do its part saves it, keeps the rows locked and answers yes. If all say yes, the decision is commit. If one says no, it is abort.
+
+<Depth level={2}>
+The vote is what makes it work, and what makes it hurt. After a yes, the database must be able to go either way, so it cannot release its locks. It also cannot choose, because the others may have been told something it has not heard. Such a transaction is <Term id="in-doubt-transaction">in doubt</Term>. If the <Term id="transaction-coordinator">coordinator</Term> dies at that moment, the locks stay until someone can read its log.
+</Depth>
+
+<Depth level={3}>
+The payment becomes real at one point: when the coordinator's commit record reaches its disk. Before that, a crash means abort. After it, a crash only delays the news. It is the same idea as the <Term id="commit-point">commit point</Term> of a single database, moved to a place that all participants trust.
+</Depth>
+
+## [problem] Two commits in a row
+
+A payment takes money from a wallet and adds an entry to the ledger. The two live in separate PostgreSQL databases. The code opens a transaction in each, does the work, and commits one after the other.
+
+Read it once. Every failure is handled, except one in the gap between the last two calls.
+
+<Depth level={2}>
+Most errors show up while the work is done, and then both sides roll back. That is why the code looks right and passes its tests. The gap between the two commits is about a millisecond long. With a few million payments a month, something falls into it.
+</Depth>
+
+<Depth level={3}>
+Swapping the order does not remove the gap. It only changes which side is left alone. As long as there are two separate commits, there is a moment when one has happened and the other has not, and a crash can make that moment permanent.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** every wallet debit must have its ledger entry. Last month 14 payments were debited and never booked.
+
+The marked lines are the first fix. If the second commit fails, do it again. The next month there are still orphans, and in one case the entry is there twice.
+
+<Depth level={2}>
+When a commit fails, it is usually because the connection broke. The transaction belonged to that connection, so there is nothing left to commit a second time. Doing the whole step again can book it twice, because the first commit may have worked and only its answer got lost. And if the process itself dies in the gap, no retry ever runs.
+</Depth>
+
+<Depth level={3}>
+The retry fails for a deeper reason. The wallet has committed, so the ledger is no longer allowed to refuse, and nobody made sure beforehand that it could not. A constraint, a full disk or a crash can still say no. You need to ask "can you commit, whatever happens?" while both sides can still turn back.
+</Depth>
+
+## [morph] Ask first, write the decision, then tell
+
+Drag the slider. The two commits become two prepares. Between them and the final commits stands a new box, the decision, and it is on disk before anyone is told.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+In PostgreSQL the vote is `PREPARE TRANSACTION`. The changes go to disk, the locks stay, and the transaction leaves the session. It has an id, and any connection of the same user can finish it with `COMMIT PREPARED` or `ROLLBACK PREPARED`. It survives a restart of the database.
+
+The feature is off by default (`max_prepared_transactions` is 0). The documentation says plainly that it is meant for transaction managers and not for ordinary application code. If you turn it on, you also take on the recovery job.
+</Depth>
+
+<Depth level={3}>
+Look at the insert in the decision step. The coordinator and the recovery job may both try to decide the same payment. The first row wins and both read the same outcome back. Without that, recovery could decide abort for a slow coordinator that then writes commit.
+
+The rule "no record means abort" is called <Term id="presumed-abort">presumed abort</Term>. It is safe because nobody is told to commit before the record exists.
+</Depth>
+
+## [walk] Follow one payment
+
+A customer pays 40.00. Follow the payment through both phases, and then through a crash. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">The deferred `Rollback` looks alarming after a prepare. The session is no longer in a transaction by then, so PostgreSQL answers with a warning and changes nothing. The call is still needed, because it returns the connection to the pool.</Lang>
+<Lang only="python">Inside a two-phase transaction, psycopg raises `ProgrammingError` if you call `commit()` or `rollback()`. That keeps a helper from finishing the transaction early by accident.</Lang>
+<Lang only="typescript">`release(true)` closes the connection instead of reusing it. If the prepare never happened, PostgreSQL rolls back when the connection ends. If the prepare did happen and only the answer was lost, the transaction stays, and the abort in phase two or the recovery job removes it.</Lang>
+<Lang only="rust">Dropping a tokio-postgres `Transaction` rolls it back, which is what you want everywhere except here. A prepared transaction must outlive the value, the connection and the process, so the code works on the `Client` directly.</Lang>
+</Depth>
+
+## [again] The same crash, with a decision on disk
+
+The process dies between the two commits again. Both databases are prepared and the decision says commit. A minute later the recovery job on another machine finds the open transaction in the ledger, reads the decision and commits it. The debit has its entry.
+
+<Depth level={2}>
+Look at the cost bar. It is lower and not low. For that minute the customer's wallet row was locked, and every other payment from it had to wait. If the decision store had been down too, the wait would have lasted until it came back. You have traded wrong data for blocked rows.
+</Depth>
+
+<Depth level={3}>
+An operator can end the wait by forcing a result, which is called a <Term id="heuristic-decision">heuristic decision</Term>. It frees the rows, and it can contradict the log. Participants can also ask each other. If one has heard the decision, or has not voted yet, the rest can move on. If all have voted yes and none has heard, asking does not help.
+</Depth>
+
+## [play] Crash the coordinator
+
+One payment, three databases, and you decide when the coordinator dies. Watch who can still move, and how many customers wait on the locked rows.
+
+## [lens] How each language does it
+
+The protocol runs in the databases, so the languages differ only in how much the driver offers. psycopg has methods for each step. In Go, Node.js and Rust you send the SQL yourself.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Before you write any of this, look for a design that does not need it. Put both tables in one database, or commit the debit together with an outbox row and book the entry from that. When the steps cross services, use a <Term id="saga">saga</Term>. The lesson on workflows and sagas shows how.
+</Depth>
+
+<Depth level={3}>
+Two-phase commit does well inside distributed databases, because they remove its weak spot. In Spanner each participant is a Paxos group, and so is the coordinator, so one dead machine does not stop anything. Gray and Lamport's Paxos Commit goes the same way. It uses 2F + 1 coordinators and makes progress while F + 1 of them work, and ordinary two-phase commit is the case F = 0.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-distributed-transactions-2pc" />
+
+### Who can move when the coordinator is down
+
+| A database that | may |
+|---|---|
+| has not voted | abort at once and vote no later |
+| voted no | abort. It already has |
+| voted yes and has not heard | only wait, or ask the others |
+| has heard the decision | finish, and tell anyone who asks |
+
+In PostgreSQL, `SELECT gid, prepared, owner, database FROM pg_prepared_xacts` lists the transactions that are waiting. Alert when the oldest is more than a few minutes old. They hold their locks, and they also keep `VACUUM` from reclaiming old row versions.
