@@ -1,0 +1,599 @@
+---
+title: The race detector
+track: go-internals
+group: Channels and goroutines
+order: 16
+summary: "go test -race reports two accesses to the same memory that really ran with nothing ordering them. A clean run covers that run only, so run it where the interesting paths execute."
+intent: Read a race report, know what a clean run does and does not prove, and write tests that give the detector something to see.
+changeRequest: "About once a week the metrics flusher crashes while it prints the last error. The -race job in CI has been green for months."
+languages: [go, python, typescript, rust]
+glossary: [go-race-detector, data-race, happens-before, vector-clock, shadow-memory, thread-sanitizer, interleaving, race-condition]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/memory-model]
+skills: [debugging, testing, concurrency]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-race-detector
+  scenarios:
+    - try: "Make a prediction, then press Run, handler first."
+      notice: "Clean, although hits is touched outside the lock on both sides. The handler's Unlock happened to come before the flusher's Lock, and that ordered the two."
+    - try: "Press Run, flusher first. Then press Try every order."
+      notice: "The same code is now reported. Of 23 possible orders, 22 report the race. The one clean order is the one a simple test runs."
+    - try: "Press Back to the start. Step the flusher twice, the handler once, then the flusher twice."
+      notice: "The flusher read hits = 1, the right value, and the detector still reports it. It asks whether the accesses were ordered, not whether the result was good."
+    - try: "Set hits under the lock to fixed and press Try every order. Then make the request fail and press it again."
+      notice: "0 of 5 orders report anything while requests succeed. With a failing request, all 10 do. The second bug was there all along, in a line that never ran."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: record
+      kind: client
+      before: { x: 12, y: 30, w: 130, h: 52, title: record, sub: every request }
+      after:  { x: 12, y: 24, w: 140, h: 52, title: record, sub: writes lastErr }
+    - id: flush
+      kind: client
+      before: { x: 12, y: 188, w: 130, h: 52, title: flush, sub: every 10 s }
+      after:  { x: 12, y: 190, w: 140, h: 52, title: flush, sub: reads lastErr }
+    - id: job
+      kind: context
+      before: { x: 214, y: 22, w: 334, h: 226, title: green job, sub: "you think: no races in the code" }
+      after:  { x: 210, y: 190, w: 140, h: 52, title: past accesses, sub: "who, when, write?" }
+    - id: clocks
+      kind: concrete
+      appears: after
+      before: { x: 210, y: 24, w: 140, h: 52, title: "" }
+      after:  { x: 210, y: 24, w: 140, h: 52, title: clocks, sub: who knows what }
+    - id: compare
+      kind: strategy
+      appears: after
+      before: { x: 408, y: 107, w: 140, h: 52, title: "" }
+      after:  { x: 408, y: 107, w: 140, h: 52, title: "ordered?", sub: "if not, report" }
+  edges:
+    - { from: record, to: clocks }
+    - { from: flush, to: job }
+    - { from: clocks, to: compare }
+    - { from: job, to: compare }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: stats.go · stats_test.go
+      source: |
+        // stats.go
+        type Stats struct {
+            mu        sync.Mutex
+            hits      map[string]int
+            lastRoute string
+            lastErr   error
+        }
+
+        func (s *Stats) Record(route string, err error) { // every request
+            s.mu.Lock()
+            s.hits[route]++
+            s.mu.Unlock()
+            if err != nil {
+                s.lastRoute, s.lastErr = route, err
+            }
+        }
+
+        func (s *Stats) Flush() Report { // every 10 seconds
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            r := Report{Hits: s.hits, Route: s.lastRoute, Err: s.lastErr}
+            s.hits = make(map[string]int)
+            return r
+        }
+
+        // stats_test.go: go test -race passes
+        func TestStats(t *testing.T) {
+            s := NewStats()
+            s.Record("/pay", nil)
+            if got := s.Flush().Hits["/pay"]; got != 1 {
+                t.Fatalf("hits = %d, want 1", got)
+            }
+        }
+      roles: { record: [9, 16], flush: [18, 24], job: [26, 33] }
+      change:
+        - { line: 14, replace: "        s.lastRoute, s.lastErr = route, err // after the Unlock" }
+        - { line: 29, replace: '    s.Record("/pay", nil) // never fails, never overlaps Flush' }
+    after:
+      file: stats.go · stats_test.go
+      source: |
+        // stats.go
+        func (s *Stats) Record(route string, err error) { // every request
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.hits[route]++
+            if err != nil {
+                s.lastRoute, s.lastErr = route, err
+            }
+        }
+
+        // stats_test.go: run with go test -race
+        func TestStatsOverlap(t *testing.T) {
+            s := NewStats()
+            for range 100 { // many chances for a different order
+                var wg sync.WaitGroup
+                wg.Go(func() { s.Record("/pay", errTimeout) }) // the failing path
+                wg.Go(func() { s.Flush() })
+                wg.Wait()
+            }
+        }
+      roles: { record: [2, 9], flush: [17, 17], job: [12, 20], clocks: [3, 4], compare: [14, 19], build: [11, 11], write: [16, 16], leave: [3, 4], check: [17, 17], fix: [2, 9] }
+    again:
+      file: CI, and one canary
+      source: |
+        // the new test on the old Record:  race reported, test fails
+        // the new test on the new Record:  passes, nothing reported
+        // one server built with -race:     takes a small share of traffic
+    cost:
+      before: { text: "green for months · one crash a week", value: 0.85 }
+      after: { text: "caught by a 9-line test", value: 0.08 }
+    lens:
+      need: 4
+      needLabel: Every day
+      note: 'Add `-race` to `go test`, `go run`, `go build` or `go install`. It needs cgo, and a C compiler everywhere but macOS. Typical cost is 5 to 10 times the memory and 2 to 20 times the run time, so it belongs in tests and on a canary, not on the whole fleet.'
+      seenIn: '`go test -race ./...` in CI, the `GORACE` variable for options such as `halt_on_error=1`, and the `race` build tag to leave out a test that is too slow under it.'
+
+  python:
+    before:
+      file: stats.py · test_stats.py
+      source: |
+        # stats.py
+        class Stats:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._hits: Counter[str] = Counter()
+                self._last_route = ""
+                self._last_err: Exception | None = None
+
+            def record(self, route: str, err: Exception | None) -> None:
+                with self._lock:
+                    self._hits[route] += 1
+                if err is not None:
+                    self._last_route = route
+                    self._last_err = err
+
+            def flush(self) -> Report:  # every 10 seconds
+                with self._lock:
+                    r = Report(self._hits, self._last_route, self._last_err)
+                    self._hits = Counter()
+                    return r
+
+        # test_stats.py
+        def test_stats() -> None:
+            s = Stats()
+            s.record("/pay", None)
+            assert s.flush().hits["/pay"] == 1
+      roles: { record: [9, 14], flush: [16, 20], job: [22, 26] }
+      change:
+        - { line: 13, replace: "            self._last_route = route  # a flush can run after this line" }
+        - { line: 25, replace: '    s.record("/pay", None)  # never fails, never overlaps flush' }
+    after:
+      file: stats.py · test_stats.py
+      source: |
+        # stats.py
+            def record(self, route: str, err: Exception | None) -> None:
+                with self._lock:
+                    self._hits[route] += 1
+                    if err is not None:
+                        self._last_route = route
+                        self._last_err = err
+
+        # test_stats.py: no tool reports races in Python code, so check the pair
+        def test_route_matches_error() -> None:
+            s = Stats()
+            def fail(route: str) -> None:
+                for _ in range(10_000):
+                    s.record(route, RuntimeError(route))
+            with ThreadPoolExecutor() as pool:
+                jobs = [pool.submit(fail, r) for r in ("/pay", "/refund")]
+                while not all(j.done() for j in jobs):
+                    r = s.flush()
+                    assert r.err is None or str(r.err) == r.route
+      roles: { record: [2, 7], flush: [18, 18], job: [10, 19], clocks: [3, 3], compare: [19, 19], build: [9, 9], write: [12, 14], leave: [3, 3], check: [18, 19], fix: [2, 7] }
+    again:
+      file: CI
+      source: |
+        # the test now runs the failing path while flush is running
+        # on the old record it can fail, on the new one it cannot
+    cost:
+      before: { text: "route and error from two requests", value: 0.6 }
+      after: { text: "always a matching pair", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: No such tool
+      note: 'The standard toolchain has no race detector for Python code. CPython can be built with ThreadSanitizer (`--with-thread-sanitizer`, since 3.13), which checks the interpreter and C extensions. For your own code, protect shared state with a lock and write tests that overlap the calls and check an invariant.'
+      seenIn: 'CPython''s own test builds. For applications, `threading.Lock` and stress tests with `concurrent.futures`.'
+
+  typescript:
+    before:
+      file: stats.ts · stats.test.ts
+      source: |
+        // stats.ts
+        class Stats {
+          private hits = new Map<string, number>();
+          private lastRoute = "";
+          private lastErr = "";
+
+          async record(route: string, err?: Error): Promise<void> {
+            this.hits.set(route, (this.hits.get(route) ?? 0) + 1);
+            if (err) {
+              this.lastRoute = route;
+              this.lastErr = await describe(err); // looks up the source map
+            }
+          }
+
+          flush(): Report { // every 10 seconds
+            const r = { hits: this.hits, route: this.lastRoute, err: this.lastErr };
+            this.hits = new Map();
+            return r;
+          }
+        }
+
+        // stats.test.ts
+        test("counts hits", async () => {
+          const s = new Stats();
+          await s.record("/pay");
+          assert.equal(s.flush().hits.get("/pay"), 1);
+        });
+      roles: { record: [7, 13], flush: [15, 19], job: [22, 27] }
+      change:
+        - { line: 11, replace: "      this.lastErr = await describe(err); // a flush can run during this await" }
+        - { line: 25, replace: '  await s.record("/pay"); // never fails, never overlaps flush' }
+    after:
+      file: stats.ts · stats.test.ts
+      source: |
+        // stats.ts
+          async record(route: string, err?: Error): Promise<void> {
+            this.hits.set(route, (this.hits.get(route) ?? 0) + 1);
+            if (err) {
+              const text = await describe(err);
+              this.lastRoute = route; // no await between these two lines
+              this.lastErr = text;
+            }
+          }
+
+        // stats.test.ts: no tool reports this, so overlap the calls on purpose
+        test("route and error belong together", async () => {
+          const s = new Stats();
+          await s.record("/refund", new Error("/refund"));
+          const pending = s.record("/pay", new Error("/pay")); // not awaited yet
+          const r = s.flush(); // runs while /pay is half done
+          assert.ok(r.err.includes(r.route));
+          await pending;
+        });
+      roles: { record: [2, 9], flush: [16, 16], job: [12, 19], clocks: [5, 7], compare: [17, 17], build: [11, 11], write: [15, 15], leave: [5, 7], check: [16, 17], fix: [2, 9] }
+    again:
+      file: CI
+      source: |
+        // the new test on the old record:  fails every time
+        // the new test on the new record:  passes
+    cost:
+      before: { text: "route and error from two requests", value: 0.6 }
+      after: { text: "always a matching pair", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: No such tool
+      note: 'One thread runs your code, so there are no data races to detect. The race condition is still there at every `await`. The good news is that you control the order: start a call without awaiting it, act in between, and the bad order happens on every run of the test.'
+      seenIn: 'Tests that hold a promise open. Only code that shares a `SharedArrayBuffer` between workers can have a data race.'
+
+  rust:
+    before:
+      file: stats.rs
+      source: |
+        // stats.rs: compiles, so there is no data race
+        #[derive(Default)]
+        pub struct Stats {
+            hits: Mutex<HashMap<String, u64>>,
+            last_route: Mutex<String>,
+            last_err: Mutex<Option<String>>,
+        }
+
+        impl Stats {
+            pub fn record(&self, route: &str, err: Option<&str>) {
+                *self.hits.lock().unwrap().entry(route.to_owned()).or_default() += 1;
+                if let Some(e) = err {
+                    *self.last_route.lock().unwrap() = route.to_owned();
+                    *self.last_err.lock().unwrap() = Some(e.to_owned());
+                }
+            }
+
+            pub fn flush(&self) -> Report { // every 10 seconds
+                Report {
+                    hits: std::mem::take(&mut *self.hits.lock().unwrap()),
+                    route: self.last_route.lock().unwrap().clone(),
+                    err: self.last_err.lock().unwrap().clone(),
+                }
+            }
+        }
+
+        #[test]
+        fn counts_hits() {
+            let s = Stats::default();
+            s.record("/pay", None);
+            assert_eq!(s.flush().hits["/pay"], 1);
+        }
+      roles: { record: [10, 16], flush: [18, 24], job: [27, 32] }
+      change:
+        - { line: 13, replace: "            *self.last_route.lock().unwrap() = route.to_owned(); // flush can run here" }
+        - { line: 30, replace: '    s.record("/pay", None); // never fails, never overlaps flush' }
+    after:
+      file: stats.rs
+      source: |
+        // stats.rs
+        #[derive(Default)]
+        struct Inner { hits: HashMap<String, u64>, last: Option<(String, String)> }
+
+        #[derive(Default)]
+        pub struct Stats { inner: Mutex<Inner> }
+
+        impl Stats {
+            pub fn record(&self, route: &str, err: Option<&str>) {
+                let mut s = self.inner.lock().unwrap();
+                *s.hits.entry(route.to_owned()).or_default() += 1;
+                if let Some(e) = err {
+                    s.last = Some((route.to_owned(), e.to_owned())); // one value, one lock
+                }
+            }
+        }
+
+        #[test]
+        fn route_matches_error() {
+            let s = Stats::default();
+            thread::scope(|t| {
+                for r in ["/pay", "/refund"] {
+                    let s = &s;
+                    t.spawn(move || (0..10_000).for_each(|_| s.record(r, Some(r))));
+                }
+                for _ in 0..10_000 {
+                    if let Some((route, err)) = s.flush().last { assert_eq!(route, err); }
+                }
+            });
+        }
+      roles: { record: [9, 15], flush: [27, 27], job: [18, 30], clocks: [10, 10], compare: [27, 27], build: [18, 18], write: [24, 24], leave: [10, 14], check: [27, 27], fix: [2, 15] }
+    again:
+      file: CI
+      source: |
+        // cargo test:       the pair always matches
+        // cargo miri test:  for crates with unsafe code
+    cost:
+      before: { text: "route and error from two requests", value: 0.6 }
+      after: { text: "one value, one lock", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: For unsafe
+      note: 'Safe Rust has no data races, so there is less to detect. Two values behind two locks can still be read as a mismatched pair, and no race detector reports that. For `unsafe` code, Miri checks for data races in the runs it executes. The `loom` crate runs a small test many times under different orders.'
+      seenIn: '`cargo miri test`, `loom::model`, and ThreadSanitizer through the nightly flag `-Zsanitizer=thread`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "With -race, the compiler adds a call before memory accesses that could be shared. The program runs as usual, and a runtime library watches."
+    nodes: [record, flush]
+    edges: []
+    role: build
+  - text: "On the old code, record unlocks and then writes lastErr. The detector notes who wrote it, at which tick of that goroutine's clock, and that it was a write."
+    nodes: [record, job]
+    edges: []
+    role: write
+  - text: "Each goroutine keeps a clock with one entry per goroutine. Unlock leaves a copy on the mutex, and the next Lock picks it up. After that, flush knows everything record did before the Unlock."
+    nodes: [record, clocks]
+    edges: [record>clocks]
+    role: leave
+  - text: "flush reads lastErr. The detector finds the note about the write and asks one question: has flush's clock caught up with it? It has not, because the write came after the Unlock. Unordered, and one is a write, so it is reported."
+    nodes: [flush, job, compare]
+    edges: [flush>job, job>compare, clocks>compare]
+    role: check
+  - text: "Move the write under the lock, and it comes before the Unlock. Now flush's clock covers it, or record's clock covers flush. Every order is fine."
+    nodes: [clocks, compare]
+    edges: [clocks>compare]
+    role: fix
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "All tests pass with go test -race and nothing is reported. What have you learned?"
+    options:
+      - text: In the code that ran, in the order it ran, the detector saw no unordered accesses.
+        correct: true
+        why: Right. A path that no test executes was not checked, and neither was an order that did not come up.
+      - text: The program has no data races.
+        why: The detector sees only what runs. It cannot say anything about the error path your tests never take.
+      - text: The program has no concurrency bugs.
+        why: Even a program with no data race can have deadlocks and race conditions. The tool does not look for those.
+  engineer:
+    question: "The detector reports a race on a counter. You check the logs, and the counter was correct in that run. What do you do?"
+    options:
+      - text: Fix it. The two accesses were unordered, so the next build or machine may give another result.
+        correct: true
+        why: Right. The report is about ordering, and the value came out right by luck. The memory model gives no promise for that program.
+      - text: Mark it as a false positive, since the value was right.
+        why: A right value does not make the accesses ordered. The detector reported something that really happened.
+      - text: Run it again, and ignore it if the report does not come back.
+        why: Whether it shows up depends on timing. One report is enough to know that the ordering is missing.
+  deep:
+    question: "A handler writes x, then locks and unlocks a mutex. A flusher locks and unlocks the same mutex, then reads x. The lock was meant for something else. When does -race report x?"
+    options:
+      - text: Only when the flusher's lock comes first. If the handler unlocks first, the mutex happens to order the accesses.
+        correct: true
+        why: Right. The clock passes through the mutex, so in that order the read is truly after the write. This is why many runs, and overlapping ones, find more.
+      - text: Always, because x is never accessed while the lock is held.
+        why: The detector does not check which lock guards which variable. It checks whether the accesses were ordered.
+      - text: Never, because both goroutines use the same mutex.
+        why: If the flusher goes first, nothing it did later is ordered with the handler's write.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Instrumented access
+      example: a call the compiler adds before a load or a store
+      job: Tells the runtime library which address was touched, by whom, and whether it was a write.
+    - role: Goroutine clock
+      example: "one entry per goroutine"
+      job: Says how much of each other goroutine's past this one is ordered after.
+    - role: Synchronising operation
+      example: "Lock and Unlock, send and receive, go, atomics"
+      job: Copies clocks from one goroutine to another.
+    - role: Shadow memory
+      example: "the last few accesses to each 8 bytes"
+      job: Remembers who touched the location, when, and how, so the next access can be compared.
+  useWhen:
+    - Every CI run of a package that starts goroutines or is used from several.
+    - Load tests and integration tests, which overlap calls that unit tests keep apart.
+    - One server among many, built with -race, taking real traffic for a while.
+  avoidWhen:
+    - You want to benchmark. The slowdown hides what you are measuring.
+    - The whole production fleet. Memory use may grow 5 to 10 times.
+  tradeoffs:
+    - It reports real unordered accesses, so a report deserves a fix. The price is that it misses whatever did not run.
+    - Slower code changes the timing. Some orders become rarer and others more likely, so repeat the tests.
+    - It keeps only a few past accesses per location. A race between accesses far apart in time can be missed.
+  lookalikes:
+    - name: Concurrent map check
+      how: The runtime stops a program that it catches writing a map from two goroutines. It is always on, costs little and covers only maps.
+    - name: go vet
+      how: Reads the source without running it. It finds copied locks and similar mistakes, not races in general.
+    - name: Deadlock message
+      how: The runtime stops the program when all goroutines are asleep. That is a different bug, and -race does not look for it.
+---
+
+## [concept] It judges what it saw
+
+**The <Term id="go-race-detector">race detector</Term> watches a running program. It reports two accesses to the same memory, at least one a write, when nothing ordered them. It can say nothing about code that did not run.**
+
+So a report is a real bug, and silence is not a proof. How much a clean run is worth depends on what ran.
+
+<Depth level={2}>
+It also does not care about values. A <Term id="data-race">data race</Term> is about order. If a write and a read were unordered and the read got the right number, you still get a report, and it still needs a fix.
+
+What counts as order is the list in [The Go memory model](/go-internals/memory-model/): channels, locks, `sync.Once`, atomics and the rest.
+</Depth>
+
+<Depth level={3}>
+Go's detector is built on <Term id="thread-sanitizer">ThreadSanitizer</Term>. It gives each goroutine a <Term id="vector-clock">vector clock</Term> and keeps notes on recent accesses in <Term id="shadow-memory">shadow memory</Term>. Comparing a note with the current clock answers "did this happen before me?" without having to see the bad order itself.
+</Depth>
+
+## [problem] A green -race job
+
+A service counts requests per route and remembers the last error. Every request calls `record`, and a flusher sends the numbers off every 10 seconds. The counter is guarded by a mutex.
+
+The team did the right thing and added a race job to CI. It has passed on every commit. So when the flusher misbehaves, nobody suspects a race.
+
+<Depth level={2}>
+Look at what the test does. It records one successful request, waits for that to finish, and flushes. Nothing overlaps, and the error branch is never taken.
+</Depth>
+
+<Depth level={3}>
+The line that stores the last error sits just below the `Unlock`. It looks like it is part of the guarded work, and a reviewer reads past it. The error handling was probably added later than the counter.
+</Depth>
+
+## [pain] A crash once a week
+
+**Change request:** find out why the flusher crashes or prints nonsense about once a week, although the race job is green.
+
+A failed request writes the last route and the last error while the flusher is reading them. The marked lines are the write outside the lock and the test that never reaches it.
+
+<Depth level={2}>
+<Lang only="go">An `error` is an interface, which is two words in memory. The flusher can read the type of one error with the data of another, and calling `Error()` on that mixture can crash. The memory model warns that such a race can corrupt memory.</Lang>
+<Lang only="python">Python will not crash here. The flusher can run between the two assignments and report the route of one request with the error of another.</Lang>
+<Lang only="typescript">In TypeScript the gap is the `await`. A flush during it reports the new route with the old error.</Lang>
+<Lang only="rust">Rust will not crash here. Two values behind two locks can be read between the two writes, so the route and the error come from different requests.</Lang>
+</Depth>
+
+<Depth level={3}>
+Errors are rare, and a flush lasts microseconds, so the overlap is rare in production. In the test it is impossible. No number of repeats of that test would find it.
+</Depth>
+
+## [morph] From a green tick to a question
+
+Drag the slider. The green job opens up into what the tool really does. It notes accesses, passes clocks along with every synchronisation, and asks one question at each access.
+
+Two things change in the code. The write moves under the lock. And a new test runs the failing path while a flush is running.
+
+<Depth level={2}>
+<Lang only="go">Write the test first and run it on the old code with `-race`. It should fail, because `go test` fails a test during which a race was found. Then fix the code. The loop matters, since each round gives the scheduler a new chance to pick another order.</Lang>
+<Lang only="python">Without a detector, the test must notice a wrong result itself. Choose an invariant, here that the route and the error match, and check it while other threads write.</Lang>
+<Lang only="typescript">The test holds one call half finished and flushes in between. That makes the bad order certain, which is better than a loop.</Lang>
+<Lang only="rust">Keep the two values in one `Option` behind one lock. The mismatched state can then no longer be written down.</Lang>
+</Depth>
+
+<Depth level={3}>
+Coverage is a good guide to where silence means nothing. If a line that touches shared state is not covered by a race-enabled test with overlap, the green tick says nothing about it.
+</Depth>
+
+## [walk] Follow one report
+
+The old `record` and one `flush`, seen by the detector. Step through how it decides.
+
+<Depth level={3}>
+<Lang only="go">ThreadSanitizer describes its method in public. Each aligned 8 bytes of memory has a few shadow slots, and the current runtime has four. A new access is compared with each of them. When all are full, an old one is dropped. To print the stack of the earlier access, it also keeps a history for each goroutine. If you see "failed to restore the stack", raise `history_size` in `GORACE`.</Lang>
+<Lang only="python">A Python-level detector would need the same hooks on every attribute access and every lock. The standard interpreter does not offer one.</Lang>
+<Lang only="typescript">There are no clocks to compare on one thread. The order of callbacks is the whole story, so tests control it directly.</Lang>
+<Lang only="rust">Miri interprets the program and tracks accesses in a similar way. It is much slower than running the program, so it is used on small tests.</Lang>
+</Depth>
+
+## [again] The same bug, caught in CI
+
+Someone adds another field next year and writes it in the wrong place. This time a test runs that path while a flush is going on, so the mistake shows up in the pull request.
+
+<Depth level={2}>
+For paths that no test reaches, let real traffic do it. Build one server with `-race` and give it a small share of requests. Watch its log for reports, and give it more memory.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">After a race is found, the process goes on by default and exits with status 66 at the end. `GORACE="halt_on_error=1"` stops at the first report. On a canary, `log_path` writes the reports to files.</Lang>
+<Lang only="python">Free-threaded builds make such overlaps more frequent, since threads really do run at the same time. Run the stress test on one if you support it.</Lang>
+<Lang only="typescript">The same trick works for any pair of async calls: start one, stop at its `await`, run the other.</Lang>
+<Lang only="rust">`loom` explores the possible orders of a small test, so it can find an order that ordinary runs never meet. It needs its own versions of the sync types.</Lang>
+</Depth>
+
+## [play] Be the scheduler under the detector
+
+Two goroutines, one mutex, two unprotected variables. Predict what a clean run tells you. Then choose who moves next, and watch the clocks.
+
+Get a clean run first. Then make the detector report both bugs. One needs a different order, the other a request that fails.
+
+## [lens] What each language can detect
+
+Go has the detector in the toolchain. Rust stops data races at compile time and has tools for the rest. Python and TypeScript have nothing like it for your own code, so the test has to create the overlap and check the result.
+
+<Depth level={2}>
+The lesson is the same in all four. A concurrency test must take the unusual path, and must overlap it with something.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-race-detector" />
+
+### Reading a report
+
+| Part | What it tells you |
+|---|---|
+| The first stack | The access that triggered the report, and whether it was a read or a write |
+| "Previous write" or "Previous read" | The earlier access that it was not ordered with |
+| "Goroutine ... created at" | Where each of the two goroutines was started |
+
+Start with the write. Ask which lock, channel or atomic was meant to order it with the other access. Then make both sides use it.
+
+### What a clean run covers
+
+| Situation | Does -race see it? |
+|---|---|
+| Unordered accesses that ran | Yes, in nearly every case |
+| A branch that no test takes | No |
+| Two calls that the test runs one after the other | No, the test itself orders them |
+| Accesses that another lock happened to order in this run | No, but another run may show it |
+| A deadlock, or two locked steps in the wrong order | No, those are not data races |
