@@ -13,7 +13,7 @@ const ENDS: Record<End, { ok: boolean; text: string }> = {
   ttl: { ok: false, text: `Thrown away when its TTL reached zero.` },
 };
 const SITES: { id: RouterId; note: string }[] = [
-  { id: "edge", note: "your table, below" },
+  { id: "edge", note: "the table you edit" },
   { id: "core", note: "old data centre" },
   { id: "cloud", note: "new site" },
 ];
