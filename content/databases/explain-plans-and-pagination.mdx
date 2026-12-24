@@ -1,0 +1,571 @@
+---
+title: "Reading plans, bind parameters, paging"
+track: databases
+group: Queries
+order: 19
+summary: "OFFSET makes the database read every row it skips, so each page costs more than the one before it. Starting from the last row seen keeps every page equally cheap. EXPLAIN ANALYZE shows the difference in one number."
+intent: "Read a query plan well enough to find wasted rows, and page through any list at a constant cost."
+changeRequest: "Let support page back to the very first event of any account."
+languages: [go, python, typescript, rust]
+glossary: [query-plan, explain-analyze, keyset-pagination, cursor-pagination, top-n-sort, composite-index, access-predicate, seq-scan]
+
+prerequisites: [databases/optimizer-and-statistics, databases/index-design-and-where-clause]
+skills: [query-performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-explain-plans-and-pagination
+  scenarios:
+    - try: "Predict, then go to page 1,000."
+      notice: "OFFSET reads 50,000 rows to return 50. The keyset query reads 50. Both returned the same page."
+    - try: "Press the lines of each plan and compare the row counts."
+      notice: "Limit returns 50 rows on both sides. The waste shows in the node below it, which handed up 50,000."
+    - try: "Press 10 new events arrive, then next page."
+      notice: "With OFFSET the first 10 rows are ones you have already seen. The keyset page continues where you stopped."
+    - try: "Turn the index off on any page."
+      notice: "Both plans become a full scan and a sort, and read all 1,000,000 rows. The key helps only with an index in the same order."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: support, sub: "page 1,000" }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: support, sub: after this row }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: PostgreSQL, sub: "pictured as: jumps to the page" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: limit 50, sub: asks for 50 rows }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: start key, sub: last row seen }
+    - id: skipped
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "49,950 events", sub: "read, then thrown away" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: "49,950 events", sub: never read }
+    - id: page
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: 50 events, sub: returned }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: 50 events, sub: "read, returned" }
+  edges:
+    - { from: client, to: context, label: next }
+    - { from: context, to: strategy, label: seek }
+    - { from: strategy, to: page }
+
+code:
+  go:
+    before:
+      file: events.go
+      source: |
+        // events.go: one page of an account's audit events, newest first
+        const pageSize = 50
+
+        func (s *Store) Events(ctx context.Context, account int64, page int) ([]Event, error) {
+            if page < 1 || page > 20 {
+                return nil, ErrNoSuchPage
+            }
+            rows, err := s.db.Query(ctx, `
+                SELECT id, created_at, action FROM audit_events
+                WHERE account_id = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT $2 OFFSET $3`, account, pageSize, (page-1)*pageSize)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+        }
+      roles: { client: [4, 4], context: [8, 12], skipped: [12, 12], page: [12, 12] }
+      change:
+        - { line: 5, replace: "    if page < 1 || page > 20_000 {" }
+    after:
+      file: events.go
+      source: |
+        // events.go: the next page starts after the last event of the one before
+        type Cursor struct {
+            At time.Time
+            ID int64
+        }
+
+        func (s *Store) Events(ctx context.Context, account int64, after *Cursor) ([]Event, error) {
+            where, args := "", []any{account}
+            if after != nil {
+                where = "AND (created_at, id) < ($2, $3)"
+                args = append(args, after.At, after.ID)
+            }
+            rows, err := s.db.Query(ctx, `
+                SELECT id, created_at, action FROM audit_events
+                WHERE account_id = $1 `+where+`
+                ORDER BY created_at DESC, id DESC
+                LIMIT 50`, args...)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+        }
+
+        // CREATE INDEX ON audit_events (account_id, created_at, id);
+      roles: { client: [7, 7], context: [13, 17], strategy: [9, 12], cursor: [9, 12], seek: [15, 15], order: [16, 16], stop: [17, 17], page: [17, 17], skipped: [15, 15], index: [24, 24] }
+    again:
+      file: sync.go
+      source: |
+        // sync.go: the nightly copy walks every page with the same query
+        func (s *Store) EachEvent(ctx context.Context, account int64, fn func(Event) error) error {
+            var after *Cursor
+            for {
+                page, err := s.Events(ctx, account, after)
+                if err != nil || len(page) == 0 {
+                    return err
+                }
+                for _, e := range page {
+                    if err := fn(e); err != nil {
+                        return err
+                    }
+                }
+                last := page[len(page)-1]
+                after = &Cursor{At: last.CreatedAt, ID: last.ID}
+            }
+        }
+    cost:
+      before: { text: "page 20,000 reads 1,000,000 rows", value: 0.95 }
+      after: { text: "every page reads 50 rows", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: "Any list that grows"
+      note: "pgx sends `$1` and its value separately, so a value can never become SQL. Only the fixed text in `where` is joined to the query, never anything a user typed. `time.Time` holds nanoseconds and PostgreSQL stores microseconds, so a timestamp read from the database goes back unchanged."
+      seenIn: "`pgx.CollectRows`, `pgx.RowToStructByPos`, and with `database/sql` the same `$1` placeholders for PostgreSQL drivers and `?` for MySQL."
+
+  python:
+    before:
+      file: events.py
+      source: |
+        # events.py: one page of an account's audit events, newest first
+        PAGE_SIZE = 50
+
+        def events(conn: psycopg.Connection, account: int, page: int) -> list[Event]:
+            if not 1 <= page <= 20:
+                raise NoSuchPage(page)
+            cur = conn.cursor(row_factory=class_row(Event))
+            return cur.execute(
+                """
+                SELECT id, created_at, action FROM audit_events
+                WHERE account_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (account, PAGE_SIZE, (page - 1) * PAGE_SIZE),
+            ).fetchall()
+      roles: { client: [4, 4], context: [8, 16], skipped: [13, 13], page: [13, 13] }
+      change:
+        - { line: 5, replace: "    if not 1 <= page <= 20_000:" }
+    after:
+      file: events.py
+      source: |
+        # events.py: the next page starts after the last event of the one before
+        class Cursor(NamedTuple):
+            created_at: datetime
+            id: int
+
+        FIRST = """
+            SELECT id, created_at, action FROM audit_events
+            WHERE account_id = %s
+            ORDER BY created_at DESC, id DESC
+            LIMIT 50
+        """
+        NEXT = """
+            SELECT id, created_at, action FROM audit_events
+            WHERE account_id = %s AND (created_at, id) < (%s, %s)
+            ORDER BY created_at DESC, id DESC
+            LIMIT 50
+        """
+
+        def events(conn: psycopg.Connection, account: int, after: Cursor | None = None) -> list[Event]:
+            cur = conn.cursor(row_factory=class_row(Event))
+            if after is None:
+                return cur.execute(FIRST, (account,)).fetchall()
+            return cur.execute(NEXT, (account, after.created_at, after.id)).fetchall()
+
+        # CREATE INDEX ON audit_events (account_id, created_at, id);
+      roles: { client: [19, 19], context: [12, 17], strategy: [23, 23], cursor: [23, 23], seek: [14, 14], order: [15, 15], stop: [16, 16], page: [16, 16], skipped: [14, 14], index: [25, 25] }
+    again:
+      file: sync.py
+      source: |
+        # sync.py: the nightly copy walks every page with the same query
+        def each_event(conn: psycopg.Connection, account: int) -> Iterator[Event]:
+            after = None
+            while page := events(conn, account, after):
+                yield from page
+                after = Cursor(page[-1].created_at, page[-1].id)
+    cost:
+      before: { text: "page 20,000 reads 1,000,000 rows", value: 0.95 }
+      after: { text: "every page reads 50 rows", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: "Any list that grows"
+      note: "psycopg's `%s` looks like string formatting and is not. The values go in the second argument, and the driver sends them separately from the SQL. An f-string would put them in the text. Python's `datetime` has microseconds, the same as PostgreSQL's `timestamptz`, so the cursor loses nothing. If you send it through JSON, keep all six digits."
+      seenIn: "`psycopg.Cursor.execute`, `psycopg.rows.class_row`, and Django REST framework's `CursorPagination`."
+
+  typescript:
+    before:
+      file: events.ts
+      source: |
+        // events.ts: one page of an account's audit events, newest first
+        const PAGE_SIZE = 50;
+
+        export async function events(pool: Pool, account: string, page: number): Promise<Event[]> {
+          if (page < 1 || page > 20) throw new NoSuchPage(page);
+          const { rows } = await pool.query<Event>(
+            `SELECT id, created_at, action FROM audit_events
+             WHERE account_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2 OFFSET $3`,
+            [account, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+          );
+          return rows;
+        }
+      roles: { client: [4, 4], context: [6, 12], skipped: [10, 10], page: [10, 10] }
+      change:
+        - { line: 5, replace: "  if (page < 1 || page > 20_000) throw new NoSuchPage(page);" }
+    after:
+      file: events.ts
+      source: |
+        // events.ts: the next page starts after the last event of the one before
+        export interface Cursor {
+          at: string; // the timestamp as text: a Date would drop the microseconds
+          id: string;
+        }
+
+        export async function events(pool: Pool, account: string, after?: Cursor): Promise<Event[]> {
+          const where = after ? "AND (created_at, id) < ($2::timestamptz, $3::bigint)" : "";
+          const { rows } = await pool.query<Event>(
+            `SELECT id, created_at::text AS at, action FROM audit_events
+             WHERE account_id = $1 ${where}
+             ORDER BY created_at DESC, id DESC
+             LIMIT 50`,
+            after ? [account, after.at, after.id] : [account],
+          );
+          return rows;
+        }
+
+        // CREATE INDEX ON audit_events (account_id, created_at, id);
+      roles: { client: [7, 7], context: [9, 15], strategy: [8, 8], cursor: [14, 14], seek: [8, 8], order: [12, 12], stop: [13, 13], page: [13, 13], skipped: [8, 8], index: [19, 19] }
+    again:
+      file: sync.ts
+      source: |
+        // sync.ts: the nightly copy walks every page with the same query
+        export async function* eachEvent(pool: Pool, account: string): AsyncGenerator<Event> {
+          let after: Cursor | undefined;
+          for (;;) {
+            const page = await events(pool, account, after);
+            if (page.length === 0) return;
+            yield* page;
+            const last = page[page.length - 1];
+            after = { at: last.at, id: last.id };
+          }
+        }
+    cost:
+      before: { text: "page 20,000 reads 1,000,000 rows", value: 0.95 }
+      after: { text: "every page reads 50 rows", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: "Any list that grows"
+      note: "node-postgres turns a `timestamptz` into a `Date`, which has milliseconds, while PostgreSQL stores microseconds. A cursor made from a `Date` is slightly too early, so events from the rest of that millisecond are skipped without an error. Select the column as text for the cursor. `bigint` columns arrive as strings, which is right for an id."
+      seenIn: "`pg`'s `pool.query(text, values)`, Prisma's `cursor` option, and the tagged templates of `postgres` (postgres.js), which send values as parameters."
+
+  rust:
+    before:
+      file: events.rs
+      source: |
+        // events.rs: one page of an account's audit events, newest first
+        const PAGE_SIZE: i64 = 50;
+
+        pub async fn events(db: &PgPool, account: i64, page: i64) -> Result<Vec<Event>, EventsError> {
+            if !(1..=20).contains(&page) {
+                return Err(EventsError::NoSuchPage);
+            }
+            let rows = sqlx::query_as::<_, Event>(
+                "SELECT id, created_at, action FROM audit_events
+                 WHERE account_id = $1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $2 OFFSET $3",
+            )
+            .bind(account).bind(PAGE_SIZE).bind((page - 1) * PAGE_SIZE)
+            .fetch_all(db).await?;
+            Ok(rows)
+        }
+      roles: { client: [4, 4], context: [8, 15], skipped: [12, 12], page: [12, 12] }
+      change:
+        - { line: 5, replace: "    if !(1..=20_000).contains(&page) {" }
+    after:
+      file: events.rs
+      source: |
+        // events.rs: the next page starts after the last event of the one before
+        #[derive(Clone, Copy)]
+        pub struct Cursor {
+            pub at: DateTime<Utc>,
+            pub id: i64,
+        }
+
+        const FIRST: &str = "SELECT id, created_at, action FROM audit_events
+            WHERE account_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT 50";
+        const NEXT: &str = "SELECT id, created_at, action FROM audit_events
+            WHERE account_id = $1 AND (created_at, id) < ($2, $3)
+            ORDER BY created_at DESC, id DESC
+            LIMIT 50";
+
+        pub async fn events(db: &PgPool, account: i64, after: Option<Cursor>) -> sqlx::Result<Vec<Event>> {
+            match after {
+                None => sqlx::query_as(FIRST).bind(account).fetch_all(db).await,
+                Some(c) => sqlx::query_as(NEXT).bind(account).bind(c.at).bind(c.id).fetch_all(db).await,
+            }
+        }
+
+        // CREATE INDEX ON audit_events (account_id, created_at, id);
+      roles: { client: [17, 17], context: [12, 15], strategy: [20, 20], cursor: [20, 20], seek: [13, 13], order: [14, 14], stop: [15, 15], page: [15, 15], skipped: [13, 13], index: [24, 24] }
+    again:
+      file: sync.rs
+      source: |
+        // sync.rs: the nightly copy walks every page with the same query
+        pub async fn each_event(
+            db: &PgPool,
+            account: i64,
+            mut f: impl FnMut(&Event) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            let mut after = None;
+            loop {
+                let page = events(db, account, after).await?;
+                let Some(last) = page.last() else { return Ok(()) };
+                after = Some(Cursor { at: last.created_at, id: last.id });
+                for event in &page {
+                    f(event)?;
+                }
+            }
+        }
+    cost:
+      before: { text: "page 20,000 reads 1,000,000 rows", value: 0.95 }
+      after: { text: "every page reads 50 rows", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: "Any list that grows"
+      note: "`.bind()` sends each value separately from the SQL. The macro `sqlx::query_as!` goes further and checks the query and its types against a real database at compile time, which works here because both queries are fixed text. Taking `Option<Cursor>` makes the first page explicit in the type."
+      seenIn: "`sqlx::query_as`, the `sqlx::query!` macros, Diesel's `filter` and `limit`, and `chrono::DateTime<Utc>`."
+
+walk:
+  - text: "The client sends back the time and id of the last event it was shown. Together they name one exact place in the list."
+    nodes: [client, context]
+    edges: [client>context]
+    role: cursor
+  - text: "The condition (created_at, id) < (last row) is part of the index condition. The scan goes down the index to that place. The 49,950 newer events are never touched."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: seek
+  - text: "The index is on account_id, created_at, id. Read backwards, it gives one account's events newest first, which is what ORDER BY asks for. No sort is needed."
+    nodes: [strategy, page]
+    edges: [strategy>page]
+    role: order
+  - text: "Limit takes 50 rows and stops asking, so the scan stops too. In the plan, both nodes show 50 rows."
+    nodes: [context, page]
+    edges: []
+    role: stop
+
+checks:
+  overview:
+    question: "A list uses LIMIT 50 OFFSET 100000, with an index in the sort order. Why is it slow?"
+    options:
+      - text: "The database reads the first 100,000 rows as well, and throws them away"
+        correct: true
+        why: "Right. OFFSET is a number of rows to drop, so they have to be produced first."
+      - text: "It has to sort the whole table for every page"
+        why: "The index delivers the rows in order, so there is no sort. The time goes into the rows that are skipped."
+      - text: "It sends all 100,050 rows to the client, which keeps the last 50"
+        why: "Only 50 rows are sent. The others are dropped inside the server, which is why the waste is easy to miss."
+  engineer:
+    question: "You sort by created_at alone and use WHERE created_at < (last value) for the next page. Several events can have the same timestamp. What goes wrong?"
+    options:
+      - text: "If a page ends in the middle of a group with equal timestamps, the rest of the group is skipped"
+        correct: true
+        why: "Right. Add a unique column, usually the id, to the ORDER BY, the condition and the index. Then every row has its own place."
+      - text: "Nothing, because the index keeps equal timestamps together"
+        why: "They are together, and the condition < jumps past all of them, including those not shown yet."
+      - text: "The query can no longer use the index"
+        why: "It can, and it is fast. It returns the wrong rows, and that is harder to notice."
+  deep:
+    question: "EXPLAIN ANALYZE shows a Limit over an Index Scan. The scan's estimate is rows=1000000 and its actual count is rows=50. Is the estimate bad?"
+    options:
+      - text: "No. The estimate is for running the scan to the end, and Limit stopped it after 50 rows"
+        correct: true
+        why: "Right. A node's estimate ignores that a parent may stop early. Compare the two numbers only for nodes that ran to completion."
+      - text: "Yes. The statistics are stale, and ANALYZE will fix it"
+        why: "The account may really have a million events. The scan was cut short, so the actual count says nothing about the estimate."
+      - text: "Yes. The planner has ignored the LIMIT"
+        why: "It took the limit into account in the cost of the Limit node, which is why it chose a plan that can stop early."
+
+reference:
+  roles:
+    - role: Scan
+      example: "Index Scan, Seq Scan"
+      job: "Sits at the bottom of the plan and reads rows. Its row count tells you how much work the query caused."
+    - role: Limit
+      example: LIMIT 50
+      job: "Takes the rows it needs and stops asking. With OFFSET it first takes and drops the skipped ones."
+    - role: Sort key
+      example: "(created_at, id)"
+      job: "Gives each row one place in the list. It must be unique, and the index must have the same order."
+    - role: Cursor
+      example: the last row of a page
+      job: "Tells the next request where to start. Send it to clients as an opaque token."
+  useWhen:
+    - "A feed, an API or an export goes through a long list in order."
+    - "Rows are added while people are reading, and no row should repeat or go missing."
+    - "A job has to process a large table in batches."
+  avoidWhen:
+    - "The list has a few pages at most. OFFSET is simpler, and nobody will notice the cost."
+    - "People must jump to page 317. A key cannot do that. Offer a filter by date, which can start anywhere in the index."
+    - "The sort column changes while people page, such as a score. Rows will move across the cursor."
+  tradeoffs:
+    - "Every page costs the same, and in return there are no page numbers and no direct jumps."
+    - "Each sort order you offer needs its own index and its own cursor."
+    - "Going back needs the reversed condition and order, and then a flip of the rows."
+    - "A total such as 1,000,000 events is a separate query, and counting reads all of them."
+  lookalikes:
+    - name: "Database cursor (DECLARE CURSOR)"
+      how: "Keeps one query open on the server and fetches from it in pieces. It needs an open transaction, or a stored copy of the result. A keyset cursor is only two values in a request."
+    - name: "LIMIT without ORDER BY"
+      how: "Returns some 50 rows, in an order nobody promised. Two pages can overlap."
+    - name: "row_number() BETWEEN"
+      how: "Looks more precise than OFFSET and has the same problem. The rows before have to be numbered first."
+---
+
+## [concept] Reading plans, bind parameters, paging
+
+**OFFSET tells the database how many rows to throw away, so it has to read them first. A condition on the last row you saw tells it where to start, and then every page costs the same.**
+
+You do not have to guess which of the two is happening. The <Term id="query-plan">query plan</Term> shows how many rows each step produced. If one step hands up 50,000 rows and the next returns 50, you have found the waste.
+
+<Depth level={2}>
+Read a plan from the bottom up. Scans read rows, and each node above works on what it is handed. `EXPLAIN` shows the plan and the planner's estimates. <Term id="explain-analyze">EXPLAIN ANALYZE</Term> runs the query and adds what really happened. Look for three things: a node that reads far more rows than its parent keeps, an estimate that is far from the actual count, and a high `loops` value, because the numbers of such a node are averages per loop.
+</Depth>
+
+<Depth level={3}>
+Some nodes pass rows on as they get them, and others need all of their input first. An index scan is of the first kind, so a Limit above it can stop it early. A sort is of the second kind. With a LIMIT it becomes a <Term id="top-n-sort">top-N sort</Term>, which keeps only the best N rows in memory and still reads every one. `LIMIT 50` is cheap only when everything below it can stop early.
+</Depth>
+
+## [problem] A page number and an OFFSET
+
+An audit log shows the events of an account, newest first, 50 to a page. The query filters by account, sorts by time and id, and uses `LIMIT 50 OFFSET (page - 1) * 50`. An index on `(account_id, created_at, id)` matches it exactly. Pages end at 20, because nobody needed more.
+
+The first pages are fast. The code is short, and the page number goes straight into the URL.
+
+<Depth level={2}>
+The values are sent as bind parameters, `$1` to `$3`, and never pasted into the SQL. That keeps user input from becoming SQL. It also lets the server parse a statement once and run it many times with different values.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL plans a prepared statement for its actual values in the first five executions. After that it may switch to one generic plan, if that plan's estimated cost is not much higher. A generic plan cannot know how large this account or this offset is. If a query is fast by hand and slow in the service, compare with `EXPLAIN (GENERIC_PLAN)`, available since PostgreSQL 16, or set `plan_cache_mode = force_custom_plan` for a test.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** let support page back to the very first event of any account.
+
+It looks like a change to one number. The limit on the page goes from 20 to 20,000, and small accounts work well. Then someone opens an account with a million events. Page 1,000 reads 50,000 rows, and the last page reads all 1,000,000 to show 50.
+
+A script that goes through all the pages is worse. The costs add up to 10 billion rows read, to deliver one million.
+
+<Depth level={2}>
+The index is used all the time, so a check for a missing index finds nothing. The plan tells you more. Limit returned 50 rows, and the index scan below it returned 50,000. An index keeps its entries in order. It does not know which one is number 49,951, so the database has to count its way there.
+</Depth>
+
+<Depth level={3}>
+The results drift as well. An OFFSET counts from the newest event at the moment of the query. If 10 events arrive between two requests, everything moves down by 10, and the next page starts with 10 rows the reader has just seen. If rows are deleted, others are missed without a trace.
+</Depth>
+
+## [morph] Say where you stopped
+
+Drag the slider. The skipped events move out of the query's path, and a start key takes their place.
+
+The page number is gone. The client sends the time and id of the last event it saw, and the query asks for events before that point. This is <Term id="keyset-pagination">keyset pagination</Term>.
+
+<Depth level={2}>
+The id is there because two events can have the same timestamp. The pair is unique, so every row has exactly one place in the order. The same columns appear in the ORDER BY, in the condition and in the index, in the same sequence. The first page has no condition, and it is a separate query rather than a condition with `OR $2 IS NULL`, so that each of the two has a simple plan.
+</Depth>
+
+<Depth level={3}>
+`(created_at, id) < ($2, $3)` is a row comparison. It compares the first columns and looks at the second only when they are equal. PostgreSQL can use the whole pair as an index condition. This works when all sort columns go in the same direction. For `created_at DESC, id ASC` you have to spell the condition out with `OR`, and the index has to be created with the same mix of directions.
+</Depth>
+
+## [walk] Follow page 1,000
+
+A key, a jump into the index, 50 rows, and a stop. Use the numbered buttons.
+
+<Depth level={2}>
+Check it in the plan. The start key should appear in the `Index Cond` line. If it shows up as `Filter`, the database reads rows and then rejects them, and you are paying for an OFFSET under another name. The usual reasons are an index with other columns or another order, and a condition that wraps the column in a function.
+</Depth>
+
+<Depth level={3}>
+Row counts do not show everything. The `Buffers` line counts the 8 KB pages a node touched, and since PostgreSQL 18 `EXPLAIN ANALYZE` prints it by default. Two scans that return the same number of rows can differ a lot there, if one finds its rows next to each other and the other has to fetch each from a different page.
+</Depth>
+
+## [again] The same request, from a script
+
+A nightly job copies every event of an account to a data warehouse. It loops over the same function and passes the last row of each page to the next call. For an account with a million events it reads a million rows, once each. It can also be resumed: store the cursor, and start again from there after a failure.
+
+<Depth level={2}>
+Send the cursor to API clients as one opaque string, for example the two values as JSON in base64. Then you can change what is inside without breaking anyone. Treat it as user input when it comes back: decode it, check the types, and keep the filter on `account_id` in the query. The cursor must not decide whose events are shown.
+</Depth>
+
+<Depth level={3}>
+Paging towards older rows is safe from inserts, because new events land in front of the starting point. A job that goes the other way and polls for new events is different. In PostgreSQL `now()` is the time the transaction started, so a slow transaction can commit a row with a timestamp that the job has already passed. Leave a margin and read the last minutes again, or follow the database's log instead.
+</Depth>
+
+## [play] Go to page 1,000
+
+One account with a million events, asked for the same page in two ways. The strip is the list from newest to oldest. The red part was read and thrown away, and the green mark is what you got.
+
+Make your prediction, then go to a page. Press the lines of the plans to see where the rows went.
+
+## [lens] Parameters and cursors in each language
+
+All four drivers keep values apart from the SQL text. The syntax differs: `$1` in Go, TypeScript and Rust with PostgreSQL, `%s` in psycopg. What needs care is the cursor. It has to come back with exactly the value the database stored, and a timestamp type with less precision breaks that.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Add a test for equal timestamps: insert 120 events with the same `created_at`, walk through all pages, and expect 120 distinct ids. It fails if someone removes the id from the order or the condition. Bulk imports often give many rows the same time, so this happens in production too.
+</Depth>
+
+<Depth level={3}>
+Bind parameters stand for values only. A column name or a sort direction cannot be a parameter, so a list that the user can sort needs a fixed set of queries, chosen by name. Map `sort=newest` to a constant in your code, and refuse anything that is not in the map.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-explain-plans-and-pagination" />
+
+### Reading the two plans side by side
+
+These are the plans for page 1,000, shortened to the parts that matter:
+
+```text
+LIMIT 50 OFFSET 49950
+  Limit                       (actual rows=50)
+    -> Index Scan Backward    (actual rows=50000)
+         Index Cond: account_id = 7
+
+WHERE (created_at, id) < (last row) LIMIT 50
+  Limit                       (actual rows=50)
+    -> Index Scan Backward    (actual rows=50)
+         Index Cond: account_id = 7 AND (created_at, id) < (last row)
+```
+
+Run `EXPLAIN (ANALYZE, BUFFERS)` on your own query with the values of a deep page, because page 1 looks fine in both versions. For a very deep OFFSET the planner may change to a sort over all the account's rows, which is no cheaper. ANALYZE executes the statement, so put `BEGIN` and `ROLLBACK` around it when you examine an `UPDATE` or a `DELETE`.
