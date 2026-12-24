@@ -11,7 +11,7 @@ const GUESSES: { value: Guess; label: string }[] = [
   { value: "23000", label: "About 23,000 a second" }, { value: "14000", label: "About 14,000" }, { value: "5700", label: "About 5,700" },
 ];
 
-const W = 600, H = 270, L = 52, R = 10, T = 14, B = 30;
+const W = 600, H = 278, L = 52, R = 10, T = 14, B = 38;
 
 function Chart({ st, f }: { st: State; f: Fit | null }) {
   const top = DESIGNS[st.design].beta > 0 ? 12000 : 45000;
@@ -27,8 +27,8 @@ function Chart({ st, f }: { st: State; f: Fit | null }) {
       aria-label={`Throughput against nodes. ${pts.map((p) => `${p.n} nodes: ${num(p.x)}`).join(", ")}. ${f ? (f.peak ? `The fitted curve peaks near ${Math.round(f.peak)} nodes.` : "The fitted curve has no peak.") : "Not enough tests for a curve."}`}>
       <defs><clipPath id="psl-clip"><rect x={L} y={T} width={W - L - R} height={H - T - B} /></clipPath></defs>
       {ticks.map((t) => <g key={t}><line x1={L} x2={W - R} y1={y(t)} y2={y(t)} className="psl-grid" /><text x={L - 5} y={y(t) + 4} textAnchor="end">{t / 1000}k</text></g>)}
-      {[1, 8, 16, 24, 32, 48].map((n) => <text key={n} x={x(n)} y={H - 14} textAnchor="middle">{n}</text>)}
-      <text x={W - R} y={H - 2} textAnchor="end">nodes</text>
+      {[1, 8, 16, 24, 32, 48].map((n) => <text key={n} x={x(n)} y={H - 20} textAnchor="middle">{n}</text>)}
+      <text x={W - R} y={H - 3} textAnchor="end">nodes</text>
       <line x1={L} x2={W - R} y1={y(NEED)} y2={y(NEED)} className="psl-need" />
       <text x={W - R} y={y(NEED) - 4} textAnchor="end">needed {num(NEED)}/s</text>
       <g clipPath="url(#psl-clip)">
