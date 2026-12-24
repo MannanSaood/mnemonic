@@ -1,0 +1,553 @@
+---
+title: cgroups v2
+track: linux
+group: Containers
+order: 23
+summary: There is one tree of groups, and a limit on a group covers everything below it. So a service can be stopped by a limit it does not have itself. Weights only matter when there is not enough for everyone.
+intent: Find out which level of the tree stopped a process, and choose between a limit and a weight.
+changeRequest: "Put everything the payments team runs under one 4 GB budget, so that it cannot take the host down."
+languages: [go, python, typescript, rust]
+glossary: [container-cgroup, cgroup-hierarchy, cgroup-controller, cgroup-weight, systemd-slice, memory-cgroup, cpu-throttling, cfs-quota, oom-killer]
+
+prerequisites: [linux/the-scheduler-cfs-and-eevdf, linux/memory-accounting-reclaim-and-oom, linux/namespaces]
+skills: [linux, containers, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-cgroups-v2
+  scenarios:
+    - try: "Predict, then press Run it."
+      notice: "Weights of 300 and 100, and each service gets its 4 CPUs. Nobody waits, so there is nothing to share out."
+    - try: "Set cpu.max on payments.slice to 2 CPUs."
+      notice: "ledger gets 1 CPU with 6 idle. Its own cpu.max still says max and its own nr_throttled stays 0. The slice stopped it."
+    - try: "Set it back to max and give index 8 threads. Then raise ledger's weight to 1000."
+      notice: "Now weights count. batch.slice keeps 4 CPUs whatever ledger's weight is, because ledger only competes with export."
+    - try: "Switch to Memory, set payments.slice to 4 GB, let ledger allocate twice and then export once."
+      notice: "export asked, the slice was full, and ledger died. Neither service has a limit of its own."
+
+# before: the service and its own limit. after: the tree above it, where the limit really is.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: root
+      kind: client
+      before: { x: 8, y: 108, w: 116, h: 50, title: Host, sub: 16 GB }
+      after:  { x: 8, y: 108, w: 116, h: 50, title: Root cgroup, sub: the host · 16 GB }
+    - id: slice
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 108, w: 136, h: 50, title: "" }
+      after:  { x: 200, y: 108, w: 136, h: 50, title: payments.slice, sub: memory.max 4 GB }
+    - id: ledger
+      kind: context
+      before: { x: 200, y: 18, w: 352, h: 236, title: ledger.service, sub: memory.max max }
+      after:  { x: 412, y: 40, w: 140, h: 50, title: ledger.service, sub: memory.max max }
+    - id: cache
+      kind: concrete
+      before: { x: 226, y: 92, w: 300, h: 46, title: cache, sub: 8 GB · half the host }
+      after:  { x: 200, y: 206, w: 136, h: 50, title: Cache, sub: 2 GB · half of 4 }
+    - id: export
+      kind: concrete
+      before: { x: 226, y: 164, w: 300, h: 46, title: no limit found, sub: so none applies }
+      after:  { x: 412, y: 176, w: 140, h: 50, title: export.service, sub: uses the same 4 GB }
+  edges:
+    - { from: root, to: slice }
+    - { from: slice, to: ledger }
+    - { from: slice, to: export }
+    - { from: slice, to: cache }
+
+code:
+  go:
+    before:
+      file: cache.go
+      source: |
+        // cache.go: size the balance cache from the memory we may use
+        func cacheBytes() (int64, error) {
+            group, err := ownCgroup() // /sys/fs/cgroup/payments.slice/ledger.service
+            if err != nil {
+                return 0, err
+            }
+            limit, err := readLimit(group)
+            if err != nil {
+                return 0, err
+            }
+            return min(limit, hostMemory()) / 2, nil // hostMemory is MemTotal, 16 GB
+        }
+
+        // readLimit returns MaxInt64 for "max", and where the controller is off
+        func readLimit(group string) (int64, error) {
+            data, err := os.ReadFile(filepath.Join(group, "memory.max"))
+            if errors.Is(err, fs.ErrNotExist) {
+                return math.MaxInt64, nil
+            }
+            if err != nil {
+                return 0, err
+            }
+            text := strings.TrimSpace(string(data))
+            if text == "max" {
+                return math.MaxInt64, nil
+            }
+            return strconv.ParseInt(text, 10, 64)
+        }
+      roles: { root: [11, 11], ledger: [2, 12], cache: [11, 11], export: [7, 7] }
+      change:
+        - { after: 7, add: ['    // payments.slice now has memory.max 4G. Our own file still says "max".', '    // 8 GB of cache, and the kernel kills us at 4'] }
+    after:
+      file: cache.go
+      source: |
+        // memoryLimit is the lowest memory.max from our cgroup up to the root.
+        func memoryLimit(group string) (int64, error) {
+            lowest := hostMemory()
+            for strings.HasPrefix(group, "/sys/fs/cgroup/") {
+                limit, err := readLimit(group)
+                if err != nil {
+                    return 0, err
+                }
+                lowest = min(lowest, limit)
+                group = filepath.Dir(group)
+            }
+            return lowest, nil
+        }
+
+        func cacheBytes() (int64, error) {
+            group, err := ownCgroup()
+            if err != nil {
+                return 0, err
+            }
+            limit, err := memoryLimit(group)
+            if err != nil {
+                return 0, err
+            }
+            return limit / 2, nil // the rest is for our heap and for export
+        }
+
+        // ownCgroup reads the line "0::/payments.slice/ledger.service"
+        func ownCgroup() (string, error) {
+            data, err := os.ReadFile("/proc/self/cgroup")
+            if err != nil {
+                return "", err
+            }
+            _, path, ok := strings.Cut(string(data), "0::")
+            if !ok {
+                return "", errors.New("not on cgroup v2")
+            }
+            return filepath.Join("/sys/fs/cgroup", strings.TrimSpace(path)), nil
+        }
+      roles: { root: [3, 3], slice: [4, 11], ledger: [15, 25], cache: [24, 24], export: [24, 24], find: [27, 38], walk: [4, 11], size: [20, 24] }
+    again:
+      file: shell
+      source: |
+        # $ cat /sys/fs/cgroup/payments.slice/memory.max
+        # 4294967296
+        # $ grep oom_kill /sys/fs/cgroup/payments.slice/memory.events
+        # oom_kill 0
+    cost:
+      before: { text: "8 GB cache under a 4 GB limit · killed", value: 0.9 }
+      after: { text: "2 GB cache · 0 kills", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Since Go 1.25 the runtime reads the CPU limit of its cgroup and lowers GOMAXPROCS to match. It reads `cpu.max` of its own group, so a limit further up goes unnoticed. For memory it reads nothing: you set `GOMEMLIMIT` or call `debug.SetMemoryLimit`, and `memoryLimit` above gives you the value.'
+      seenIn: '`runtime.GOMAXPROCS`, `debug.SetMemoryLimit`, and `SysProcAttr.CgroupFD` to start a child directly in a cgroup.'
+
+  python:
+    before:
+      file: cache.py
+      source: |
+        # cache.py: size the balance cache from the memory we may use
+        def cache_bytes() -> int:
+            group = own_cgroup()  # /sys/fs/cgroup/payments.slice/ledger.service
+            limit = read_limit(group)
+            return int(min(limit, host_memory()) // 2)  # host_memory is MemTotal, 16 GB
+
+        def read_limit(group: Path) -> float:
+            """Infinity for "max", and where the controller is off."""
+            try:
+                text = (group / "memory.max").read_text().strip()
+            except FileNotFoundError:
+                return math.inf
+            return math.inf if text == "max" else int(text)
+      roles: { root: [5, 5], ledger: [2, 5], cache: [5, 5], export: [4, 4] }
+      change:
+        - { after: 4, add: ['    # payments.slice now has memory.max 4G. Our own file still says "max".', '    # 8 GB of cache, and the kernel kills us at 4'] }
+    after:
+      file: cache.py
+      source: |
+        ROOT = Path("/sys/fs/cgroup")
+
+        def memory_limit(group: Path) -> int:
+            """The lowest memory.max from our cgroup up to the root."""
+            lowest: float = host_memory()
+            while ROOT in group.parents:
+                lowest = min(lowest, read_limit(group))
+                group = group.parent
+            return int(lowest)
+
+        def cache_bytes() -> int:
+            # the other half is for our heap and for export
+            return memory_limit(own_cgroup()) // 2
+
+        def own_cgroup() -> Path:
+            """Reads the line "0::/payments.slice/ledger.service"."""
+            line = Path("/proc/self/cgroup").read_text().strip()
+            return ROOT / line.removeprefix("0::/")
+      roles: { root: [1, 1], slice: [6, 8], ledger: [11, 13], cache: [13, 13], export: [12, 13], find: [15, 18], walk: [5, 9], size: [11, 13] }
+    again:
+      file: shell
+      source: |
+        # $ cat /sys/fs/cgroup/payments.slice/memory.max
+        # 4294967296
+        # $ grep oom_kill /sys/fs/cgroup/payments.slice/memory.events
+        # oom_kill 0
+    cost:
+      before: { text: "8 GB cache under a 4 GB limit · killed", value: 0.9 }
+      after: { text: "2 GB cache · 0 kills", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The standard library does not read cgroup limits. `os.cpu_count()` counts the machine''s CPUs, so a process pool with its default size can start far more workers than the limit allows. All those workers are in one cgroup and spend one budget. Read `cpu.max` and `memory.max` yourself, or set the numbers in the service''s configuration.'
+      seenIn: '`os.cpu_count`, `os.sched_getaffinity`, `concurrent.futures.ProcessPoolExecutor(max_workers=…)`.'
+
+  typescript:
+    before:
+      file: cache.ts
+      source: |
+        // cache.ts: size the balance cache from the memory we may use
+        export function cacheBytes(): number {
+          const group = ownCgroup(); // /sys/fs/cgroup/payments.slice/ledger.service
+          const limit = readLimit(group);
+          return Math.floor(Math.min(limit, totalmem()) / 2); // totalmem from node:os, 16 GB
+        }
+
+        /** Infinity for "max", and where the controller is off. */
+        function readLimit(group: string): number {
+          const file = join(group, "memory.max");
+          if (!existsSync(file)) return Infinity;
+          const text = readFileSync(file, "utf8").trim();
+          return text === "max" ? Infinity : Number(text);
+        }
+      roles: { root: [5, 5], ledger: [2, 6], cache: [5, 5], export: [4, 4] }
+      change:
+        - { after: 4, add: ['  // payments.slice now has memory.max 4G. Our own file still says "max".', '  // 8 GB of cache, and the kernel kills us at 4'] }
+    after:
+      file: cache.ts
+      source: |
+        const ROOT = "/sys/fs/cgroup";
+
+        /** The lowest memory.max from our cgroup up to the root. */
+        function memoryLimit(group: string): number {
+          let lowest = totalmem();
+          while (group.startsWith(ROOT + "/")) {
+            lowest = Math.min(lowest, readLimit(group));
+            group = dirname(group);
+          }
+          return lowest;
+        }
+
+        export function cacheBytes(): number {
+          // the other half is for our heap and for export
+          return Math.floor(memoryLimit(ownCgroup()) / 2);
+        }
+
+        /** Reads the line "0::/payments.slice/ledger.service". */
+        function ownCgroup(): string {
+          const line = readFileSync("/proc/self/cgroup", "utf8").trim();
+          return join(ROOT, line.replace(/^0::/, ""));
+        }
+      roles: { root: [1, 1], slice: [6, 9], ledger: [13, 16], cache: [15, 15], export: [14, 15], find: [18, 22], walk: [4, 11], size: [13, 16] }
+    again:
+      file: shell
+      source: |
+        # $ cat /sys/fs/cgroup/payments.slice/memory.max
+        # 4294967296
+        # $ grep oom_kill /sys/fs/cgroup/payments.slice/memory.events
+        # oom_kill 0
+    cost:
+      before: { text: "8 GB cache under a 4 GB limit · killed", value: 0.9 }
+      after: { text: "2 GB cache · 0 kills", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: '`process.constrainedMemory()` returns the limit that libuv finds. In its current source, libuv reads `memory.max` and `memory.high` of the process''s own cgroup and does not walk up. Inside a container that is usually the limit you want. On a host with slices it misses the one that matters.'
+      seenIn: '`process.constrainedMemory()`, `os.availableParallelism()`, and `--max-old-space-size` for the V8 heap.'
+
+  rust:
+    before:
+      file: cache.rs
+      source: |
+        // cache.rs: size the balance cache from the memory we may use
+        pub fn cache_bytes() -> io::Result<u64> {
+            let group = own_cgroup()?; // /sys/fs/cgroup/payments.slice/ledger.service
+            let limit = read_limit(&group)?;
+            Ok(limit.min(host_memory()?) / 2) // host_memory is MemTotal, 16 GB
+        }
+
+        /// u64::MAX for "max", and where the controller is off.
+        fn read_limit(group: &Path) -> io::Result<u64> {
+            match fs::read_to_string(group.join("memory.max")) {
+                Ok(text) if text.trim() == "max" => Ok(u64::MAX),
+                Ok(text) => text.trim().parse().map_err(io::Error::other),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(u64::MAX),
+                Err(e) => Err(e),
+            }
+        }
+      roles: { root: [5, 5], ledger: [2, 6], cache: [5, 5], export: [4, 4] }
+      change:
+        - { after: 4, add: ['    // payments.slice now has memory.max 4G. Our own file still says "max".', '    // 8 GB of cache, and the kernel kills us at 4'] }
+    after:
+      file: cache.rs
+      source: |
+        const ROOT: &str = "/sys/fs/cgroup";
+
+        /// The lowest memory.max from our cgroup up to the root.
+        fn memory_limit(group: &Path) -> io::Result<u64> {
+            let mut lowest = host_memory()?;
+            for dir in group.ancestors().take_while(|d| *d != Path::new(ROOT)) {
+                lowest = lowest.min(read_limit(dir)?);
+            }
+            Ok(lowest)
+        }
+
+        pub fn cache_bytes() -> io::Result<u64> {
+            // the other half is for our heap and for export
+            Ok(memory_limit(&own_cgroup()?)? / 2)
+        }
+
+        /// Reads the line "0::/payments.slice/ledger.service".
+        fn own_cgroup() -> io::Result<PathBuf> {
+            let text = fs::read_to_string("/proc/self/cgroup")?;
+            let path = text
+                .trim()
+                .strip_prefix("0::/")
+                .ok_or_else(|| io::Error::other("not on cgroup v2"))?;
+            Ok(Path::new(ROOT).join(path))
+        }
+      roles: { root: [1, 1], slice: [6, 8], ledger: [12, 15], cache: [14, 14], export: [13, 14], find: [17, 25], walk: [4, 10], size: [12, 15] }
+    again:
+      file: shell
+      source: |
+        # $ cat /sys/fs/cgroup/payments.slice/memory.max
+        # 4294967296
+        # $ grep oom_kill /sys/fs/cgroup/payments.slice/memory.events
+        # oom_kill 0
+    cost:
+      before: { text: "8 GB cache under a 4 GB limit · killed", value: 0.9 }
+      after: { text: "2 GB cache · 0 kills", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: '`std::thread::available_parallelism` does walk up. In the standard library''s source it reads `cpu.max` in each group from its own to the top and keeps the lowest quota. There is no such function for memory, so you write the walk yourself.'
+      seenIn: '`std::thread::available_parallelism`, and the `cgroups-rs` crate for creating groups.'
+
+walk:
+  - text: At start the ledger asks where it is. /proc/self/cgroup answers with one line, the path of its group in the tree.
+    nodes: [ledger]
+    edges: [slice>ledger]
+    role: find
+  - text: "It reads memory.max in its own group and finds max, which means no limit here. It goes up one level. payments.slice says 4 GB. The root has no limit file, so the walk ends there."
+    nodes: [ledger, slice, root]
+    edges: [slice>ledger, root>slice]
+    role: walk
+  - text: The lowest figure on the way is 4 GB. The ledger takes half of it for its cache, because export.service uses the same budget.
+    nodes: [slice, cache, export]
+    edges: [slice>cache, slice>export]
+    role: size
+  - text: While the services run, the kernel takes the same path. It counts each new page in the service's group, then in the slice, then in the root. The first group that would go over its limit has to free memory or lose a process.
+    nodes: [ledger, slice, root]
+    edges: [slice>ledger, root>slice]
+    role: walk
+
+checks:
+  overview:
+    question: Two services on an idle host have CPU weights of 100 and 900. Only the first one has work. How much CPU can it use?
+    options:
+      - text: All of it. Weights count only among groups that want the CPU at the same moment.
+        correct: true
+        why: Right. The other service wants nothing, so there is nobody to share with.
+      - text: A tenth of it.
+        why: That is its share while both are busy and there are too few CPUs for both. A fixed cap would be cpu.max.
+      - text: None until the heavier service is finished.
+        why: Weights divide time in proportion. Even in a fight, the lighter service keeps getting its share.
+  engineer:
+    question: "A service is slow. Its own cpu.max says max and nr_throttled in its cpu.stat is 0. The host is half idle. What do you check next?"
+    options:
+      - text: cpu.max and cpu.stat of every group above it, since a parent's quota stops it too.
+        correct: true
+        why: Right. The counters in cpu.stat cover only the group's own limit. Where the kernel has cpu.stat.local, its throttled_usec includes stops caused from above.
+      - text: Its cpu.weight, which is probably too low.
+        why: With idle CPUs nobody competes, so a weight has no effect. Something else holds the service back.
+      - text: Nothing in the cgroups. A value of max means that it cannot be limited.
+        why: It means that this group sets no limit. Its parent, and the parent's parent, may each set one.
+  deep:
+    question: "batch.slice and payments.slice both have cpu.weight 100, and all CPUs are contested. You raise ledger.service, inside payments.slice, from 100 to 10000. What happens to batch.slice?"
+    options:
+      - text: Nothing. The slices still get half each, and ledger takes most of the payments half.
+        correct: true
+        why: Right. A weight is compared with those of its siblings. To move CPU between the slices, change the weight of a slice.
+      - text: It drops to about 1%, since 10000 stands against 100.
+        why: Those two numbers are never compared. They belong to groups with different parents.
+      - text: Nothing, because weights work only on leaf groups.
+        why: Weights work on every level below the root. The slices are weighed first, then the services inside each.
+
+reference:
+  roles:
+    - role: Group
+      example: "/sys/fs/cgroup/payments.slice/ledger.service"
+      job: A directory in the tree. Each process is in exactly one, and its children start in the same one.
+    - role: Controller
+      example: "cpu, memory, io, pids"
+      job: Counts and limits one resource. A parent turns it on for its children.
+    - role: Limit
+      example: "cpu.max, memory.max, pids.max, io.max"
+      job: A ceiling for everything below, also when the rest of the machine is idle.
+    - role: Weight
+      example: "cpu.weight"
+      job: A share against siblings, used only while they compete.
+    - role: Protection
+      example: "memory.min, memory.low"
+      job: Memory that the kernel leaves alone while others can give some up.
+  useWhen:
+    - Something must never harm its neighbours. Give it a limit, on the group that contains all of it.
+    - Work is less urgent and may use whatever is left. Give it a low weight and no CPU limit.
+    - A tool may start any number of processes. Set pids.max, and fork fails with EAGAIN at that number.
+  avoidWhen:
+    - You want to hide something. That is what namespaces are for.
+    - You would set a CPU limit only to be fair to others. A weight does that without wasting idle CPUs.
+  tradeoffs:
+    - One limit for a team lets its services share what one of them does not use. It also lets one of them get another one killed.
+    - Limits may add up to more than the parent has. The kernel accepts it, and the parent's limit decides when it gets tight.
+    - Deep trees are harder to debug. Every extra level is one more place where a limit can hide.
+  lookalikes:
+    - name: Namespace
+      how: Changes what a process sees. A group changes how much it may use.
+    - name: ulimit
+      how: Applies to each process separately, or to a user. Eight processes get eight limits.
+    - name: Nice value
+      how: A weight for one thread. It counts inside a group, after the groups have been weighed against each other.
+---
+
+## [concept] cgroups v2
+
+**The kernel keeps all processes in <Term id="cgroup-hierarchy">one tree of groups</Term>. A limit on a group applies to everything below it. What stops a process may be set two levels above it.**
+
+There are two kinds of settings to keep apart. A limit, such as `memory.max` or `cpu.max`, always holds. A <Term id="cgroup-weight">weight</Term>, such as `cpu.weight`, only decides who gets how much when there is not enough.
+
+<Depth level={2}>
+The tree is a directory tree in `/sys/fs/cgroup`. You create a group with `mkdir`, move a process by writing its PID to `cgroup.procs`, and set a limit by writing to a file. On most servers systemd does this. Each service gets a group, and a <Term id="systemd-slice">slice</Term> is a group that holds services.
+
+Each resource has a <Term id="cgroup-controller">controller</Term>. A child gets files such as `memory.max` only if its parent lists the controller in `cgroup.subtree_control`.
+</Depth>
+
+<Depth level={3}>
+Version 1 had a separate tree per controller, so a process could sit in one place for memory and in another for CPU. Version 2 has one tree for all. It also has a rule: a group other than the root that turns on controllers such as cpu or memory for its children may hold no processes of its own. Processes live in the leaves, so a group never has to compete with its own children.
+</Depth>
+
+## [problem] A cache that fits its limit
+
+The ledger service keeps account balances in memory. More cache means fewer database reads, so it takes half of the memory it may use. At start it finds its cgroup, reads `memory.max` and falls back to the host's memory if there is no limit.
+
+This is careful code. Many programs look only at the host's memory.
+
+<Depth level={2}>
+The model behind it is that a process has a limit, and that the limit is in its own group. It was true for years. The ledger's group said `max`, the host has 16 GB, and 8 GB of cache was fine.
+</Depth>
+
+<Depth level={3}>
+The file may also be missing. That happens when no parent turned the memory controller on for this level. The code treats it like `max`, which is right for this group and says nothing about the ones above.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** put everything the payments team runs under one 4 GB budget, so that it cannot take the host down.
+
+An administrator sets `memory.max` to 4 GB on `payments.slice`. Nobody touches the ledger. After its next start it fills its cache, and at 4 GB the kernel kills it. It starts again, and dies again. Its own limit still says `max`, and the host has 11 GB free.
+
+<Depth level={2}>
+The counters show where to look. In the ledger's `memory.events`, `oom_kill` went up while `max` stayed at 0: a process in here was killed, and this group never hit a limit. In the file of `payments.slice`, `max` and `oom` went up too. That is the level that ran out.
+</Depth>
+
+<Depth level={3}>
+The victim does not have to be the process that asked. The <Term id="oom-killer">OOM killer</Term> chooses among everything below the group that is full, mostly by size. If the nightly export asks for the last page, the ledger can still be the one that dies. Set `memory.high` on the export, or give it a limit of its own, so that it runs into something before the slice does.
+</Depth>
+
+## [morph] Look at the whole path
+
+Drag the slider. The service is no longer alone in the picture. It is a leaf in a tree, and the limit is one level up, shared with `export.service`.
+
+The new code walks from its own group to the root and keeps the lowest limit it finds. That is the figure the kernel will enforce.
+
+<Depth level={2}>
+The result is a ceiling, and siblings draw on it too. How much they use changes all the time, so do not plan for the whole 4 GB. If the ledger must have 3 GB, give the export a limit of 1 GB.
+</Depth>
+
+<Depth level={3}>
+In a container the walk can end too early. With a cgroup namespace, `/proc/self/cgroup` says `0::/` and `/sys/fs/cgroup` starts at the container's own group, so limits above it are out of sight. They still apply. Whoever runs the container has to tell you about them.
+</Depth>
+
+## [walk] Follow the path up and one page back
+
+The ledger starts, looks for its limit and begins to fill its cache. Step through it with the numbered buttons.
+
+<Depth level={3}>
+In the kernel each memory group has a counter with a pointer to its parent's. Charging a page adds to each counter on the way up. The first one that goes over its maximum makes the charge fail, and the kernel then reclaims memory within that group. The lesson on [memory accounting](/linux/memory-accounting-reclaim-and-oom/) covers what is reclaimed and in which order.
+</Depth>
+
+## [again] The same budget, noticed
+
+The administrator sets 4 GB on the slice. The ledger finds the limit at its next start and takes 2 GB for its cache. The export runs next to it at night, and nothing is killed.
+
+<Depth level={2}>
+The code reads the limit once. If someone lowers it while the service runs, the cache is too large again. Read it from time to time, or watch the slice's `memory.events` and shrink when `high` or `max` goes up.
+</Depth>
+
+<Depth level={3}>
+CPU works the same way. A <Term id="cfs-quota">quota</Term> on the slice covers all threads of all services in it, and when it is spent they all stop until the next period. The lesson on [CPU quotas](/performance/cpu-limits-and-throttling/) shows what that does to latency. There is one trap in the counters: `nr_throttled` in a service's `cpu.stat` does not include stops caused by a group above it.
+</Depth>
+
+## [play] Set limits on the tree
+
+A host with 8 CPUs runs two slices and three services. Change a limit or a weight at any level and see who gets what, and which group was responsible.
+
+## [lens] Which runtimes look up the tree
+
+Many runtimes read a cgroup limit at start. They do not all read the same files, and few look above their own group.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+Log what your service found at start: the path of its group, the lowest limit, and the group that had it. When a service is killed or slow, that line answers the first question.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-cgroups-v2" />
+
+### Limit or weight
+
+| | Limit (`cpu.max`) | Weight (`cpu.weight`) |
+|---|---|---|
+| Holds when | Always | Only while siblings compete |
+| Idle CPUs | Stay idle | Go to whoever wants them |
+| Compared with | Nothing, it is an absolute figure | The weights of the siblings |
+| Protects | The rest of the machine, and your bill | Neighbours, in proportion |
+| Default | `max`, no limit | 100 |
+
+### Find the limit that applies
+
+```
+cat /proc/812/cgroup                            # 0::/payments.slice/ledger.service
+cd /sys/fs/cgroup/payments.slice
+cat memory.max ledger.service/memory.max        # 4294967296, max
+cat memory.events ledger.service/memory.events  # which level hit its limit
+systemd-cgls                                    # the whole tree with its processes
+systemctl set-property export.service MemoryMax=1G
+```
+
+A weight and a limit can meet in a way that surprises people. If a slice has a quota and the host has free CPUs, the threads in the slice run side by side and spend the quota together. They do not compete for a CPU, so their weights hardly matter, and the service with more busy threads gets more of the quota.
