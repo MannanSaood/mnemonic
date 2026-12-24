@@ -85,6 +85,6 @@ reference/            source material; reference/books/ and all PDFs are git-ign
 
 ## Design
 
-Look: "Schematic" with Newsreader for reading text, and Graphite for dark mode. Fonts are
-Bricolage Grotesque, Newsreader and Martian Mono (SIL Open Font License), self-hosted by
+Look: "Schematic" with IBM Plex Serif for reading text, and Graphite for dark mode. Fonts are
+Bricolage Grotesque, IBM Plex Serif and Martian Mono (SIL Open Font License), self-hosted by
 `next/font`. See `design/research.md`.

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Copy one lesson's files from the working folder into the clean build copy (../mnemonic-ci).
-# Usage: scripts/stage-lesson.sh <slug> [track]
+# Usage: scripts/stage-lesson.sh <track>/<slug>
+# The playground, test and glossary files are named by the lesson's playground.model.
 set -e
-slug=$1; track=${2:-design-patterns}
-src=$(pwd); dst=$(realpath ../mnemonic-ci)
-mkdir -p "$dst/content/$track" && cp "content/$track/$slug.mdx" "$dst/content/$track/"
-mkdir -p "$dst/src/playgrounds/$slug" && cp -r "src/playgrounds/$slug/." "$dst/src/playgrounds/$slug/"
-[ -f "tests/$slug.test.ts" ] && cp "tests/$slug.test.ts" "$dst/tests/"
-[ -f "content/glossary/$slug.yaml" ] && mkdir -p "$dst/content/glossary" && cp "content/glossary/$slug.yaml" "$dst/content/glossary/"
-echo "staged $slug"
+id=$1; track=${id%%/*}; slug=${id#*/}
+dst=$(realpath ../mnemonic-ci)
+model=$(sed -n '/^playground:/,/^[a-z]/s/^  model: *//p' "content/$track/$slug.mdx" | head -1 | tr -d '"\r ')
+[ -n "$model" ] || { echo "no playground.model in $id" >&2; exit 1; }
+mkdir -p "$dst/content/$track" "$dst/content/glossary" "$dst/src/playgrounds/$model"
+cp "content/$track/$slug.mdx" "$dst/content/$track/"
+cp -r "src/playgrounds/$model/." "$dst/src/playgrounds/$model/"
+cp "tests/$model.test.ts" "$dst/tests/"
+for g in "$model" "$slug"; do [ -f "content/glossary/$g.yaml" ] && cp "content/glossary/$g.yaml" "$dst/content/glossary/"; done
+echo "staged $id ($model)"

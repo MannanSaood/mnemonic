@@ -210,3 +210,5 @@ Like roadmap.sh (https://roadmap.sh), but tailored to a goal and with depth.
   database does (databases), what architecture is (software architecture). 144 lessons live;
   every track now has at least 4. Lesson authors now share one brief,
   `../mnemonic-author-brief.md` (outside the repo).
+- 2026-12-24: the user changed the reading font from Newsreader to IBM Plex Serif. Playgrounds
+  now load on demand, so a lesson page downloads only its own.
