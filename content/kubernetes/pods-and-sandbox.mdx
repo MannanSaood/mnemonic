@@ -1,0 +1,493 @@
+---
+title: "Pods: shared namespaces and the sandbox"
+track: kubernetes
+group: Containers
+order: 8
+summary: Containers in a pod share one network and IPC namespace, held by a sandbox that outlives each of them. Files and processes stay separate unless you share them on purpose.
+intent: Know exactly what containers in a pod share and what each restart takes away, so a helper container works with the app instead of beside it.
+changeRequest: Ship every audit event to the compliance store without putting shipping code in the payments API.
+languages: [go, python, typescript, rust]
+glossary: [pod-sandbox, pause-container, emptydir-volume, native-sidecar-container, container-namespace, crash-loop-backoff]
+
+prerequisites: [kubernetes/containers-are-processes, kubernetes/api-objects-labels-ownership]
+skills: [kubernetes, containers]
+depths: [overview, engineer, deep]
+
+playground:
+  model: kubernetes-pods-and-sandbox
+  scenarios:
+    - try: "Record 5 events in the API's own filesystem, let the shipper upload, then crash the API."
+      notice: "The shipper finds nothing, and the crash takes the 5 events. The pod's IP does not change."
+    - try: "Switch to the shared volume and do the same again."
+      notice: "The events outlive the crash, and the shipper uploads them."
+    - try: "Choose API holds them, then crash the API."
+      notice: "The pod moves to a new IP and the shipper is stranded in the old network namespace. The sandbox exists to prevent this."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 126, h: 52, title: Shipper, sub: reads /var/log/audit }
+      after:  { x: 418, y: 24, w: 130, h: 52, title: Shipper, sub: "listens on :9600" }
+    - id: context
+      kind: context
+      before: { x: 220, y: 18, w: 328, h: 236, title: Payments pod, sub: imagined as one small machine }
+      after:  { x: 12, y: 24, w: 130, h: 52, title: Payments API, sub: own files · own PIDs }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 24, w: 132, h: 52, title: "" }
+      after:  { x: 214, y: 24, w: 132, h: 52, title: Sandbox, sub: pod IP · IPC }
+    - id: files
+      kind: concrete
+      before: { x: 240, y: 80, w: 288, h: 56, title: "one filesystem?", sub: "one process list?" }
+      after:  { x: 130, y: 126, w: 300, h: 52, title: /audit volume, sub: emptyDir mounted in both }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 240, y: 204, w: 288, h: 36, title: ship every audit event }
+      after:  { x: 12, y: 208, w: 536, h: 44, title: every audit event shipped, sub: even when the API restarts }
+  edges:
+    - { from: context, to: strategy, label: joins }
+    - { from: client, to: strategy, label: joins }
+    - { from: context, to: files }
+    - { from: client, to: files }
+
+code:
+  go:
+    before:
+      file: audit.go
+      source: |
+        // audit.go: the payments API records every decision
+        func record(e Event) error {
+            line, err := json.Marshal(e)
+            if err != nil {
+                return err
+            }
+            f, err := os.OpenFile("/var/log/audit/events.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o640)
+            if err != nil {
+                return err
+            }
+            defer f.Close()
+            _, err = f.Write(append(line, '\n')) // the shipper container will pick it up from here
+            return err
+        }
+      roles: { client: [12, 12], context: [2, 14], files: [7, 7], change: [12, 13] }
+      change:
+        - { line: 12, replace: "    if _, err := f.Write(append(line, '\\n')); err != nil {" }
+        - { line: 13, replace: '        return err' }
+        - { after: 13, add: ['    }', '    return exec.Command("pkill", "-HUP", "shipper").Run() // finds no such process'] }
+    after:
+      file: audit.go
+      source: |
+        // audit.go: uses the two things containers in a pod can share
+        var audit = filepath.Join(os.Getenv("AUDIT_DIR"), "events.jsonl") // an emptyDir, mounted in both containers
+        var wake = &http.Client{Timeout: 200 * time.Millisecond}
+
+        func record(e Event) error {
+            line, err := json.Marshal(e)
+            if err != nil {
+                return err
+            }
+            f, err := os.OpenFile(audit, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o640)
+            if err != nil {
+                return err
+            }
+            defer f.Close()
+            if _, err := f.Write(append(line, '\n')); err != nil {
+                return err
+            }
+            resp, err := wake.Post("http://127.0.0.1:9600/wake", "", nil) // the shipper, on the pod's loopback
+            if err != nil {
+                return nil // the event is in the volume, and the shipper also polls
+            }
+            return resp.Body.Close()
+        }
+      roles: { client: [18, 18], context: [5, 23], strategy: [18, 18], files: [2, 2], change: [18, 22], sandbox: [18, 18], write: [10, 17], loop: [18, 22], keep: [2, 2] }
+    again:
+      file: audit_test.go
+      source: |
+        // audit_test.go: an event is kept even when the shipper is down
+        func TestRecordWithoutShipper(t *testing.T) {
+            audit = filepath.Join(t.TempDir(), "events.jsonl")
+            require.NoError(t, record(Event{ID: "pay_1"})) // nothing listens on :9600 here
+            got, err := os.ReadFile(audit)
+            require.NoError(t, err)
+            require.Contains(t, string(got), "pay_1")
+        }
+    cost:
+      before: { text: 0 of 5 events shipped, value: 0.9 }
+      after: { text: 5 of 5 events shipped, value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Ordinary code
+      note: 'The pod is invisible to the program. It writes a file and calls localhost. Pass the directory in as configuration, so the pod spec decides which volume is behind it, and give the localhost call a short timeout.'
+      seenIn: 'The `pause` image is a small C program. `net/http` against 127.0.0.1 is how Go services talk to a sidecar proxy.'
+
+  python:
+    before:
+      file: audit.py
+      source: |
+        # audit.py: the payments API records every decision
+        AUDIT = Path("/var/log/audit/events.jsonl")
+
+        def record(event: dict) -> None:
+            with AUDIT.open("a") as f:
+                f.write(json.dumps(event) + "\n")  # the shipper container will pick it up from here
+      roles: { client: [6, 6], context: [4, 6], files: [2, 2], change: [6, 6] }
+      change:
+        - { after: 6, add: ['    subprocess.run(["pkill", "-HUP", "shipper"], check=True)  # finds no such process'] }
+    after:
+      file: audit.py
+      source: |
+        # audit.py: uses the two things containers in a pod can share
+        AUDIT = Path(os.environ["AUDIT_DIR"]) / "events.jsonl"  # an emptyDir, mounted in both containers
+
+        def record(event: dict) -> None:
+            with AUDIT.open("a") as f:
+                f.write(json.dumps(event) + "\n")
+            try:
+                requests.post("http://127.0.0.1:9600/wake", timeout=0.2)  # the shipper, on the pod's loopback
+            except requests.RequestException:
+                pass  # the event is in the volume, and the shipper also polls
+      roles: { client: [8, 8], context: [4, 10], strategy: [8, 8], files: [2, 2], change: [7, 10], sandbox: [8, 8], write: [5, 6], loop: [7, 10], keep: [2, 2] }
+    again:
+      file: test_audit.py
+      source: |
+        # test_audit.py: an event is kept even when the shipper is down
+        def test_record_without_shipper(tmp_path, monkeypatch):
+            monkeypatch.setattr(audit, "AUDIT", tmp_path / "events.jsonl")
+            audit.record({"id": "pay_1"})  # nothing listens on :9600 here
+            assert "pay_1" in audit.AUDIT.read_text()
+    cost:
+      before: { text: 0 of 5 events shipped, value: 0.9 }
+      after: { text: 5 of 5 events shipped, value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Ordinary code
+      note: 'Several worker processes in one container appending to the same file is a separate question from pods. Each short line goes out in one append here. In an async service, use an async client for the wake-up so it does not block the event loop.'
+      seenIn: '`requests` or `httpx` against 127.0.0.1. `multiprocessing.shared_memory` uses /dev/shm, which containers in a pod can share too.'
+
+  typescript:
+    before:
+      file: audit.ts
+      source: |
+        // audit.ts: the payments API records every decision
+        const AUDIT = "/var/log/audit/events.jsonl";
+
+        export async function record(event: AuditEvent): Promise<void> {
+          await appendFile(AUDIT, JSON.stringify(event) + "\n"); // the shipper container will pick it up from here
+        }
+      roles: { client: [5, 5], context: [4, 6], files: [2, 2], change: [5, 5] }
+      change:
+        - { after: 5, add: ['  await run("pkill", ["-HUP", "shipper"]); // finds no such process'] }
+    after:
+      file: audit.ts
+      source: |
+        // audit.ts: uses the two things containers in a pod can share
+        const AUDIT = join(process.env.AUDIT_DIR!, "events.jsonl"); // an emptyDir, mounted in both containers
+
+        export async function record(event: AuditEvent, path = AUDIT): Promise<void> {
+          await appendFile(path, JSON.stringify(event) + "\n");
+          try {
+            const signal = AbortSignal.timeout(200);
+            await fetch("http://127.0.0.1:9600/wake", { method: "POST", signal }); // the shipper, on the pod's loopback
+          } catch {
+            // the event is in the volume, and the shipper also polls
+          }
+        }
+      roles: { client: [8, 8], context: [4, 12], strategy: [8, 8], files: [2, 2], change: [6, 11], sandbox: [8, 8], write: [5, 5], loop: [6, 11], keep: [2, 2] }
+    again:
+      file: audit.test.ts
+      source: |
+        // audit.test.ts: an event is kept even when the shipper is down
+        test("records without a shipper", async () => {
+          const path = join(await mkdtemp(join(tmpdir(), "audit-")), "events.jsonl");
+          await record({ id: "pay_1" }, path); // nothing listens on :9600 here
+          assert.match(await readFile(path, "utf8"), /pay_1/);
+        });
+    cost:
+      before: { text: 0 of 5 events shipped, value: 0.9 }
+      after: { text: 5 of 5 events shipped, value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Ordinary code
+      note: 'Use 127.0.0.1 rather than `localhost` when the sidecar listens only on IPv4. Since Node.js 17, name lookups keep the order the resolver returns, so `localhost` can resolve to ::1 first.'
+      seenIn: '`fetch` against 127.0.0.1. `AbortSignal.timeout`. `fs/promises.appendFile`.'
+
+  rust:
+    before:
+      file: audit.rs
+      source: |
+        // audit.rs: the payments API records every decision
+        const AUDIT: &str = "/var/log/audit/events.jsonl";
+
+        pub fn record(event: &Event) -> io::Result<()> {
+            let mut line = serde_json::to_vec(event)?;
+            line.push(b'\n');
+            let mut file = OpenOptions::new().append(true).create(true).open(AUDIT)?;
+            file.write_all(&line) // the shipper container will pick it up from here
+        }
+      roles: { client: [8, 8], context: [4, 9], files: [2, 2], change: [8, 8] }
+      change:
+        - { line: 8, replace: '    file.write_all(&line)?;' }
+        - { after: 8, add: ['    Command::new("pkill").args(["-HUP", "shipper"]).status()?; // finds no such process', '    Ok(())'] }
+    after:
+      file: audit.rs
+      source: |
+        // audit.rs: uses the two things containers in a pod can share
+        pub struct Audit {
+            pub path: PathBuf, // AUDIT_DIR/events.jsonl: an emptyDir, mounted in both containers
+            pub wake: reqwest::blocking::Client, // built with a 200 ms timeout
+        }
+
+        impl Audit {
+            pub fn record(&self, event: &Event) -> io::Result<()> {
+                let mut line = serde_json::to_vec(event)?;
+                line.push(b'\n');
+                let mut file = OpenOptions::new().append(true).create(true).open(&self.path)?;
+                file.write_all(&line)?;
+                // The shipper, on the pod's loopback. On failure the event is in the volume, and the shipper also polls.
+                let _ = self.wake.post("http://127.0.0.1:9600/wake").send();
+                Ok(())
+            }
+        }
+      roles: { client: [14, 14], context: [8, 16], strategy: [14, 14], files: [3, 3], change: [13, 14], sandbox: [14, 14], write: [9, 12], loop: [13, 14], keep: [3, 3] }
+    again:
+      file: tests/audit.rs
+      source: |
+        // tests/audit.rs: an event is kept even when the shipper is down
+        #[test]
+        fn records_without_a_shipper() {
+            let dir = tempfile::tempdir().unwrap();
+            let audit = Audit { path: dir.path().join("events.jsonl"), wake: Client::new() };
+            audit.record(&Event::new("pay_1")).unwrap(); // nothing listens on :9600 here
+            assert!(fs::read_to_string(&audit.path).unwrap().contains("pay_1"));
+        }
+    cost:
+      before: { text: 0 of 5 events shipped, value: 0.9 }
+      after: { text: 5 of 5 events shipped, value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Ordinary code
+      note: '`let _ =` states that the wake-up may fail. The write keeps its `?`, because losing the event is the failure that matters. Do not call the blocking client from an async task; use the async one there.'
+      seenIn: 'Linkerd''s sidecar proxy is written in Rust and runs in the pod of the app it serves. `reqwest` against 127.0.0.1.'
+
+walk:
+  - text: The kubelet asks the runtime for a sandbox. It creates the network and IPC namespaces, and the network plugin gives the pod its IP. No container of yours has started yet.
+    nodes: [strategy]
+    edges: []
+    role: sandbox
+  - text: Both containers start and join the sandbox's namespaces. Each gets its own root filesystem and process list. The /audit volume is mounted in both, so an event written there is visible to both.
+    nodes: [context, client, files]
+    edges: [context>strategy, client>strategy, context>files, client>files]
+    role: write
+  - text: The API calls 127.0.0.1:9600. Both containers are in one network namespace, so the call reaches the shipper without leaving the pod.
+    nodes: [context, strategy, client]
+    edges: [context>strategy, client>strategy]
+    role: loop
+  - text: The API runs out of memory and is killed. The kubelet starts a new container, which joins the same sandbox. The IP is the same and /audit still has its events. The old container's own files are gone.
+    nodes: [context, strategy, files, change]
+    edges: [context>strategy, context>files]
+    role: keep
+
+checks:
+  overview:
+    question: Two containers run in the same pod. How does one call an HTTP server in the other?
+    options:
+      - text: On localhost, at the port the server listens on.
+        correct: true
+        why: Right. Both are in the pod's one network namespace, so they share its loopback, its IP and its ports.
+      - text: Through a Service, because each container has its own IP.
+        why: The pod has one IP and both containers use it. A Service is for reaching pods from elsewhere.
+      - text: Through a file in the server's root filesystem.
+        why: Each container has its own root filesystem. Files are shared only through a volume mounted in both.
+  engineer:
+    question: The API container in a two-container pod crashes and is restarted. Which of these is lost?
+    options:
+      - text: Files the API wrote outside any volume.
+        correct: true
+        why: Right. They were in the old container's own layer. The new container starts from the image again.
+      - text: The pod's IP address.
+        why: The sandbox holds the network namespace, and it did not restart.
+      - text: Files in an emptyDir volume.
+        why: An emptyDir belongs to the pod and is deleted only when the pod leaves the node.
+  deep:
+    question: What would go wrong if the first app container held the pod's network namespace, with no sandbox?
+    options:
+      - text: When it restarted, it would get a new namespace and IP, while the other containers stayed in the old one.
+        correct: true
+        why: Right. The survivors keep the old namespace alive, but the restarted container is in another. Their localhost no longer meets.
+      - text: The other containers would be killed by the kernel, because their namespace was destroyed.
+        why: A network namespace stays as long as any process is in it. The kernel kills the rest only when PID 1 of a PID namespace exits.
+      - text: Nothing. A namespace is found again by the container's name.
+        why: The kernel knows nothing of container names. A process joins a namespace through a reference to it, such as /proc/PID/ns/net.
+
+reference:
+  roles:
+    - role: Sandbox
+      example: the pause process
+      job: Created first and stopped last. Holds the network and IPC namespaces that every container joins.
+    - role: App container
+      example: payments-api
+      job: Has its own root filesystem and, by default, its own PID namespace. Restarts alone.
+    - role: Helper container
+      example: the audit shipper
+      job: Reaches the app over localhost or a shared volume. Scales, moves and is deleted together with it.
+    - role: Shared volume
+      example: emptyDir at /audit
+      job: The only way to share files. Outlives container restarts and is deleted with the pod.
+  useWhen:
+    - Put a helper in the same pod when it must use the app's localhost or files and makes no sense without it, such as a log shipper or a proxy.
+    - Use an init container for work that must finish before the app starts, such as a schema check.
+  avoidWhen:
+    - Do not put a web app and its database in one pod. They would scale, move and be deleted together.
+    - Do not keep anything you cannot lose in an emptyDir. It is deleted with the pod, for example when the node is drained.
+  tradeoffs:
+    - Sharing localhost makes helpers simple and fast, and means two containers cannot listen on the same port.
+    - Sharing the process namespace lets a debug container see the app, and exposes the app's environment and files to it, subject to Unix permissions.
+    - Each helper runs in every replica. A 60 MB sidecar on 200 pods uses 12 GB.
+  lookalikes:
+    - name: Virtual machine
+      how: Processes in a VM share files and a process list by default. Containers in a pod share neither until you ask.
+    - name: Service
+      how: A stable address in front of many pods. A pod's own IP changes whenever the pod is replaced.
+    - name: Docker Compose project
+      how: Gives each container its own network namespace on a shared network, so they reach each other by name and not over localhost.
+---
+
+## [concept] Pods: shared namespaces and the sandbox
+
+**A pod is a group of containers that share one network and one IPC namespace. A <Term id="pod-sandbox">sandbox</Term> holds those namespaces, so the pod's IP and localhost outlive any container in it.**
+
+Containers in a pod reach each other on localhost. They do not share files or a process list unless you ask. When one crashes, only that container is restarted, and it finds the same IP and the same volumes. Whatever it kept in its own filesystem is gone.
+
+<Depth level={2}>
+Three lifetimes matter. A container's own files last as long as the container. The IP, localhost and shared memory last as long as the sandbox. An <Term id="emptydir-volume">emptyDir</Term> volume lasts as long as the pod. A replaced pod starts all three again, with a new name.
+</Depth>
+
+<Depth level={3}>
+With containerd, the sandbox is held by a <Term id="pause-container">pause container</Term>. Its program installs a few signal handlers and then calls `pause()` in a loop. The kernel frees a <Term id="container-namespace">namespace</Term> when nothing refers to it any more, so something has to stay behind while your containers come and go.
+</Depth>
+
+## [problem] A pod imagined as a small machine
+
+The payments API appends every decision to `/var/log/audit/events.jsonl`. It runs alone in its pod. The file is there when someone opens a shell in the container, so the log looks safe. Everyone on the team pictures the pod as a small server that programs are installed on.
+
+<Depth level={2}>
+The file is in the container's writable layer, on top of the image. It has the lifetime of that one container. The API has restarted twice this month, and each time the file started again from nothing. Nobody was reading it.
+</Depth>
+
+<Depth level={3}>
+`kubectl exec` starts a process in the container's own namespaces, which is why the file is visible there. It says nothing about what another container in the pod would see.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** ship every audit event to the compliance store without putting shipping code in the payments API.
+
+The team adds a shipper as a second container and tells the API to signal it with `pkill -HUP shipper`. The shipper reports that `/var/log/audit` does not exist. `pkill` finds no process with that name. Then the API is killed for using too much memory, and the day's events disappear with its container.
+
+<Depth level={2}>
+Both failures come from the picture of a small server. Each container has its own mount namespace, so the same path leads to different files. Each has its own PID namespace, so the API's process list holds only the API.
+</Depth>
+
+<Depth level={3}>
+Kubernetes chooses these defaults. The runtime interface can put a container's PID namespace at pod level, and `shareProcessNamespace: true` in the pod spec does so. The pod spec has no option to give one container its own network or IPC namespace.
+</Depth>
+
+## [morph] Share on purpose
+
+Drag the slider. The imagined server comes apart into what is really there: two containers with their own files, a sandbox that both join, and a volume mounted in both. The API writes to the volume and calls the shipper on 127.0.0.1.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Both containers often run as different users. Set `securityContext.fsGroup` on the pod so both can use the volume through a shared group. Declare the shipper as a <Term id="native-sidecar-container">sidecar container</Term>, so that it starts before the API and stops after it. The API's last events then still have a reader.
+</Depth>
+
+<Depth level={3}>
+With `shareProcessNamespace: true`, the pause process becomes PID 1 for the pod and collects orphaned processes. Your app is no longer PID 1, so `kill -HUP 1` inside a container signals the pause process. Containers can also reach each other's files through `/proc/PID/root`, limited by ordinary Unix permissions.
+</Depth>
+
+## [walk] Follow the pod through a crash
+
+From an empty sandbox to an API restart. Step through it with the numbered buttons.
+
+<Depth level={3}>
+A container crash is routine and the sandbox is untouched. If the sandbox itself dies, for example after a node reboot, the kubelet creates a new one, sets up networking again and restarts every container. Init containers run again too. It is still the same pod object, and usually with a different IP.
+</Depth>
+
+## [again] The same week, with a shared volume
+
+The API writes to `/audit` and wakes the shipper over localhost. When the API is killed for memory, its replacement joins the same sandbox and appends to the same file. When the shipper restarts, the events wait in the volume. All of them reach the compliance store.
+
+<Depth level={2}>
+One gap is left. Delete the pod before the shipper has uploaded and the emptyDir goes with it. If a lost event is unacceptable, write it to durable storage in the request itself, for example in the same database transaction as the payment.
+</Depth>
+
+<Depth level={3}>
+The write reaches the page cache of the node's kernel, which survives a process crash. A node that loses power can still lose it. Calling `fsync` narrows that gap and costs latency on each payment, and it does not help when the pod is deleted.
+</Depth>
+
+## [play] Crash things and see what stays
+
+Record audit events, then crash the API, the shipper or the sandbox. After each failure, the table shows what was kept and who it belonged to. Then remove the sandbox and crash the API again.
+
+## [lens] How each language does it
+
+The code is ordinary file and HTTP code in every language. The pod shows up in two choices: where the file lives, which the pod spec decides, and what happens when the neighbour does not answer. Both matter more than the language.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Give calls to a neighbour a short timeout and treat failure as normal. Containers in a pod restart independently, so there will be moments when nothing is listening. A container that keeps crashing waits longer each time, in <Term id="crash-loop-backoff">CrashLoopBackOff</Term>.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="kubernetes-pods-and-sandbox" />
+
+### The pod spec
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: payments
+spec:
+  securityContext:
+    fsGroup: 2000            # both containers can use the volume
+  volumes:
+  - name: audit
+    emptyDir: {}
+  initContainers:
+  - name: shipper
+    image: registry.example/audit-shipper:1.4
+    restartPolicy: Always    # a sidecar: starts first, stops last
+    volumeMounts: [{ name: audit, mountPath: /audit }]
+  containers:
+  - name: api
+    image: registry.example/payments:2.7
+    env: [{ name: AUDIT_DIR, value: /audit }]
+    volumeMounts: [{ name: audit, mountPath: /audit }]
+```
+
+### Shared or not
+
+| Resource | Shared in a pod? | Lasts until |
+|---|---|---|
+| IP, ports, localhost | Yes | The sandbox is replaced |
+| System V IPC, POSIX shared memory | Yes | The sandbox is replaced |
+| Volumes | Where you mount them | The pod is deleted (emptyDir) |
+| Root filesystem | No | The container is replaced |
+| Processes | Only with shareProcessNamespace | |
+| CPU and memory limits | Set per container by default | |
