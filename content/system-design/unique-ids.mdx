@@ -1,0 +1,639 @@
+---
+title: Unique IDs without a central counter
+track: system-design
+group: Building blocks
+order: 10
+summary: A shared counter is unique and ordered but every ID costs a call. Random IDs need nobody and have no order. Time-ordered IDs pack a timestamp, a machine number and a sequence, so they are cheap and sortable, and they depend on the clock and on every machine number being different.
+intent: Pick an ID scheme by asking what makes it unique, and handle the two ways a time-ordered one breaks, a clock that goes back and a machine number used twice.
+changeRequest: Open a second region with its own orders database. Order IDs must stay unique across both.
+languages: [go, python, typescript, rust]
+glossary: [snowflake-id, machine-number, id-sequence-field, roughly-sorted, clock-skew, uuidv4, uuidv7, lease]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/replication-and-sharding]
+skills: [distributed-systems]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-unique-ids
+  scenarios:
+    - try: "Predict, press −4 ms on machine A, then Order on A."
+      notice: "A's clock shows a millisecond it already used, so the time-ordered ID is the same as the one of order 1. The random and shared IDs are fine."
+    - try: "Reset, tick the wait box, and do the same again."
+      notice: "A waits until its clock has caught up with the last ID it made. Nothing repeats and the order is right. The cost is a few milliseconds."
+    - try: "Keep the wait box on. Set B back 4 ms, then place an order on A and one on B."
+      notice: "No ID repeats, but B's new order sorts before older ones. B cannot know that its clock is behind A's."
+    - try: "Reset, start C with B's machine number, then send one order to each in the same ms."
+      notice: "B and C make the same ID. Waiting does not help, because both clocks are right."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 100, w: 100, h: 56, title: Checkout }
+      after:  { x: 8, y: 18, w: 100, h: 56, title: Checkout }
+    - id: context
+      kind: context
+      before: { x: 180, y: 18, w: 190, h: 236, title: Order service, sub: ID from the DB }
+      after:  { x: 180, y: 18, w: 130, h: 56, title: Order service, sub: makes the ID }
+    - id: counter
+      kind: concrete
+      before: { x: 200, y: 92, w: 150, h: 52, title: EU database, sub: "gives 1, 2, 3" }
+      after:  { x: 430, y: 18, w: 120, h: 52, title: EU database, sub: stores it }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 130, w: 130, h: 60, title: "" }
+      after:  { x: 180, y: 130, w: 130, h: 60, title: ID generator, sub: packs 63 bits }
+    - id: clock
+      kind: concrete
+      appears: after
+      before: { x: 8, y: 122, w: 100, h: 44, title: "" }
+      after:  { x: 8, y: 122, w: 100, h: 44, title: Clock }
+    - id: machine
+      kind: concrete
+      appears: after
+      before: { x: 8, y: 198, w: 100, h: 44, title: "" }
+      after:  { x: 8, y: 198, w: 100, h: 44, title: Machine no. }
+    - id: newnode
+      kind: concrete
+      appears: change
+      before: { x: 440, y: 100, w: 112, h: 56, title: US database, sub: "also 1, 2, 3" }
+      after:  { x: 430, y: 132, w: 120, h: 56, title: US database, sub: no clash }
+  edges:
+    - { from: client, to: context, label: order }
+    - { from: context, to: strategy }
+    - { from: clock, to: strategy, label: ms }
+    - { from: machine, to: strategy }
+    - { from: context, to: counter, label: insert }
+    - { from: context, to: newnode }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: orders.go
+      source: |
+        // orders.go
+        var regions = []string{"eu"} // each region has its own orders database
+
+        // id is GENERATED ALWAYS AS IDENTITY, so the database counts 1, 2, 3, ...
+        const insertOrder = `INSERT INTO orders (customer, total) VALUES ($1, $2) RETURNING id`
+
+        func (s *Service) Place(ctx context.Context, o NewOrder) (int64, error) {
+            var id int64
+            if err := s.db.QueryRow(ctx, insertOrder, o.Customer, o.Total).Scan(&id); err != nil {
+                return 0, err
+            }
+            return id, s.events.Publish(ctx, OrderPlaced{ID: id}) // billing files it by ID
+        }
+      roles: { counter: [4, 5], context: [7, 13] }
+      change:
+        - { line: 2, replace: 'var regions = []string{"eu", "us"} // each region has its own orders database' }
+    after:
+      file: idgen.go
+      source: |
+        // idgen.go: 41 bits of milliseconds, 10 bits of machine number, 12 bits of sequence
+        var epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+        type Generator struct {
+            mu      sync.Mutex
+            now     func() int64 // wall clock in ms, replaced in tests
+            machine int64        // 0 to 1023, unique in the whole fleet
+            last    int64
+            seq     int64
+        }
+
+        func (g *Generator) Next() int64 {
+            g.mu.Lock()
+            defer g.mu.Unlock()
+            t := g.waitFor(g.last) // the clock may have been set back
+            if t == g.last {
+                g.seq = (g.seq + 1) & 0xFFF
+                if g.seq == 0 {
+                    t = g.waitFor(g.last + 1) // all 4,096 of this ms are used
+                }
+            } else {
+                g.seq = 0
+            }
+            g.last = t
+            return (t-epoch)<<22 | g.machine<<12 | g.seq
+        }
+
+        // waitFor returns the time once the clock shows ms or later.
+        func (g *Generator) waitFor(ms int64) int64 {
+            t := g.now()
+            for t < ms {
+                time.Sleep(time.Duration(ms-t) * time.Millisecond)
+                t = g.now()
+            }
+            return t
+        }
+
+        func (s *Service) Place(ctx context.Context, o NewOrder) (int64, error) {
+            id := s.ids.Next()
+            if _, err := s.db.Exec(ctx, insertOrder, id, o.Customer, o.Total); err != nil {
+                return 0, err
+            }
+            return id, s.events.Publish(ctx, OrderPlaced{ID: id})
+        }
+      roles: { strategy: [4, 10], clock: [27, 36], machine: [7, 7], sequence: [16, 23], pack: [24, 25], context: [38, 44], counter: [40, 40], newnode: [40, 40] }
+    again:
+      file: idgen_test.go
+      source: |
+        // idgen_test.go: the clock is corrected 5 ms back in the middle of a busy second
+        func TestClockStepBackRepeatsNothing(t *testing.T) {
+            g := NewGenerator(7)
+            real, offset := g.now, int64(0)
+            g.now = func() int64 { return real() + offset }
+            seen := map[int64]bool{}
+            var prev int64
+            for i := range 10_000 {
+                if i == 5_000 {
+                    offset = -5
+                }
+                id := g.Next()
+                if seen[id] || id <= prev {
+                    t.Fatalf("ID %d after %d", id, prev)
+                }
+                seen[id], prev = true, id
+            }
+        }
+    cost:
+      before: { text: "two regions · the same IDs in both", value: 1 }
+      after: { text: "unique in every region · no extra call", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`bwmarrin/snowflake` uses this layout and lets you change the epoch and the bit split. It measures time with Go''s monotonic clock from the moment the node is created, so a wall clock correction while it runs does not reach it. `google/uuid` has `NewV7` when 128 bits are fine.'
+      seenIn: '`bwmarrin/snowflake`. `uuid.NewV7` in `google/uuid`. `sync.Mutex` around the last time and the sequence.'
+
+  python:
+    before:
+      file: orders.py
+      source: |
+        # orders.py
+        REGIONS = ["eu"]  # each region has its own orders database
+
+        # id is GENERATED ALWAYS AS IDENTITY, so the database counts 1, 2, 3, ...
+        INSERT_ORDER = "INSERT INTO orders (customer, total) VALUES (%s, %s) RETURNING id"
+
+        def place(conn: psycopg.Connection, events: Events, order: NewOrder) -> int:
+            order_id = conn.execute(INSERT_ORDER, (order.customer, order.total)).fetchone()[0]
+            conn.commit()
+            events.publish(OrderPlaced(order_id))  # billing files it by ID
+            return order_id
+      roles: { counter: [4, 5], context: [7, 11] }
+      change:
+        - { line: 2, replace: 'REGIONS = ["eu", "us"]  # each region has its own orders database' }
+    after:
+      file: idgen.py
+      source: |
+        # idgen.py: 41 bits of milliseconds, 10 bits of machine number, 12 bits of sequence
+        EPOCH = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+
+        def wall_ms() -> int:
+            return time.time_ns() // 1_000_000
+
+        class IdGenerator:
+            def __init__(self, machine: int, now: Callable[[], int] = wall_ms) -> None:
+                if not 0 <= machine < 1024:
+                    raise ValueError(f"machine number {machine} is not in 0..1023")
+                self._machine, self._now = machine, now
+                self._last, self._seq = 0, 0
+                self._lock = threading.Lock()
+
+            def next(self) -> int:
+                with self._lock:
+                    t = self._wait_for(self._last)  # the clock may have been set back
+                    if t == self._last:
+                        self._seq = (self._seq + 1) & 0xFFF
+                        if self._seq == 0:
+                            t = self._wait_for(self._last + 1)  # all 4,096 of this ms are used
+                    else:
+                        self._seq = 0
+                    self._last = t
+                    return (t - EPOCH) << 22 | self._machine << 12 | self._seq
+
+            def _wait_for(self, ms: int) -> int:
+                while (t := self._now()) < ms:
+                    time.sleep((ms - t) / 1000)
+                return t
+
+        def place(conn: psycopg.Connection, events: Events, ids: IdGenerator, order: NewOrder) -> int:
+            order_id = ids.next()
+            conn.execute(INSERT_ORDER, (order_id, order.customer, order.total))
+            conn.commit()
+            events.publish(OrderPlaced(order_id))
+            return order_id
+      roles: { strategy: [7, 13], clock: [27, 30], machine: [9, 11], sequence: [18, 23], pack: [24, 25], context: [32, 37], counter: [34, 34], newnode: [34, 34] }
+    again:
+      file: test_idgen.py
+      source: |
+        # test_idgen.py: the clock is corrected 5 ms back in the middle of a busy second
+        def test_clock_step_back_repeats_nothing():
+            offset = 0
+            ids = IdGenerator(machine=7, now=lambda: wall_ms() + offset)
+            made = []
+            for i in range(10_000):
+                if i == 5_000:
+                    offset = -5
+                made.append(ids.next())
+            assert len(set(made)) == 10_000
+            assert made == sorted(made)
+    cost:
+      before: { text: "two regions · the same IDs in both", value: 1 }
+      after: { text: "unique in every region · no extra call", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Library
+      note: '`uuid.uuid7()` is in the standard library from Python 3.14 and keeps IDs increasing within a millisecond with a counter. A packed 64-bit ID is a short class like this one. Every worker process needs its own machine number, because processes do not share the lock or the sequence.'
+      seenIn: '`uuid.uuid4`. `uuid.uuid7` (3.14). `time.time_ns` for the wall clock and `time.monotonic_ns` for durations.'
+
+  typescript:
+    before:
+      file: orders.ts
+      source: |
+        // orders.ts
+        export const regions = ["eu"]; // each region has its own orders database
+
+        // id is GENERATED ALWAYS AS IDENTITY, so the database counts 1, 2, 3, ...
+        const INSERT_ORDER = "INSERT INTO orders (customer, total) VALUES ($1, $2) RETURNING id";
+
+        export async function place(db: Pool, events: Events, order: NewOrder): Promise<string> {
+          const { rows } = await db.query<{ id: string }>(INSERT_ORDER, [order.customer, order.total]);
+          await events.publish({ type: "order-placed", id: rows[0].id }); // billing files it by ID
+          return rows[0].id;
+        }
+      roles: { counter: [4, 5], context: [7, 11] }
+      change:
+        - { line: 2, replace: 'export const regions = ["eu", "us"]; // each region has its own orders database' }
+    after:
+      file: idgen.ts
+      source: |
+        // idgen.ts: 41 bits of milliseconds, 10 bits of machine number, 12 bits of sequence
+        const EPOCH = Date.UTC(2026, 0, 1);
+
+        export class IdGenerator {
+          private last = 0;
+          private seq = 0;
+
+          constructor(private machine: number, private now: () => number = Date.now) {
+            if (!Number.isInteger(machine) || machine < 0 || machine > 1023) {
+              throw new RangeError(`machine number ${machine} is not in 0..1023`);
+            }
+          }
+
+          next(): bigint {
+            let t = Math.max(this.now(), this.last); // set back? stay on the last time used
+            if (t === this.last) {
+              this.seq = (this.seq + 1) & 0xfff;
+              if (this.seq === 0) t += 1; // all 4,096 of this ms are used: take the next one
+            } else {
+              this.seq = 0;
+            }
+            this.last = t;
+            return (BigInt(t - EPOCH) << 22n) | (BigInt(this.machine) << 12n) | BigInt(this.seq);
+          }
+        }
+
+        export async function place(db: Pool, events: Events, ids: IdGenerator, order: NewOrder): Promise<string> {
+          const id = ids.next().toString(); // a string in JSON: it does not fit in a number
+          await db.query(INSERT_ORDER, [id, order.customer, order.total]);
+          await events.publish({ type: "order-placed", id });
+          return id;
+        }
+      roles: { strategy: [4, 6], clock: [15, 15], machine: [8, 12], sequence: [16, 21], pack: [22, 23], context: [27, 32], counter: [29, 29], newnode: [29, 29] }
+    again:
+      file: idgen.test.ts
+      source: |
+        // idgen.test.ts: the clock is corrected 5 ms back in the middle of a busy second
+        test("a clock step back repeats nothing", () => {
+          let offset = 0;
+          const ids = new IdGenerator(7, () => Date.now() + offset);
+          const seen = new Set<bigint>();
+          let prev = 0n;
+          for (let i = 0; i < 10_000; i++) {
+            if (i === 5_000) offset = -5;
+            const id = ids.next();
+            assert.ok(!seen.has(id) && id > prev);
+            seen.add(id);
+            prev = id;
+          }
+        });
+    cost:
+      before: { text: "two regions · the same IDs in both", value: 1 }
+      after: { text: "unique in every region · no extra call", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'A JavaScript `number` is exact only up to 2^53, and this ID passes that about 25 days after its epoch. Build it as a `bigint` and send it as a string. `Date.now()` is a wall clock and can go back. The generator never sleeps, because that would stop the event loop.'
+      seenIn: '`crypto.randomUUID()` for a random UUID. `v7` from the `uuid` package. `Number.MAX_SAFE_INTEGER`. `BigInt`.'
+
+  rust:
+    before:
+      file: orders.rs
+      source: |
+        // orders.rs
+        pub const REGIONS: &[&str] = &["eu"]; // each region has its own orders database
+
+        // id is GENERATED ALWAYS AS IDENTITY, so the database counts 1, 2, 3, ...
+        const INSERT_ORDER: &str = "INSERT INTO orders (customer, total) VALUES ($1, $2) RETURNING id";
+
+        pub async fn place(db: &PgPool, events: &Events, order: &NewOrder) -> anyhow::Result<i64> {
+            let id: i64 = sqlx::query_scalar(INSERT_ORDER)
+                .bind(&order.customer).bind(order.total)
+                .fetch_one(db).await?;
+            events.publish(OrderPlaced { id }).await?; // billing files it by ID
+            Ok(id)
+        }
+      roles: { counter: [4, 5], context: [7, 13] }
+      change:
+        - { line: 2, replace: 'pub const REGIONS: &[&str] = &["eu", "us"]; // each region has its own orders database' }
+    after:
+      file: idgen.rs
+      source: |
+        // idgen.rs: 41 bits of milliseconds, 10 bits of machine number, 12 bits of sequence
+        const EPOCH_MS: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+
+        pub struct IdGenerator {
+            now: Box<dyn Fn() -> i64 + Send + Sync>, // wall clock in ms, replaced in tests
+            machine: i64,                            // 0 to 1023, unique in the whole fleet
+            state: Mutex<(i64, i64)>,                // last time used, sequence
+        }
+
+        impl IdGenerator {
+            pub fn next(&self) -> i64 {
+                let mut state = self.state.lock().unwrap();
+                let (last, mut seq) = *state;
+                let mut t = self.wait_for(last); // the clock may have been set back
+                if t == last {
+                    seq = (seq + 1) & 0xFFF;
+                    if seq == 0 {
+                        t = self.wait_for(last + 1); // all 4,096 of this ms are used
+                    }
+                } else {
+                    seq = 0;
+                }
+                *state = (t, seq);
+                (t - EPOCH_MS) << 22 | self.machine << 12 | seq
+            }
+
+            /// Returns the time once the clock shows `ms` or later.
+            fn wait_for(&self, ms: i64) -> i64 {
+                loop {
+                    let t = (self.now)();
+                    if t >= ms {
+                        return t;
+                    }
+                    thread::sleep(Duration::from_millis((ms - t) as u64));
+                }
+            }
+        }
+
+        pub async fn place(db: &PgPool, events: &Events, ids: &IdGenerator, order: &NewOrder) -> anyhow::Result<i64> {
+            let id = ids.next();
+            sqlx::query(INSERT_ORDER).bind(id).bind(&order.customer).bind(order.total).execute(db).await?;
+            events.publish(OrderPlaced { id }).await?;
+            Ok(id)
+        }
+      roles: { strategy: [4, 8], clock: [27, 36], machine: [6, 6], sequence: [15, 22], pack: [23, 24], context: [39, 44], counter: [41, 41], newnode: [41, 41] }
+    again:
+      file: idgen_test.rs
+      source: |
+        // idgen_test.rs: the clock is corrected 5 ms back in the middle of a busy second
+        #[test]
+        fn clock_step_back_repeats_nothing() {
+            let offset = Arc::new(AtomicI64::new(0));
+            let shift = Arc::clone(&offset);
+            let ids = IdGenerator::new(7, move || wall_ms() + shift.load(Ordering::Relaxed));
+            let mut made = Vec::new();
+            for i in 0..10_000 {
+                if i == 5_000 {
+                    offset.store(-5, Ordering::Relaxed);
+                }
+                made.push(ids.next());
+            }
+            assert!(made.windows(2).all(|w| w[0] < w[1])); // rising, so none repeats
+        }
+    cost:
+      before: { text: "two regions · the same IDs in both", value: 1 }
+      after: { text: "unique in every region · no extra call", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Library
+      note: 'The `uuid` crate has `Uuid::now_v7()` behind its `v7` feature, and IDs made that way in one process are ordered by creation. For 64-bit IDs a small struct is enough. The short sleep here blocks a tokio worker for a few milliseconds; refuse with an error if the step back is large.'
+      seenIn: '`uuid::Uuid::now_v7`. `SystemTime` for the wall clock and `Instant` for durations. `std::sync::Mutex` around the state.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: An order arrives in one region. The service asks the generator in its own process for an ID. No other machine is involved.
+    nodes: [client, context, strategy]
+    edges: [client>context, context>strategy]
+    role: strategy
+  - text:
+      go: The generator reads the clock. If it shows less than the last time used, someone set it back, and the generator waits until it has caught up.
+      python: The generator reads the clock. If it shows less than the last time used, someone set it back, and the generator waits until it has caught up.
+      typescript: The generator reads the clock. If it shows less than the last time used, someone set it back, and the generator stays on the last time until the clock catches up.
+      rust: The generator reads the clock. If it shows less than the last time used, someone set it back, and the generator waits until it has caught up.
+    nodes: [clock, strategy]
+    edges: [clock>strategy]
+    role: clock
+  - text: A second ID in the same millisecond takes the next sequence number. In a new millisecond the sequence starts at 0 again. After 4,096 IDs the generator moves on to the next millisecond.
+    nodes: [strategy]
+    edges: []
+    role: sequence
+  - text: It packs the time, the machine number and the sequence into one integer. The time is on the left, so a later ID is a larger number.
+    nodes: [clock, machine, strategy]
+    edges: [clock>strategy, machine>strategy]
+    role: pack
+  - text: The service inserts the row with that ID. The other region has other machine numbers, so its IDs differ even in the same millisecond.
+    nodes: [context, counter, newnode]
+    edges: [context>counter, context>newnode]
+    role: context
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: Two regions each have a database that numbers its own orders 1, 2, 3. What goes wrong?
+    options:
+      - text: Both hand out the same IDs, so an ID no longer names one order.
+        correct: true
+        why: Right. Each counter is unique only inside its own database. Anything that collects orders from both will mix them up.
+      - text: Nothing, because each database guarantees that its IDs are unique.
+        why: It does, for its own table. It knows nothing about the other database.
+      - text: The IDs are unique but slower to make.
+        why: They are as fast as before. The problem is that the same numbers appear twice.
+  engineer:
+    question: A machine makes time-ordered IDs. Its clock is corrected 5 ms back. What must the generator do?
+    options:
+      - text: Not use the earlier times. Wait, refuse, or stay on the last time used and keep counting.
+        correct: true
+        why: Right. Those milliseconds were already used with sequence numbers from 0. Using them again can repeat IDs.
+      - text: Continue with the corrected time, since it is more accurate.
+        why: More accurate and already used. The same time, machine and sequence give the same ID.
+      - text: Take a new machine number for each correction.
+        why: It would be unique, but numbers are few and must be handed out centrally. Waiting a few milliseconds is simpler.
+  deep:
+    question: Order X has a smaller time-ordered ID than order Y, and they come from different machines. What do you know?
+    options:
+      - text: X was probably placed first, unless the times are closer than the clocks' disagreement.
+        correct: true
+        why: Right. The ID compares two clocks. When the gap is smaller than the skew, the comparison says nothing.
+      - text: X was placed first.
+        why: Only if both clocks agree. A slow clock on X's machine gives the same picture.
+      - text: Nothing at all.
+        why: If the gap is well above the clock skew, the order is reliable. Rough order is what these IDs are for.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Timestamp
+      example: 41 bits of milliseconds since an epoch you choose
+      job: Makes IDs sort by time. 41 bits last about 69 years from the epoch, so choose a recent one.
+    - role: Machine number
+      example: 10 bits, for up to 1,024 generators
+      job: Keeps two machines apart in the same millisecond. Two generators must never have the same number at once.
+    - role: Sequence
+      example: 12 bits, for 4,096 IDs per millisecond on one machine
+      job: Keeps two IDs apart on the same machine in the same millisecond.
+    - role: Number assignment
+      example: a region number plus a StatefulSet pod's ordinal, or a lease in a coordination service
+      job: Hands out machine numbers. It is the one central step, and it happens at start, not for every ID.
+  useWhen:
+    - Several machines or regions create rows and the IDs must not clash.
+    - You want 64-bit keys that sort by time and need no call to make.
+    - A client or a service needs the ID before the row is stored.
+  avoidWhen:
+    - There is one database. Its identity column is simpler and needs no clock.
+    - The ID must be hard to guess, as in a password reset link. Use a random token.
+    - You need the exact order of events. Use one log or a version number.
+  tradeoffs:
+    - A shared counter gives small numbers in order, costs a call per ID, and stops all inserts when it is down.
+    - A random UUID needs nothing from anyone, takes 128 bits, and says nothing about time.
+    - UUIDv7 puts the time first and uses random bits where Snowflake uses a machine number. It takes 128 bits and needs no number assignment.
+    - Time-ordered IDs tell anyone who sees them when the row was made.
+  lookalikes:
+    - name: Counters with a step
+      how: Two databases count 1, 3, 5 and 2, 4, 6. MySQL supports this with auto_increment_increment and auto_increment_offset. Adding a database means changing the step.
+    - name: Handing out blocks
+      how: Each machine takes a block of 1,000 numbers from a central counter and uses them up. Few calls, but the IDs are not in time order.
+    - name: Logical clocks
+      how: Counters that follow messages between machines. They give an order that respects cause and effect, which clock time cannot.
+---
+
+## [concept] Unique IDs without a central counter
+
+**An ID is unique because it contains something no other machine has, and each scheme gets that something from a different place.**
+
+A shared counter gets it by asking one server for every ID. A random ID gets it from chance. A <Term id="snowflake-id">Snowflake ID</Term> gets it from three parts: the time, a <Term id="machine-number">machine number</Term> and a <Term id="id-sequence-field">sequence</Term>. The last kind needs no call and sorts by time, so it suits rows made on many machines.
+
+<Depth level={2}>
+The question to ask of any scheme is what it relies on. The shared counter relies on a server being up and near. The random ID relies on enough random bits. The time-ordered ID relies on two things you must look after: the clock must not repeat a moment, and no two machines may have the same number.
+</Depth>
+
+<Depth level={3}>
+A common layout is 41 bits of milliseconds, 10 of machine number and 12 of sequence, which fills 63 bits and leaves the sign bit at 0. 2^41 milliseconds is about 69.7 years. The split is a choice. More sequence bits allow larger bursts, more machine bits allow more generators, and both are taken from the lifetime.
+</Depth>
+
+## [problem] One database counts the orders
+
+An order service runs in one region. The database numbers each order with an identity column, and the number is the order ID everywhere: in events, on invoices, in support tickets. It is unique, short and increasing. Nobody had to think about it.
+
+<Depth level={2}>
+The counter has one more property that is easy to miss. All inserts already go to that database, so asking it for a number costs nothing extra. That stops being true once orders are stored in more than one place.
+</Depth>
+
+<Depth level={3}>
+Even one database does not promise numbers without gaps. PostgreSQL does not give a sequence value back when a transaction is rolled back, so other inserts are not held up. If invoices need numbers without gaps, use something other than an ID for that.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** open a second region with its own orders database. Order IDs must stay unique across both.
+
+The marked line adds the region. The new database starts counting at 1. Both regions work, and all tests pass, because every test runs in one region. Then billing, which gets events from both, receives two different orders with ID 1. It treats the second as a repeat of the first and drops it, or charges the wrong customer.
+
+<Depth level={2}>
+Asking the first region's database for every number would fix it. Each order from the second region would then wait for a round trip between regions, and no order could be placed there while the link is down. The second region was opened to avoid exactly that.
+</Depth>
+
+<Depth level={3}>
+Two counters with a step, odd numbers here and even numbers there, are also unique. The numbers no longer say anything about time across the two, since the busier region counts faster. A third region needs a new step in both existing databases first.
+</Depth>
+
+## [morph] Make the ID where the order is made
+
+Drag the slider. The counting moves out of the database and into the service. A generator reads the local clock, adds its own machine number and a sequence, and packs them into one integer. The databases only store it, so the `id` column becomes a plain `bigint` primary key and no longer an identity column.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Assign the machine number when the process starts. In Kubernetes, a StatefulSet pod has a stable ordinal, 0, 1, 2 and so on, unique in its set. Combine it with a region number, since each region has its own set that starts at 0. Another way is a <Term id="lease">lease</Term> on a number in a coordination service. A process that loses its lease must stop making IDs.
+</Depth>
+
+<Depth level={3}>
+If 128 bits are acceptable, <Term id="uuidv7">UUIDv7</Term> removes the assignment problem. It has 48 bits of Unix milliseconds and 74 further bits that are random by default, so machines differ by chance and not by number. RFC 9562 lets a generator use some of them as a counter, to keep IDs increasing within one millisecond. PostgreSQL 18 can make them with `uuidv7()`.
+</Depth>
+
+## [walk] Follow one ID
+
+One ID from request to row. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">The mutex covers the clock reading, the sequence and the wait. If the read were outside, two goroutines could read the same time and then update the state in the wrong order.</Lang>
+<Lang only="python">The lock is needed even with the GIL, because a thread switch can happen between reading the sequence and storing it. `time.sleep` holds up the other threads that want an ID, which is what we want here.</Lang>
+<Lang only="typescript">`next()` has no `await`, so no other callback can run in the middle and no lock is needed. When a burst uses up a millisecond, it takes the next one before the clock gets there. The clock catches up as soon as the burst is over.</Lang>
+<Lang only="rust">The state is a tuple inside the `Mutex`, so it cannot be touched without the lock. In Rust, `<<` binds tighter than `|`, so the packing line needs no more parentheses.</Lang>
+</Depth>
+
+## [again] The same request, and a clock correction
+
+A third region is one more region number. Nothing in the existing two changes. The test above covers the other thing that will happen sooner or later: time synchronisation sets a clock back by 5 ms in the middle of a busy second. The generator makes 10,000 IDs through it, all different and all increasing.
+
+<Depth level={2}>
+Set a limit on the waiting. A few milliseconds go unnoticed. If the clock is seconds behind the last ID, return an error, take the machine out of service and raise an alert. A generator that waits for an hour looks like a hang.
+</Depth>
+
+<Depth level={3}>
+The last time used is only in memory, so a restart forgets it. If the clock was set back while the process was down, a new process with the same machine number can repeat IDs. Save the last time now and then and wait past it at start, or give the restarted process a new number. A primary key constraint in the database turns whatever is left into an error and not into a mixed-up order.
+</Depth>
+
+## [play] Break four ID schemes
+
+Three servers take orders, and each order gets an ID from all four schemes at once. Set clocks back, send a burst, or start a server with the wrong number. The table counts repeated IDs and IDs that sort too early.
+
+## [lens] How each language does it
+
+The arithmetic is the same everywhere. What differs is how the state is protected, which clock you get, and whether the language's integers can hold the result.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+The integer matters even if your service is not written in JavaScript. A browser that parses a 63-bit ID from JSON as a number will round it. Send such IDs as strings in every public API.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-unique-ids" />
+
+### Four schemes side by side
+
+| Scheme | Unique because | Order | Breaks when |
+|---|---|---|---|
+| Shared counter | One server hands out each number | Exact, in the order it was asked | The server is down or far away |
+| Random (<Term id="uuidv4">UUIDv4</Term>) | 122 random bits | None | The random source is poor, or you cut the ID short |
+| Time + machine + sequence | The three parts together | <Term id="roughly-sorted">Roughly sorted</Term> | A clock goes back, or a machine number is used twice |
+| Time + random (UUIDv7) | Random bits within each millisecond | Roughly sorted | Clocks disagree: the order suffers, uniqueness does not |
+
+"Roughly" has a size. Two IDs from different machines are in the right order if they are further apart in time than the <Term id="clock-skew">clock skew</Term> between those machines.
