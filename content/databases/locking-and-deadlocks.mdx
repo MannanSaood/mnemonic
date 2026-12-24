@@ -1,0 +1,627 @@
+---
+title: "Locks, 2PL and deadlocks"
+track: databases
+group: Transactions
+order: 22
+summary: "An UPDATE locks its row until the transaction ends. Two transactions that update the same rows in opposite order wait for each other, so the database rolls one back. Update rows in one fixed order to prevent it, and retry the transaction when it happens anyway."
+intent: "Write transactions that change several rows without deadlocks, and recover from the ones you did not foresee."
+changeRequest: "Let customers order up to 20 different products at once."
+languages: [go, python, typescript, rust]
+glossary: [db-row-lock, two-phase-locking, deadlock, deadlock-victim, deadlock-timeout, wait-for-graph, lock-ordering, serialization-failure, jitter]
+
+prerequisites: [databases/isolation-levels-and-anomalies]
+skills: [transactions, concurrency]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-locking-and-deadlocks
+  scenarios:
+    - try: "Predict, then press Next statement on checkout 1, on 2, on 1 and on 2 again."
+      notice: "Each has one row and waits for the other's. No button can end it. After one second the database rolls one checkout back, and that customer sees an error."
+    - try: "Choose Three and run in turns."
+      notice: "No two carts name the same two products, and still 1 waits for 2, 2 for 3 and 3 for 1. You cannot find this by comparing two carts."
+    - try: "Set Run it again and repeat."
+      notice: "Every order is placed. It takes more than a second, because the database looks for a deadlock only after a wait of that length."
+    - try: "Set Sorted by name and try to make it deadlock by hand."
+      notice: "Checkouts still wait, but always for one that can go on. All orders are done in well under a tenth of a second."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: customers, sub: two carts }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: customers, sub: two carts }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: stock table, sub: "rows locked until commit" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: place order, sub: sorts the lines }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: lowest id, sub: everyone's first }
+    - id: one
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "checkout 1", sub: "has the lamp, waits for the desk" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: checkout 1, sub: gets both rows }
+    - id: two
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "checkout 2", sub: "has the desk, waits for the lamp" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: checkout 2, sub: waits, has none }
+  edges:
+    - { from: client, to: context, label: order }
+    - { from: context, to: strategy, label: lock }
+    - { from: strategy, to: one }
+    - { from: strategy, to: two }
+
+code:
+  go:
+    before:
+      file: checkout.go
+      source: |
+        // checkout.go: take the products of an order from stock
+        const maxLines = 1 // different products per order
+
+        func (s *Store) Place(ctx context.Context, lines []Line) error {
+            if len(lines) > maxLines {
+                return ErrTooManyLines
+            }
+            return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+                for _, l := range lines {
+                    tag, err := tx.Exec(ctx, `UPDATE stock SET quantity = quantity - $2
+                        WHERE product_id = $1 AND quantity >= $2`, l.ProductID, l.Quantity)
+                    if err != nil {
+                        return err
+                    }
+                    if tag.RowsAffected() == 0 {
+                        return ErrSoldOut
+                    }
+                }
+                return insertOrder(ctx, tx, lines)
+            })
+        }
+      roles: { client: [4, 4], context: [8, 20], one: [9, 11], two: [9, 11] }
+      change:
+        - { line: 2, replace: "const maxLines = 20 // different products per order" }
+    after:
+      file: checkout.go
+      source: |
+        // checkout.go: take the products of an order from stock, always in the same order
+        func (s *Store) Place(ctx context.Context, lines []Line) error {
+            byID := func(a, b Line) int { return cmp.Compare(a.ProductID, b.ProductID) }
+            lines = slices.SortedFunc(slices.Values(lines), byID)
+
+            return s.inTx(ctx, func(tx pgx.Tx) error {
+                for _, l := range lines {
+                    tag, err := tx.Exec(ctx, `UPDATE stock SET quantity = quantity - $2
+                        WHERE product_id = $1 AND quantity >= $2`, l.ProductID, l.Quantity)
+                    if err != nil {
+                        return err
+                    }
+                    if tag.RowsAffected() == 0 {
+                        return ErrSoldOut
+                    }
+                }
+                return insertOrder(ctx, tx, lines)
+            })
+        }
+
+        // inTx runs fn in a transaction, and again if the database chose it as deadlock victim.
+        func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
+            for attempt := 1; ; attempt++ {
+                err := pgx.BeginFunc(ctx, s.db, fn)
+                var pgErr *pgconn.PgError
+                if !errors.As(err, &pgErr) || pgErr.Code != "40P01" || attempt == 3 {
+                    return err
+                }
+                time.Sleep(rand.N(50 * time.Millisecond))
+            }
+        }
+      roles: { client: [2, 2], strategy: [3, 4], sort: [3, 4], context: [3, 18], lock: [7, 9], one: [7, 9], two: [7, 9], commit: [17, 18], retry: [24, 29] }
+    again:
+      file: restock.go
+      source: |
+        // restock.go: a delivery changes hundreds of rows, so lock them in the same order first
+        func (s *Store) Restock(ctx context.Context, ids, counts []int64) error {
+            return s.inTx(ctx, func(tx pgx.Tx) error {
+                if _, err := tx.Exec(ctx, `SELECT 1 FROM stock WHERE product_id = ANY($1)
+                    ORDER BY product_id FOR UPDATE`, ids); err != nil {
+                    return err
+                }
+                _, err := tx.Exec(ctx, `UPDATE stock s SET quantity = s.quantity + d.count
+                    FROM unnest($1::bigint[], $2::bigint[]) AS d(product_id, count)
+                    WHERE s.product_id = d.product_id`, ids, counts)
+                return err
+            })
+        }
+    cost:
+      before: { text: "deadlocks in every busy hour, orders lost", value: 0.85 }
+      after: { text: "short waits, no order lost", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Every transaction with several rows"
+      note: "`pgx.BeginFunc` commits when the function returns nil and rolls back otherwise, so each attempt gets a fresh transaction. The function must be safe to run twice: no emails, and no changes to variables outside it. `slices.SortedFunc` returns a new slice and leaves the caller's cart as it was."
+      seenIn: "`pgconn.PgError.Code`, `pgx.BeginFunc`, and `pgerrcode.DeadlockDetected` from the `pgerrcode` package."
+
+  python:
+    before:
+      file: checkout.py
+      source: |
+        # checkout.py: take the products of an order from stock
+        MAX_LINES = 1  # different products per order
+
+        TAKE = """
+            UPDATE stock SET quantity = quantity - %(quantity)s
+            WHERE product_id = %(product_id)s AND quantity >= %(quantity)s
+        """
+
+        def place(conn: psycopg.Connection, lines: list[Line]) -> None:
+            if len(lines) > MAX_LINES:
+                raise TooManyLines(len(lines))
+            with conn.transaction():
+                for line in lines:
+                    if conn.execute(TAKE, asdict(line)).rowcount == 0:
+                        raise SoldOut(line.product_id)
+                insert_order(conn, lines)
+      roles: { one: [5, 6], two: [5, 6], client: [9, 9], context: [12, 16] }
+      change:
+        - { line: 2, replace: "MAX_LINES = 20  # different products per order" }
+    after:
+      file: checkout.py
+      source: |
+        # checkout.py: take the products of an order from stock, always in the same order
+        TAKE = """
+            UPDATE stock SET quantity = quantity - %(quantity)s
+            WHERE product_id = %(product_id)s AND quantity >= %(quantity)s
+        """
+
+        def place(conn: psycopg.Connection, lines: list[Line]) -> None:
+            lines = sorted(lines, key=attrgetter("product_id"))
+
+            def work() -> None:
+                for line in lines:
+                    if conn.execute(TAKE, asdict(line)).rowcount == 0:
+                        raise SoldOut(line.product_id)
+                insert_order(conn, lines)
+
+            in_tx(conn, work)
+
+        def in_tx[T](conn: psycopg.Connection, work: Callable[[], T], tries: int = 3) -> T:
+            """Run work in a transaction, and again if it was chosen as deadlock victim."""
+            for attempt in itertools.count(1):
+                try:
+                    with conn.transaction():
+                        return work()
+                except psycopg.errors.DeadlockDetected:
+                    if attempt == tries:
+                        raise
+                    time.sleep(random.uniform(0, 0.05))
+      roles: { one: [3, 4], two: [3, 4], client: [7, 7], strategy: [8, 8], sort: [8, 8], context: [8, 14], lock: [11, 12], commit: [14, 14], retry: [21, 27] }
+    again:
+      file: restock.py
+      source: |
+        # restock.py: a delivery changes hundreds of rows, so lock them in the same order first
+        def restock(conn: psycopg.Connection, delivery: dict[int, int]) -> None:
+            ids, counts = list(delivery), list(delivery.values())
+
+            def work() -> None:
+                conn.execute(
+                    "SELECT 1 FROM stock WHERE product_id = ANY(%s) ORDER BY product_id FOR UPDATE",
+                    (ids,),
+                )
+                conn.execute(
+                    """
+                    UPDATE stock s SET quantity = s.quantity + d.count
+                    FROM unnest(%s::bigint[], %s::bigint[]) AS d(product_id, count)
+                    WHERE s.product_id = d.product_id
+                    """,
+                    (ids, counts),
+                )
+
+            in_tx(conn, work)
+    cost:
+      before: { text: "deadlocks in every busy hour, orders lost", value: 0.85 }
+      after: { text: "short waits, no order lost", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Every transaction with several rows"
+      note: "psycopg has an exception class for each SQLSTATE, so you can catch `DeadlockDetected` by name. Put the `try` outside `with conn.transaction()`. Inside it, the transaction is already broken, and every further statement fails until it is rolled back. If `place` is called within an outer transaction, the retry must happen there."
+      seenIn: "`psycopg.errors.DeadlockDetected`, and `select_for_update()` with `order_by` in Django."
+
+  typescript:
+    before:
+      file: checkout.ts
+      source: |
+        // checkout.ts: take the products of an order from stock
+        const MAX_LINES = 1; // different products per order
+
+        const TAKE = `UPDATE stock SET quantity = quantity - $2
+          WHERE product_id = $1 AND quantity >= $2`;
+
+        export async function place(pool: Pool, lines: Line[]): Promise<void> {
+          if (lines.length > MAX_LINES) throw new TooManyLines(lines.length);
+          await transaction(pool, async (tx) => {
+            for (const line of lines) {
+              const { rowCount } = await tx.query(TAKE, [line.productId, line.quantity]);
+              if (rowCount === 0) throw new SoldOut(line.productId);
+            }
+            await insertOrder(tx, lines);
+          });
+        }
+      roles: { one: [4, 5], two: [4, 5], client: [7, 7], context: [9, 15] }
+      change:
+        - { line: 2, replace: "const MAX_LINES = 20; // different products per order" }
+    after:
+      file: checkout.ts
+      source: |
+        // checkout.ts: take the products of an order from stock, always in the same order
+        const TAKE = `UPDATE stock SET quantity = quantity - $2
+          WHERE product_id = $1 AND quantity >= $2`;
+
+        export async function place(pool: Pool, cart: Line[]): Promise<void> {
+          const lines = cart.toSorted((a, b) => a.productId - b.productId);
+          await inTx(pool, async (tx) => {
+            for (const line of lines) {
+              const { rowCount } = await tx.query(TAKE, [line.productId, line.quantity]);
+              if (rowCount === 0) throw new SoldOut(line.productId);
+            }
+            await insertOrder(tx, lines);
+          });
+        }
+
+        /** Run work in a transaction, and again if it was chosen as deadlock victim. */
+        export async function inTx<T>(pool: Pool, work: (tx: PoolClient) => Promise<T>): Promise<T> {
+          for (let attempt = 1; ; attempt++) {
+            try {
+              return await transaction(pool, work);
+            } catch (err) {
+              if ((err as { code?: string }).code !== "40P01" || attempt === 3) throw err;
+              await setTimeout(Math.random() * 50); // from node:timers/promises
+            }
+          }
+        }
+      roles: { one: [2, 3], two: [2, 3], client: [5, 5], strategy: [6, 6], sort: [6, 6], context: [6, 13], lock: [8, 9], commit: [12, 13], retry: [19, 24] }
+    again:
+      file: restock.ts
+      source: |
+        // restock.ts: a delivery changes hundreds of rows, so lock them in the same order first
+        export async function restock(pool: Pool, ids: number[], counts: number[]): Promise<void> {
+          await inTx(pool, async (tx) => {
+            await tx.query(
+              `SELECT 1 FROM stock WHERE product_id = ANY($1::bigint[])
+               ORDER BY product_id FOR UPDATE`,
+              [ids],
+            );
+            await tx.query(
+              `UPDATE stock s SET quantity = s.quantity + d.count
+               FROM unnest($1::bigint[], $2::bigint[]) AS d(product_id, count)
+               WHERE s.product_id = d.product_id`,
+              [ids, counts],
+            );
+          });
+        }
+    cost:
+      before: { text: "deadlocks in every busy hour, orders lost", value: 0.85 }
+      after: { text: "short waits, no order lost", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Every transaction with several rows"
+      note: "Give `toSorted` a comparison. Without one it compares as text and puts 10 before 9, which is a different order from the database's. `transaction` is a small helper that runs BEGIN, the work, and COMMIT or ROLLBACK on one client. Never use `Promise.all` for the updates: one client runs them one after another anyway."
+      seenIn: "The `code` of a `DatabaseError` in node-postgres, and the retry advice in Prisma's documentation on transactions."
+
+  rust:
+    before:
+      file: checkout.rs
+      source: |
+        // checkout.rs: take the products of an order from stock
+        const MAX_LINES: usize = 1; // different products per order
+
+        const TAKE: &str = "UPDATE stock SET quantity = quantity - $2
+            WHERE product_id = $1 AND quantity >= $2";
+
+        pub async fn place(db: &PgPool, lines: &[Line]) -> Result<(), PlaceError> {
+            if lines.len() > MAX_LINES {
+                return Err(PlaceError::TooManyLines);
+            }
+            let mut tx = db.begin().await?;
+            for l in lines {
+                let done = sqlx::query(TAKE).bind(l.product_id).bind(l.quantity)
+                    .execute(&mut *tx).await?;
+                if done.rows_affected() == 0 {
+                    return Err(PlaceError::SoldOut(l.product_id));
+                }
+            }
+            insert_order(&mut tx, lines).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+      roles: { one: [4, 5], two: [4, 5], client: [7, 7], context: [11, 20] }
+      change:
+        - { line: 2, replace: "const MAX_LINES: usize = 20; // different products per order" }
+    after:
+      file: checkout.rs
+      source: |
+        // checkout.rs: take the products of an order from stock, always in the same order
+        const TAKE: &str = "UPDATE stock SET quantity = quantity - $2
+            WHERE product_id = $1 AND quantity >= $2";
+
+        pub async fn place(db: &PgPool, mut lines: Vec<Line>) -> Result<(), PlaceError> {
+            lines.sort_by_key(|l| l.product_id);
+            let mut attempt = 1;
+            loop {
+                match try_place(db, &lines).await {
+                    Err(PlaceError::Db(e)) if is_deadlock(&e) && attempt < 3 => {
+                        attempt += 1;
+                        let ms = rand::random_range(0..50);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    other => return other,
+                }
+            }
+        }
+
+        async fn try_place(db: &PgPool, lines: &[Line]) -> Result<(), PlaceError> {
+            let mut tx = db.begin().await?;
+            for l in lines {
+                let done = sqlx::query(TAKE).bind(l.product_id).bind(l.quantity)
+                    .execute(&mut *tx).await?;
+                if done.rows_affected() == 0 {
+                    return Err(PlaceError::SoldOut(l.product_id));
+                }
+            }
+            insert_order(&mut tx, lines).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+
+        fn is_deadlock(e: &sqlx::Error) -> bool {
+            e.as_database_error().and_then(|d| d.code()).as_deref() == Some("40P01")
+        }
+      roles: { one: [2, 3], two: [2, 3], client: [5, 5], strategy: [6, 6], sort: [6, 6], retry: [9, 16], context: [20, 30], lock: [22, 24], commit: [29, 30] }
+    again:
+      file: restock.rs
+      source: |
+        // restock.rs: a delivery changes hundreds of rows, so lock them in the same order first
+        pub async fn restock(db: &PgPool, ids: &[i64], counts: &[i64]) -> sqlx::Result<()> {
+            let mut tx = db.begin().await?;
+            sqlx::query("SELECT 1 FROM stock WHERE product_id = ANY($1) ORDER BY product_id FOR UPDATE")
+                .bind(ids).execute(&mut *tx).await?;
+            sqlx::query(
+                "UPDATE stock s SET quantity = s.quantity + d.count
+                 FROM unnest($1::bigint[], $2::bigint[]) AS d(product_id, count)
+                 WHERE s.product_id = d.product_id",
+            )
+            .bind(ids).bind(counts).execute(&mut *tx).await?;
+            tx.commit().await
+        }
+    cost:
+      before: { text: "deadlocks in every busy hour, orders lost", value: 0.85 }
+      after: { text: "short waits, no order lost", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: "Every transaction with several rows"
+      note: "The borrow checker cannot see locks in a database, so this deadlock compiles like any other code. An early return drops `tx`, and an sqlx transaction that is dropped without a commit is rolled back. A plain function called in a loop is easier to write here than a generic helper that takes an async closure."
+      seenIn: "`sqlx::error::DatabaseError::code`, `tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED`."
+
+walk:
+  - text: "Before the transaction starts, the lines of the cart are sorted by product id. Every checkout does this, whatever order the customer clicked in."
+    nodes: [client, context]
+    edges: [client>context]
+    role: sort
+  - text: "Each UPDATE locks its row and keeps it. Checkout 1 comes first and locks the lowest id. Checkout 2 wants the same row first, so it waits, and it holds nothing yet."
+    nodes: [context, strategy, two]
+    edges: [context>strategy, strategy>two]
+    role: lock
+  - text: "Checkout 1 finds its other rows free, writes the order and commits. That releases all its locks at once, and checkout 2 goes on."
+    nodes: [strategy, one]
+    edges: [strategy>one]
+    role: commit
+  - text: "If some other code still causes a deadlock and this checkout is the victim, it gets error 40P01. Nothing of it was kept, so the whole transaction runs again after a short random pause."
+    nodes: [context]
+    edges: []
+    role: retry
+
+checks:
+  overview:
+    question: "Two transactions deadlock in PostgreSQL. What happens?"
+    options:
+      - text: "One is rolled back with an error, and the other can finish"
+        correct: true
+        why: "Right. The database breaks the circle. The rolled-back work is lost unless your code runs it again."
+      - text: "Both wait until an operator ends one of them"
+        why: "That would happen with locks inside your own program. The database checks for circles by itself."
+      - text: "The database runs both again automatically"
+        why: "It cannot, because it does not know the logic in your program that chose the statements. The retry is your job."
+  engineer:
+    question: "All checkouts sort their products by id. A nightly job runs one large UPDATE on the same table, and deadlocks still occur at night. Why?"
+    options:
+      - text: "One UPDATE locks its rows in the order in which the plan finds them, which need not be by id"
+        correct: true
+        why: "Right. Lock the rows first with SELECT ... ORDER BY id FOR UPDATE in the same transaction, or work in small batches."
+      - text: "A single statement cannot take part in a deadlock, so the checkouts must be at fault"
+        why: "A statement that changes many rows takes many locks, one after another, and can wait with some of them in hand."
+      - text: "The job holds a lock on the whole table"
+        why: "An UPDATE takes a table lock that does not conflict with other updates. If the whole table were locked, there would be waiting and no circle over rows."
+  deep:
+    question: "Why does a transaction keep its row locks until commit, although it is done with the row after one statement?"
+    options:
+      - text: "If it released a row early, others could build on a change that may still be rolled back"
+        correct: true
+        why: "Right. They would have to be undone as well. Keeping write locks to the end avoids that, and it is what makes waiting in a circle possible."
+      - text: "Because releasing single locks would be too slow"
+        why: "Speed is not the reason. The rule protects correctness, and it costs concurrency."
+      - text: "Because other transactions could not read the row otherwise"
+        why: "In PostgreSQL plain reads are never blocked by row locks. They see the last committed version."
+
+reference:
+  roles:
+    - role: Row lock
+      example: "UPDATE, DELETE, SELECT ... FOR UPDATE"
+      job: "Reserves a row for one transaction. It is released at commit or rollback, all locks together."
+    - role: Waiter
+      example: a session with an ungranted lock
+      job: "Stands in line for a row. It waits without a limit unless you set lock_timeout."
+    - role: Deadlock check
+      example: "after deadlock_timeout, 1 s by default"
+      job: "Follows who waits for whom. If the way leads back to the start, the session aborts its own transaction."
+    - role: Lock order
+      example: ascending product_id
+      job: "A rule for all code that touches the table. It makes circles impossible, as long as everyone follows it."
+  useWhen:
+    - "A transaction changes two or more rows that others change as well: orders, transfers, counters, seat plans."
+    - "The logs show SQLSTATE 40P01, or a job and the API fail at the same times."
+    - "Transactions run at Repeatable Read or Serializable. Then you need the retry for 40001 as well."
+  avoidWhen:
+    - "One statement on one row does the job. It takes one lock, and one lock alone makes no circle."
+    - "You are tempted to lock the whole table to be safe. It ends deadlocks on these rows, and all concurrency with them."
+    - "The transaction calls another service while it holds locks. Move the call out first. Waiting is then the larger problem."
+  tradeoffs:
+    - "Sorting costs nothing and needs discipline: one place that updates in another order brings deadlocks back."
+    - "Retries hide deadlocks from customers and from you. Count them, and look into a rising number."
+    - "A shorter deadlock_timeout finds deadlocks sooner and makes every longer wait cost an extra check."
+    - "One hot row that all transactions want still makes them queue. A fixed order does not add concurrency."
+  lookalikes:
+    - name: "Lock wait"
+      how: "One transaction waits for a slow one that does move on. There is no circle and no error, only delay. Find the transaction that holds the lock."
+    - name: "Serialization failure (40001)"
+      how: "The database refuses an interleaving at a stricter isolation level. Nobody waits in a circle. The cure is the same retry."
+    - name: "Deadlock between threads"
+      how: "The same circle with mutexes in your own process. No one checks for it there, so it lasts until a restart."
+---
+
+## [concept] Locks, 2PL and deadlocks
+
+**A transaction that updates a row locks it until the transaction ends. If two transactions each hold a row that the other needs, neither can go on. The database notices, rolls one of them back, and leaves it to you to run it again.**
+
+A <Term id="db-row-lock">row lock</Term> is what makes two updates of the same row safe: the second waits for the first. The trouble starts with the second row. Whoever waits for it already holds something that others may want.
+
+<Depth level={2}>
+Three things belong together. A fixed order of updates prevents nearly all <Term id="deadlock">deadlocks</Term>. The database ends the remaining ones by choosing a <Term id="deadlock-victim">victim</Term>. A retry in your code repairs the damage. If you have only the last two, a busy system spends its time with one-second waits and repeated work.
+</Depth>
+
+<Depth level={3}>
+Locks are held to the end for a reason. Under <Term id="two-phase-locking">two-phase locking</Term>, a transaction first only takes locks and later only releases them. If all reads and writes follow this rule, the result is the same as if the transactions had run one after another. PostgreSQL uses it for writes. Reads use snapshots in place of locks, so a plain SELECT never waits for a row lock and never takes part in these deadlocks.
+</Depth>
+
+## [problem] An order takes its product from stock
+
+A shop places an order in one transaction. An UPDATE takes the product from stock, with a condition that enough is left. Then the order is written. If two customers want the same lamp, the second waits a few milliseconds and then sees the new quantity. No lamp is sold twice.
+
+So far an order has exactly one product. The code has a loop over the lines all the same, because everyone knew that carts would come.
+
+<Depth level={2}>
+The UPDATE has the check and the change in one statement, `quantity >= $2`. When it has waited for a lock, PostgreSQL reads the row again and tests the condition on its latest version. That makes it correct at the default level, Read Committed, without a separate SELECT.
+</Depth>
+
+<Depth level={3}>
+Where is the lock? PostgreSQL has no list of locked rows in memory. It writes the id of the locking transaction into the row itself, so a transaction can lock any number of rows. Someone who finds such a row waits for that transaction to end. This is why a deadlock message says `waits for ShareLock on transaction 81245` and names no row: the wait is for the other transaction.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** let customers order up to 20 different products at once.
+
+One constant changes from 1 to 20. The tests pass. In the first sale, some customers get "something went wrong", and the log says `ERROR: deadlock detected`.
+
+One customer put a lamp and then a desk in the cart. Another chose the desk first. Checkout 1 locks the lamp, checkout 2 locks the desk, and each asks for the other row. Both hold what the other needs until they commit, and neither can get there.
+
+<Depth level={2}>
+The tests could not show it. It needs two orders within the same few milliseconds, with common products in different order. A sale creates exactly that: many customers, few products. Every deadlock also blocks others for its whole second, because the two transactions keep their rows while the database waits before checking. Customers who only want the lamp stand in line behind them.
+</Depth>
+
+<Depth level={3}>
+The check works on a <Term id="wait-for-graph">wait-for graph</Term>: who waits for whom. PostgreSQL does not build it at every wait, since most waits are short and end by themselves. A session first sleeps for <Term id="deadlock-timeout">deadlock_timeout</Term>, then follows the graph from itself. If it comes back to where it started, it aborts its own transaction. So the victim depends on timing, and the manual warns not to rely on which one it is. InnoDB detects deadlocks as well, and tries to roll back the transaction that has changed fewer rows.
+</Depth>
+
+## [morph] Everyone starts with the lowest id
+
+Drag the slider. The two checkouts no longer hold one row each. They meet at the same first row, and one of them waits there with empty hands.
+
+The new code sorts the lines by product id before it updates anything. It also runs the transaction through a small helper that repeats it after error 40P01. This is <Term id="lock-ordering">lock ordering</Term>, applied to rows.
+
+<Depth level={2}>
+Why does it work for any number of transactions? Each one waits only for a row with a higher id than all the rows it holds. Follow the waits from one to the next, and the ids go up at every step. A circle would have to come down again somewhere, so there is none. The rule must hold for every piece of code that updates these rows, also for admin scripts and nightly jobs. Write it down next to the table.
+</Depth>
+
+<Depth level={3}>
+Sort by the same rule everywhere. If the key is text, an application usually sorts by bytes or code units, and the database sorts by the collation of the column. These can disagree on upper case, hyphens and accents, and two orders that disagree are enough for a deadlock. Use a number, or write `ORDER BY sku COLLATE "C"` in SQL to get byte order.
+</Depth>
+
+## [walk] Follow two checkouts
+
+Sort, lock, commit, and the retry for the rest. Use the numbered buttons.
+
+<Depth level={2}>
+The retry must repeat the whole transaction. After the error everything it did is gone, including the first updates and what it read. Start again with BEGIN, up to a small number of attempts, and wait a short random time in between. The <Term id="jitter">jitter</Term> keeps two losers from meeting again at once. It is safe to repeat after 40P01, because the server has told you that nothing was committed. A lost connection does not tell you that.
+</Depth>
+
+<Depth level={3}>
+Rows are not the only things that lock. A foreign key check locks the referenced row in a weak mode, `FOR KEY SHARE`. An ordinary UPDATE that leaves the key columns alone takes `FOR NO KEY UPDATE`, and the two do not conflict. `SELECT ... FOR UPDATE` is stronger and does conflict. For a row that others only refer to, `FOR NO KEY UPDATE` is therefore often enough and blocks fewer transactions. Decide on the strongest mode you need when you first lock a row: two transactions that both hold a shared lock and both want to upgrade it will deadlock on a single row.
+</Depth>
+
+## [again] The same rule for a large update
+
+A supplier delivers 400 products, and a job adds them to stock with one UPDATE. One statement still locks 400 rows, one after another, in whatever order the plan reads them. So the job first locks them with `SELECT ... ORDER BY product_id FOR UPDATE`, in the same transaction. After that the UPDATE only meets rows it already holds.
+
+<Depth level={2}>
+The job uses the same order as the checkouts, so they can run at the same time. They still wait for each other, and a checkout may stand behind the whole delivery. If that takes too long, split the job into batches of 50 products and commit after each. For background work it is also polite to set `lock_timeout`, so that it gives up after a moment and tries later.
+</Depth>
+
+<Depth level={3}>
+`SELECT ... ORDER BY ... FOR UPDATE` sorts first and then locks in that order. The manual has a warning for Read Committed: if the sort column itself is changed by others while the query waits, rows can come back out of order. With a primary key as the sort column this does not come up. For a work queue you want the opposite of waiting. `FOR UPDATE SKIP LOCKED` passes over rows that someone else has, and each worker gets different jobs.
+</Depth>
+
+## [play] Make two checkouts deadlock
+
+You decide which checkout sends its next statement. The boxes at the bottom show who has each row and who waits. When the waits close into a circle, let one second pass and see what the database does.
+
+Then try the two remedies, one at a time and together.
+
+## [lens] Finding the error in each language
+
+The sorting is one line everywhere. The retry depends on how a driver reports the SQLSTATE: an error type with a code in Go, TypeScript and Rust, and an exception class of its own in Python. Compare the code, never the text of the message, because messages can be translated.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Keep side effects out of the function that gets repeated. A payment or an email inside it would happen once per attempt. Do them after the commit, or write the intention to a table in the same transaction and let a worker act on it. ORMs need a closer look, because some write all changes at commit in an order of their own. Log the SQL once to see it.
+</Depth>
+
+<Depth level={3}>
+A test can produce the deadlock on purpose. Open two connections, update row 1 on the first and row 2 on the second, then cross over, with the last statement in a second thread or task. One of them must fail with 40P01. Then run your real function from both sides in a loop with reversed carts, and assert that every order arrives. That test fails as soon as someone removes the sort and the retry.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-locking-and-deadlocks" />
+
+### Who is waiting for whom
+
+During a long wait, this query lists each waiting session and the sessions that block it:
+
+```sql
+SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type,
+       now() - query_start AS running_for, left(query, 60) AS query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
+```
+
+After a deadlock, look in the server log. The client gets only the process ids, and the log has the statements of all transactions in the circle:
+
+```text
+ERROR:  deadlock detected
+DETAIL:  Process 4711 waits for ShareLock on transaction 81245; blocked by process 4712.
+         Process 4712 waits for ShareLock on transaction 81244; blocked by process 4711.
+         Process 4711: UPDATE stock SET quantity = quantity - $2 ...
+         Process 4712: UPDATE stock SET quantity = quantity - $2 ...
+```
+
+The log shows the last statement of each. The one that took the first lock came earlier in the same transaction, so search your code for what runs before it. The counter `deadlocks` in `pg_stat_database` tells you how often it happens.
