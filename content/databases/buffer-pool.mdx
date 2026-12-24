@@ -1,0 +1,538 @@
+---
+title: "The buffer pool"
+track: databases
+group: Storage
+order: 9
+summary: "All tables share one cache of pages. An export that walks a big table through its index pushes other tables' pages out of it. The same export as one sequential scan reuses a few buffers, because the database knows it needs each page once."
+intent: "Know which queries can push hot pages out of a database's memory, and give a full-table read a plan that cannot."
+changeRequest: "Refresh the data warehouse every hour instead of once a night."
+languages: [go, python, typescript, rust]
+glossary: [buffer-pool, buffer-clock-sweep, buffer-ring, buffer-pin, database-page, seq-scan, page-cache, cache-hit-ratio, write-ahead-rule]
+
+prerequisites: [databases/pages-and-slotted-layout]
+skills: [storage-engines, os]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-buffer-pool
+  scenarios:
+    - try: "Predict, then press Read 20 pages a few times."
+      notice: "On the left, export pages take over the pool, and customer queries start to wait for the disk. On the right, the export never holds more than 4 buffers."
+    - try: "Run to the end and compare the customer reads."
+      notice: "Through the index, 30 of 80 customer reads went to disk. With the sequential scan, none did. Both exports read the same 160 pages."
+    - try: "Switch customers to 8 times busier and run it again."
+      notice: "Busy pages keep a high use count, so 20 of 24 stay. The other customer pages still come and go, and 80 of 640 reads wait."
+    - try: "Go back to quiet, choose 64 buffers, and run it again."
+      notice: "Nothing is lost for the first half. Then the export has filled the extra memory, and customer pages leave after all."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: export, sub: many batches }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: export, sub: one copy }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: buffer pool, sub: "one policy for every page" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: seq scan, sub: whole table }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: ring, sub: a few buffers }
+    - id: hot
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "customer pages", sub: "pushed out, read again" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: customer, sub: stays in pool }
+    - id: events
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "events pages", sub: "5 million, used once each" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: events, sub: passes by }
+  edges:
+    - { from: client, to: context, label: copy }
+    - { from: context, to: strategy, label: reuse }
+    - { from: strategy, to: events }
+
+code:
+  go:
+    before:
+      file: export.go
+      source: |
+        // export.go: copy the events table to the data warehouse
+        const schedule = "0 3 * * *" // every night at 03:00
+
+        func (e *Exporter) Events(ctx context.Context, out *csv.Writer) error {
+            var last int64
+            for {
+                rows, err := e.db.Query(ctx, `
+                    SELECT id, customer_id, kind, created_at FROM events
+                    WHERE id > $1 ORDER BY id LIMIT 10000`, last)
+                if err != nil {
+                    return err
+                }
+                batch, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+                if err != nil || len(batch) == 0 {
+                    return err
+                }
+                if err := writeCSV(out, batch); err != nil {
+                    return err
+                }
+                last = batch[len(batch)-1].ID
+            }
+        }
+      roles: { client: [4, 4], context: [7, 9], events: [8, 9], hot: [9, 9] }
+      change:
+        - { line: 2, replace: "const schedule = \"0 * * * *\" // every hour" }
+    after:
+      file: export.go
+      source: |
+        // export.go: copy whole tables to the data warehouse
+        const schedule = "0 * * * *" // every hour
+
+        func (e *Exporter) Events(ctx context.Context, out io.Writer) error {
+            return e.copyOut(ctx, out, "SELECT id, customer_id, kind, created_at FROM events")
+        }
+
+        // copyOut runs one query over the whole table and streams the result.
+        func (e *Exporter) copyOut(ctx context.Context, out io.Writer, query string) error {
+            conn, err := e.db.Acquire(ctx)
+            if err != nil {
+                return err
+            }
+            defer conn.Release()
+            _, err = conn.Conn().PgConn().CopyTo(ctx, out,
+                "COPY ("+query+") TO STDOUT WITH (FORMAT csv)")
+            return err
+        }
+      roles: { client: [4, 4], context: [5, 5], ask: [5, 5], strategy: [5, 5], ring: [5, 5], events: [5, 5], hot: [5, 5], stream: [15, 16] }
+    again:
+      file: invoice_lines.go
+      source: |
+        // invoice_lines.go: the next big table uses the same function
+        func (e *Exporter) InvoiceLines(ctx context.Context, out io.Writer) error {
+            return e.copyOut(ctx, out,
+                "SELECT id, invoice_id, sku, quantity, amount_cents FROM invoice_lines")
+        }
+    cost:
+      before: { text: "5 million pages compete for 1 million buffers", value: 0.9 }
+      after: { text: "the export stays in its ring", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Once a table outgrows memory"
+      note: "`CopyTo` sits on `PgConn`, one level below pgx's normal API, so you take a connection from the pool first. It writes to any `io.Writer`, such as a file or a gzip writer, and the rows are never decoded into Go structs. The query text is joined into the statement because COPY takes no bind parameters. Pass only constants."
+      seenIn: "`pgconn.PgConn.CopyTo`, and `pg_dump`, which reads tables with COPY by default."
+
+  python:
+    before:
+      file: export.py
+      source: |
+        # export.py: copy the events table to the data warehouse
+        SCHEDULE = "0 3 * * *"  # every night at 03:00
+
+        def export_events(conn: psycopg.Connection, path: Path) -> None:
+            last = 0
+            with path.open("w", newline="") as f:
+                out = csv.writer(f)
+                while True:
+                    batch = conn.execute(
+                        """
+                        SELECT id, customer_id, kind, created_at FROM events
+                        WHERE id > %s ORDER BY id LIMIT 10000
+                        """,
+                        (last,),
+                    ).fetchall()
+                    if not batch:
+                        return
+                    out.writerows(batch)
+                    last = batch[-1][0]
+      roles: { client: [4, 4], context: [9, 15], events: [11, 12], hot: [12, 12] }
+      change:
+        - { line: 2, replace: "SCHEDULE = \"0 * * * *\"  # every hour" }
+    after:
+      file: export.py
+      source: |
+        # export.py: copy whole tables to the data warehouse
+        SCHEDULE = "0 * * * *"  # every hour
+
+        EVENTS = "SELECT id, customer_id, kind, created_at FROM events"
+
+        def copy_out(conn: psycopg.Connection, query: LiteralString, path: Path) -> None:
+            """Run one query over the whole table and stream the result."""
+            with path.open("wb") as out, conn.cursor() as cur:
+                with cur.copy(f"COPY ({query}) TO STDOUT WITH (FORMAT csv)") as copy:
+                    for data in copy:
+                        out.write(data)
+
+        # copy_out(conn, EVENTS, Path("events.csv"))
+      roles: { context: [4, 4], ask: [4, 4], strategy: [4, 4], ring: [4, 4], events: [4, 4], hot: [4, 4], client: [6, 6], stream: [9, 11] }
+    again:
+      file: invoice_lines.py
+      source: |
+        # invoice_lines.py: the next big table uses the same function
+        INVOICE_LINES = "SELECT id, invoice_id, sku, quantity, amount_cents FROM invoice_lines"
+
+        def export_invoice_lines(conn: psycopg.Connection) -> None:
+            copy_out(conn, INVOICE_LINES, Path("invoice_lines.csv"))
+    cost:
+      before: { text: "5 million pages compete for 1 million buffers", value: 0.9 }
+      after: { text: "the export stays in its ring", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Once a table outgrows memory"
+      note: "Iterating over `copy` yields raw blocks of CSV, so Python creates no object per row. That usually saves more time than the database side does. A named cursor also runs one query over the whole table, and is the choice when Python has to look at each row."
+      seenIn: "`psycopg.Cursor.copy`, named (server-side) cursors in psycopg, and SQLAlchemy's `yield_per`."
+
+  typescript:
+    before:
+      file: export.ts
+      source: |
+        // export.ts: copy the events table to the data warehouse
+        export const schedule = "0 3 * * *"; // every night at 03:00
+
+        export async function exportEvents(pool: Pool, out: Writable): Promise<void> {
+          let last = "0";
+          for (;;) {
+            const { rows } = await pool.query<EventRow>(
+              `SELECT id, customer_id, kind, created_at FROM events
+               WHERE id > $1 ORDER BY id LIMIT 10000`,
+              [last],
+            );
+            if (rows.length === 0) return;
+            if (!out.write(toCsv(rows))) await once(out, "drain");
+            last = rows[rows.length - 1].id;
+          }
+        }
+      roles: { client: [4, 4], context: [7, 11], events: [8, 9], hot: [9, 9] }
+      change:
+        - { line: 2, replace: "export const schedule = \"0 * * * *\"; // every hour" }
+    after:
+      file: export.ts
+      source: |
+        // export.ts: copy whole tables to the data warehouse
+        import { to as copyTo } from "pg-copy-streams";
+        export const schedule = "0 * * * *"; // every hour
+
+        export const EVENTS = "SELECT id, customer_id, kind, created_at FROM events";
+
+        /** Run one query over the whole table and stream the result. */
+        export async function copyOut(pool: Pool, query: string, out: Writable): Promise<void> {
+          const client = await pool.connect();
+          try {
+            const rows = client.query(copyTo(`COPY (${query}) TO STDOUT WITH (FORMAT csv)`));
+            await pipeline(rows, out);
+          } finally {
+            client.release();
+          }
+        }
+      roles: { context: [5, 5], ask: [5, 5], strategy: [5, 5], ring: [5, 5], events: [5, 5], hot: [5, 5], client: [8, 8], stream: [11, 12] }
+    again:
+      file: invoice-lines.ts
+      source: |
+        // invoice-lines.ts: the next big table uses the same function
+        const INVOICE_LINES =
+          "SELECT id, invoice_id, sku, quantity, amount_cents FROM invoice_lines";
+
+        export const exportInvoiceLines = (pool: Pool, out: Writable) =>
+          copyOut(pool, INVOICE_LINES, out);
+    cost:
+      before: { text: "5 million pages compete for 1 million buffers", value: 0.9 }
+      after: { text: "the export stays in its ring", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Once a table outgrows memory"
+      note: "node-postgres has no COPY of its own; the `pg-copy-streams` package adds it as a normal Node stream. `pipeline` handles backpressure and passes errors on. Do not use a plain `pool.query` for the whole table, because it collects every row in memory before it returns."
+      seenIn: "`pg-copy-streams`, `pg-cursor` and `pg-query-stream` from the node-postgres project."
+
+  rust:
+    before:
+      file: export.rs
+      source: |
+        // export.rs: copy the events table to the data warehouse
+        pub const SCHEDULE: &str = "0 3 * * *"; // every night at 03:00
+
+        pub async fn export_events(
+            db: &PgPool,
+            out: &mut (impl AsyncWrite + Unpin),
+        ) -> anyhow::Result<()> {
+            let mut last = 0_i64;
+            loop {
+                let batch: Vec<Event> = sqlx::query_as(
+                    "SELECT id, customer_id, kind, created_at FROM events
+                     WHERE id > $1 ORDER BY id LIMIT 10000",
+                )
+                .bind(last).fetch_all(db).await?;
+                let Some(end) = batch.last() else { return Ok(()) };
+                last = end.id;
+                out.write_all(to_csv(&batch).as_bytes()).await?;
+            }
+        }
+      roles: { client: [4, 7], context: [10, 14], events: [11, 12], hot: [12, 12] }
+      change:
+        - { line: 2, replace: "pub const SCHEDULE: &str = \"0 * * * *\"; // every hour" }
+    after:
+      file: export.rs
+      source: |
+        // export.rs: copy whole tables to the data warehouse
+        use sqlx::postgres::PgPoolCopyExt;
+        pub const SCHEDULE: &str = "0 * * * *"; // every hour
+
+        pub const EVENTS: &str = "SELECT id, customer_id, kind, created_at FROM events";
+
+        /// Run one query over the whole table and stream the result.
+        pub async fn copy_out(
+            db: &PgPool,
+            query: &'static str,
+            out: &mut (impl AsyncWrite + Unpin),
+        ) -> anyhow::Result<()> {
+            let sql = format!("COPY ({query}) TO STDOUT WITH (FORMAT csv)");
+            let mut rows = db.copy_out_raw(&sql).await?;
+            while let Some(chunk) = rows.try_next().await? {
+                out.write_all(&chunk).await?;
+            }
+            out.flush().await?;
+            Ok(())
+        }
+      roles: { context: [5, 5], ask: [5, 5], strategy: [5, 5], ring: [5, 5], events: [5, 5], hot: [5, 5], client: [8, 12], stream: [13, 17] }
+    again:
+      file: invoice_lines.rs
+      source: |
+        // invoice_lines.rs: the next big table uses the same function
+        const INVOICE_LINES: &str =
+            "SELECT id, invoice_id, sku, quantity, amount_cents FROM invoice_lines";
+
+        pub async fn export_invoice_lines(
+            db: &PgPool,
+            out: &mut (impl AsyncWrite + Unpin),
+        ) -> anyhow::Result<()> {
+            copy_out(db, INVOICE_LINES, out).await
+        }
+    cost:
+      before: { text: "5 million pages compete for 1 million buffers", value: 0.9 }
+      after: { text: "the export stays in its ring", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Once a table outgrows memory"
+      note: "`copy_out_raw` returns a stream of `Bytes`, so memory use stays flat whatever the table size. `&'static str` for the query keeps user input out of the statement, since COPY takes no bind parameters. To decode rows instead, use `query_as(...).fetch(db)`, which streams them, and avoid `fetch_all`."
+      seenIn: "`sqlx::postgres::PgPoolCopyExt`, `tokio_postgres::Client::copy_out`."
+
+walk:
+  - text: "The export asks for the whole table in one statement. It has no WHERE and no ORDER BY, so there is no reason to go through an index."
+    nodes: [client, context]
+    edges: [client>context]
+    role: ask
+  - text: "The planner picks a sequential scan. The table is larger than a quarter of the pool, so PostgreSQL gives the scan a small ring of buffers."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: ring
+  - text: "Each new page of events goes into the oldest buffer of the ring and replaces an events page that is already finished."
+    nodes: [strategy, events]
+    edges: [strategy>events]
+    role: events
+  - text: "The other buffers are left alone. Customer queries find their pages where they were."
+    nodes: [hot]
+    edges: []
+    role: hot
+  - text: "The rows leave as a stream of CSV. The export job holds one chunk at a time."
+    nodes: [client, context]
+    edges: [client>context]
+    role: stream
+
+checks:
+  overview:
+    question: "A nightly job reads one huge table. Queries on other, small tables get slower while it runs. What is the most likely link?"
+    options:
+      - text: "All tables share the buffer pool, and the job's pages pushed theirs out"
+        correct: true
+        why: "Right. The small tables now have to be read from disk again, although nobody touched them."
+      - text: "The job holds locks on the small tables"
+        why: "It never uses those tables, and a plain read does not block other readers or writers anyway."
+      - text: "The indexes of the small tables became out of date"
+        why: "Reading a table changes no index. Only the pages in memory changed."
+  engineer:
+    question: "An export reads a table five times the size of the pool in batches: WHERE id > (last) ORDER BY id LIMIT 10000. Why does PostgreSQL not protect the pool from it?"
+    options:
+      - text: "Each batch is an index scan, and the ring is only for large sequential scans"
+        correct: true
+        why: "Right. The database sees thousands of small queries. It cannot tell that together they are one pass over the table."
+      - text: "The batches are too large; with LIMIT 100 the pool would be safe"
+        why: "Smaller batches read the same pages in the same order. The total number of pages through the pool does not change."
+      - text: "PostgreSQL has no protection against large reads"
+        why: "It has one, the buffer ring. This query does not qualify for it."
+  deep:
+    question: "An UPDATE changes every row of a large table with a sequential scan. Why does the ring help it much less than a SELECT?"
+    options:
+      - text: "Its pages are dirty, and reusing one could force a log flush, so PostgreSQL drops it from the ring and takes another buffer"
+        correct: true
+        why: "Right. The change must be in the log on disk before the page can be written. The scan therefore spreads through the pool like any other work."
+      - text: "An UPDATE never uses a sequential scan"
+        why: "It does when it changes most of the table. How rows are found is the planner's choice, as in a SELECT."
+      - text: "Its pages stay pinned until the transaction commits"
+        why: "A pin lasts while a page is being used, far shorter than a transaction. Dirty pages can be written before the commit."
+
+reference:
+  roles:
+    - role: Buffer
+      example: one 8 KB slot
+      job: "Holds one page of a table or index, with a use count, a dirty mark and the number of pins."
+    - role: Page lookup
+      example: "table and block number, to buffer"
+      job: "A hash table that says whether a page is in memory, and where."
+    - role: Clock hand
+      example: PostgreSQL's clock sweep
+      job: "Chooses the page that leaves when a buffer is needed. Skips pinned pages, and lowers use counts as it goes."
+    - role: Ring
+      example: large sequential scans, VACUUM, COPY FROM
+      job: "Limits how many buffers one large operation can take from the others."
+  useWhen:
+    - "A job reads all or most of a table that is large compared with the buffer pool. Read it with one sequential scan."
+    - "Queries get slower whenever a report or export runs, and they share no tables with it."
+    - "You are choosing the size of shared_buffers. A quarter of the memory is the documented starting point on a dedicated server."
+  avoidWhen:
+    - "The job needs a small part of the table. An index scan reads far fewer pages, and that is the better protection."
+    - "The export must be able to resume after a failure. Batches can, a single COPY starts again."
+    - "The copy would take hours. It is one long snapshot, which keeps VACUUM from cleaning up. Read from a replica or a backup."
+  tradeoffs:
+    - "Rows come in no promised order. Sort them where they arrive, if anyone cares."
+    - "One statement means one long snapshot, and a consistent result. Batches have short snapshots, and rows can change between them."
+    - "The scan still uses disk bandwidth. The ring protects memory and nothing else."
+    - "Because the scan keeps few pages, a second scan of the same table reads the disk or the operating system's cache again."
+  lookalikes:
+    - name: "The operating system's page cache"
+      how: "Also caches file pages, below the database. PostgreSQL normally reads through it, so a page can be in both. A miss in the buffer pool is not always a disk read."
+    - name: "An application cache"
+      how: "Stores finished answers, such as a customer's profile. The buffer pool stores raw pages, and is always up to date because all writes go through it."
+    - name: "work_mem"
+      how: "Private memory for one sort or hash table of one query. It holds no table pages and is given back when the query ends."
+---
+
+## [concept] The buffer pool
+
+**A database keeps recently used pages in its own memory, one pool for all tables. A job that reads a large table can push everyone else's pages out, unless the database knows that the job needs each page only once.**
+
+That memory is the <Term id="buffer-pool">buffer pool</Term>. Queries read and change <Term id="database-page">pages</Term> there, and changed pages are written to disk later. If the pages you need are in the pool, a query does not wait for storage.
+
+<Depth level={2}>
+The pool is full almost all the time, so each new page replaces an old one. Which one? The usual answer is a page that has not been used lately. That guess fails for a big scan: its pages are the most recent ones, and they are never needed again. A database can do better than guess, because it runs the query and knows that it is a scan.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL uses a <Term id="buffer-clock-sweep">clock sweep</Term>. Each buffer has a use count, raised at every use up to 5. A hand goes round, lowers the counts it passes, and takes the first buffer that is at 0 and not <Term id="buffer-pin">pinned</Term>. A page therefore survives if it is used again before the hand has come round often enough. A fast scan makes the hand move faster, and then only the busiest pages keep up.
+</Depth>
+
+## [problem] An export in batches
+
+An online shop copies its `events` table to a data warehouse every night. The table has grown to 40 GB. The job reads 10,000 rows at a time, in the order of the primary key, and remembers the last id. It uses little memory, each query is short, and it can continue after an error. This is careful code.
+
+The server has 8 GB of shared buffers, which is about one million pages. The pages that customers use fit in there with room to spare.
+
+<Depth level={2}>
+Each batch is an index scan. It goes to the last id in the index, follows the entries, and fetches the rows from the table. All those pages, five million over the whole run, go through the pool in the normal way, exactly like the pages of a customer query.
+</Depth>
+
+<Depth level={3}>
+Nothing in one batch looks unusual. It reads a few hundred pages, less than many reports. The database plans and runs each statement on its own and does not know that the next one will continue where this one stopped.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** refresh the data warehouse every hour instead of once a night.
+
+It is a change to one line, the schedule. The next day the shop has slow minutes in every hour. Product pages and the cart wait for storage, although the export never touches their tables. At three in the morning the same thing had happened every night, and nobody was there to notice.
+
+The export moves five times the size of the pool through the pool. Pages of the cart that rest for a few seconds are replaced by events that nobody will read twice.
+
+<Depth level={2}>
+More memory is the first idea, and it only moves the point where the damage starts. A pool twice as large is full after twice as many pages, and this table has more than enough of them. The <Term id="cache-hit-ratio">hit ratio</Term> can hide the problem too. A drop from 99% to 98% looks harmless, and it means twice as many reads from storage.
+</Depth>
+
+<Depth level={3}>
+A miss in the buffer pool is not always a disk read. PostgreSQL reads files through the operating system, so the page may still be in the <Term id="page-cache">page cache</Term>, at the price of a system call and a copy. `blks_read` counts both cases alike. The export competes for that second cache as well, and the ring does not control it.
+</Depth>
+
+## [morph] Say that you want all of it
+
+Drag the slider. The thousands of small queries become one, and the scan gets its own few buffers.
+
+`COPY (SELECT ... FROM events) TO STDOUT` asks for the whole table at once. The planner chooses a <Term id="seq-scan">sequential scan</Term>, and for a large table PostgreSQL gives such a scan a <Term id="buffer-ring">buffer ring</Term>. It reads five million pages and uses the same few buffers for all of them.
+
+<Depth level={2}>
+The rule in PostgreSQL's source is simple: a sequential scan gets a ring when the table is larger than a quarter of `shared_buffers`. A smaller table goes through the pool normally, on the grounds that it fits. Index scans and bitmap scans never get a ring. So it is the plan that matters, and `EXPLAIN` tells you which one you have. An `ORDER BY id` can bring the index back.
+</Depth>
+
+<Depth level={3}>
+The basic ring is 256 KB, or 32 pages. Since version 18, PostgreSQL adds room for the reads that are in progress, which with default settings can make it a few hundred pages. Against a million that is still nothing. VACUUM has a ring as well, 2 MB by default and set with `vacuum_buffer_usage_limit`. So do bulk loads with `COPY FROM`, with 16 MB. Other databases solve the same problem differently. InnoDB, for example, inserts newly read pages in the middle of its LRU list, where they leave early unless they are used again.
+</Depth>
+
+## [walk] Follow the export
+
+One statement, one scan, a ring that goes round, and a pool that does not notice. Use the numbered buttons.
+
+<Depth level={2}>
+You can check it while it runs. The view `pg_stat_io`, available since PostgreSQL 16, separates reads by context. Reads through a ring are counted under `bulkread`, and everything else under `normal`. If an export raises `normal`, it is going through the common pool.
+</Depth>
+
+<Depth level={3}>
+The ring starts empty. It takes its first buffers from the clock sweep like any query, and after one round it uses its own. If another query used one of the ring's pages in the meantime, that page has proved useful to someone. The scan leaves it in the pool and takes another buffer in its place.
+</Depth>
+
+## [again] The next big table
+
+Now the team wants `invoice_lines` in the warehouse too, 25 GB, also every hour. It is one more query passed to the same function. It adds nothing to the pressure on the pool, because each scan stays in its own ring.
+
+<Depth level={2}>
+Two limits remain. The scan uses disk bandwidth, so do not start all exports at the same minute. And a COPY is one statement with one snapshot. While it runs, VACUUM cannot remove row versions that this snapshot may still need, in any table of the database. Minutes are fine. If it takes hours, run it on a replica or export only what changed.
+</Depth>
+
+<Depth level={3}>
+When several sequential scans of one large table run at once, PostgreSQL lets a new one join at the position where another is reading, so they share pages. The new scan reads the rest first and then goes back for the beginning. That is one reason why rows from a query without `ORDER BY` do not always start with the oldest.
+</Depth>
+
+## [play] Run the export yourself
+
+Two copies of the same small pool, with the same customer requests at the same moments. On the left, the export goes through the index. On the right, it is a sequential scan with a ring of 4 buffers.
+
+Predict what is left at the end, then let the export read. Afterwards, change the traffic or the memory.
+
+## [lens] Streaming a whole table in each language
+
+In all four languages the change is the same: one statement for the whole table, and a stream to receive it. Look at what the driver does with the rows. Several of them collect the complete result in memory unless you ask for a stream.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Your own caches have the same weakness. An in-process LRU cache of customer profiles is wiped out by a loop over all customers. Let such a loop read past the cache, for example with a separate function that does not store what it loads. You know that it is a scan, and the cache does not.
+</Depth>
+
+<Depth level={3}>
+Unlike most application caches, a buffer pool also holds changes that are not on disk yet. A dirty page can leave only after it has been written, and the <Term id="write-ahead-rule">write-ahead rule</Term> says that its log record goes first. This is why a query that only reads can find itself writing: it needed a buffer, and the one it got was dirty. The checkpointer and the background writer exist to make that rare.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-buffer-pool" />
+
+### Look into the pool
+
+The extension `pg_buffercache` shows what is in memory now. This query lists the tables and indexes that hold the most buffers:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+
+SELECT c.relname, count(*) AS buffers, round(avg(b.usagecount), 1) AS avg_use
+FROM pg_buffercache b
+JOIN pg_class c ON b.relfilenode = pg_relation_filenode(c.oid)
+WHERE b.reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())
+GROUP BY c.relname
+ORDER BY buffers DESC
+LIMIT 10;
+```
+
+Run it before and during an export. A big table that appears at the top with an average use near 1 is passing through and taking space from the rest. The view looks at every buffer, so do not run it every second on a large server.
