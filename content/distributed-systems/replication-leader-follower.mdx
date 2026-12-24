@@ -1,0 +1,591 @@
+---
+title: Leader-follower replication
+track: distributed-systems
+group: Replication
+order: 9
+summary: One node takes the writes and streams its log to copies. Whether it confirms a write before or after a copy has it decides which confirmed writes survive when the leader dies.
+intent: Choose, for each kind of write, how many machines must hold it before you tell the client it is saved.
+changeRequest: The primary died last night and 14 confirmed payments are gone. A confirmed payment must survive losing one machine.
+languages: [go, python, typescript, rust]
+glossary: [replication-log, asynchronous-replication, semi-synchronous-replication, synchronous-replication, leader-failover, divergent-log, replication-lag, split-brain]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/why-distributed-is-hard]
+skills: [replication]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: distributed-systems-replication-leader-follower
+  scenarios:
+    - try: "Press Take 5 payments, Kill the leader, then Promote follower 1."
+      notice: "All five customers saw \"paid\" under the asynchronous rule. Payment 5 was still on its way, and it is gone."
+    - try: "Press Reset and choose Semi-synchronous. Do the same, but promote follower 2."
+      notice: "Three payments were confirmed because follower 1 had them. Follower 2 has only the first, so two confirmed payments are lost. The rule only helps if you promote the right follower."
+    - try: "Press Reset and choose Synchronous. Stop follower 2, take 5 payments and wait."
+      notice: "Nobody is ever told \"paid\". One stopped follower blocks every write, while the semi-synchronous row of the table goes on confirming."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 92, h: 48, title: Checkout, sub: "sees paid" }
+      after:  { x: 12, y: 111, w: 92, h: 48, title: Checkout, sub: paid · pending }
+    - id: context
+      kind: context
+      before: { x: 124, y: 18, w: 262, h: 236, title: Payments API, sub: "commit returned, so it is safe" }
+      after:  { x: 174, y: 111, w: 94, h: 48, title: Handler, sub: 2 s limit }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 284, y: 104, w: 104, h: 62, title: "" }
+      after:  { x: 284, y: 104, w: 104, h: 62, title: Commit rule, sub: any 1 replica }
+    - id: leader
+      kind: concrete
+      before: { x: 462, y: 20, w: 90, h: 48, title: Primary, sub: takes writes }
+      after:  { x: 462, y: 20, w: 90, h: 48, title: Primary, sub: ships its log }
+    - id: ra
+      kind: concrete
+      before: { x: 462, y: 111, w: 90, h: 48, title: Replica A, sub: some ms late }
+      after:  { x: 462, y: 111, w: 90, h: 48, title: Replica A, sub: confirms }
+    - id: rb
+      kind: concrete
+      before: { x: 462, y: 202, w: 90, h: 48, title: Replica B, sub: some ms late }
+      after:  { x: 462, y: 202, w: 90, h: 48, title: Replica B, sub: spare }
+  edges:
+    - { from: client, to: context, label: pay }
+    - { from: context, to: strategy }
+    - { from: strategy, to: leader, label: write }
+    - { from: strategy, to: ra, label: ack }
+    - { from: leader, to: ra }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: payments.go
+      source: |
+        // payments.go
+        func (h *Handler) Record(w http.ResponseWriter, r *http.Request) {
+            if err := h.record(r.Context(), paymentFrom(r)); err != nil {
+                http.Error(w, "payment not recorded", http.StatusInternalServerError)
+                return
+            }
+            w.WriteHeader(http.StatusCreated) // the customer sees "paid"
+        }
+
+        func (h *Handler) record(ctx context.Context, p Payment) error {
+            tx, err := h.db.Begin(ctx)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback(ctx) // no effect after a commit
+            if _, err := tx.Exec(ctx,
+                `INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3)`,
+                p.ID, p.OrderID, p.Cents); err != nil {
+                return err
+            }
+            return tx.Commit(ctx) // returns once the primary's disk has it
+        }
+      roles: { context: [2, 22], client: [7, 7], leader: [16, 21] }
+      change:
+        - { after: 14, add: ["    tx.Exec(ctx, `SET LOCAL synchronous_commit = on`) // wait for the replicas"] }
+    after:
+      file: payments.go
+      source: |
+        // payments.go. In postgresql.conf on the primary:
+        //   synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'
+        //   synchronous_commit = local   (the default for everything else)
+        var ErrUnknown = errors.New("commit outcome unknown")
+
+        func (h *Handler) Record(w http.ResponseWriter, r *http.Request) {
+            err := h.record(r.Context(), paymentFrom(r))
+            switch {
+            case errors.Is(err, ErrUnknown):
+                w.WriteHeader(http.StatusAccepted) // "pending", settled later by payment id
+            case err != nil:
+                http.Error(w, "payment not recorded", http.StatusInternalServerError)
+            default:
+                w.WriteHeader(http.StatusCreated) // on two machines now
+            }
+        }
+
+        func (h *Handler) record(ctx context.Context, p Payment) error {
+            tx, err := h.db.Begin(ctx)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback(ctx) // no effect after a commit
+            if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+                return err
+            }
+            if _, err := tx.Exec(ctx,
+                `INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3)
+                 ON CONFLICT (id) DO NOTHING`, p.ID, p.OrderID, p.Cents); err != nil {
+                return err
+            }
+            return commitWithin(ctx, tx, 2*time.Second)
+        }
+
+        // commitWithin waits for the primary and one replica, but not for ever.
+        func commitWithin(ctx context.Context, tx pgx.Tx, limit time.Duration) error {
+            ctx, cancel := context.WithTimeout(ctx, limit)
+            defer cancel()
+            if err := tx.Commit(ctx); err != nil {
+                return fmt.Errorf("%w: %v", ErrUnknown, err) // it may well be committed
+            }
+            return nil
+        }
+      roles: { strategy: [2, 26], ra: [2, 2], rb: [2, 2], ack: [2, 2], context: [6, 16], pending: [9, 10], client: [14, 14], choose: [24, 26], leader: [27, 29], insert: [27, 29], commit: [36, 43] }
+    again:
+      file: refunds.go
+      source: |
+        // refunds.go: refunds get the same guarantee from the same two lines
+        func (s *Store) Refund(ctx context.Context, tx pgx.Tx, id string, cents int64) error {
+            if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+                return err
+            }
+            if _, err := tx.Exec(ctx, `INSERT INTO refunds (payment_id, cents) VALUES ($1, $2)`, id, cents); err != nil {
+                return err
+            }
+            return commitWithin(ctx, tx, 2*time.Second)
+        }
+    cost:
+      before: { text: "confirmed payments lost on every failover under load", value: 0.9 }
+      after: { text: "0 lost with 1 machine down · 1 round trip per payment", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Server setting
+      note: 'pgx passes the context into `Commit`, so the 2 s limit is one line. An error from `Commit` does not mean that the transaction was rolled back. pgx also accepts several hosts in the connection string, and `target_session_attrs=read-write` makes it look for the one that accepts writes after a failover.'
+      seenIn: '`pgx.Tx.Commit(ctx)`. `target_session_attrs` in libpq and pgx connection strings.'
+
+  python:
+    before:
+      file: payments.py
+      source: |
+        # payments.py
+        @app.post("/payments", status_code=201)
+        async def record(p: Payment):
+            async with pool.connection() as conn:
+                await conn.execute(
+                    "INSERT INTO payments (id, order_id, cents) VALUES (%s, %s, %s)",
+                    (p.id, p.order_id, p.cents),
+                )
+                await conn.commit()  # returns once the primary's disk has it
+            return {"status": "paid"}
+      roles: { context: [2, 10], leader: [5, 9], client: [10, 10] }
+      change:
+        - { after: 4, add: ['        await conn.execute("SET LOCAL synchronous_commit = on")  # wait for the replicas'] }
+    after:
+      file: payments.py
+      source: |
+        # payments.py. In postgresql.conf on the primary:
+        #   synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'
+        #   synchronous_commit = local   (the default for everything else)
+        class OutcomeUnknown(Exception):
+            """The commit may or may not have happened."""
+
+
+        @app.post("/payments", status_code=201)
+        async def record(p: Payment):
+            try:
+                async with pool.connection() as conn:
+                    await conn.execute("SET LOCAL synchronous_commit = on")
+                    await conn.execute(
+                        """INSERT INTO payments (id, order_id, cents) VALUES (%s, %s, %s)
+                           ON CONFLICT (id) DO NOTHING""",
+                        (p.id, p.order_id, p.cents),
+                    )
+                    await commit_within(conn, 2.0)
+            except OutcomeUnknown:
+                # settled later by payment id
+                return JSONResponse({"status": "pending"}, status_code=202)
+            return {"status": "paid"}  # on two machines now
+
+
+        async def commit_within(conn: AsyncConnection, limit: float) -> None:
+            """Wait for the primary and one replica, but not for ever."""
+            try:
+                async with asyncio.timeout(limit):
+                    await conn.commit()
+            except (TimeoutError, psycopg.Error) as err:
+                raise OutcomeUnknown from err  # it may well be committed
+      roles: { strategy: [2, 12], ra: [2, 2], rb: [2, 2], ack: [2, 2], context: [8, 22], choose: [12, 12], leader: [13, 17], insert: [13, 17], pending: [19, 21], client: [22, 22], commit: [25, 31] }
+    again:
+      file: refunds.py
+      source: |
+        # refunds.py: refunds get the same guarantee from the same two lines
+        async def refund(conn: AsyncConnection, payment_id: str, cents: int) -> None:
+            await conn.execute("SET LOCAL synchronous_commit = on")
+            await conn.execute(
+                "INSERT INTO refunds (payment_id, cents) VALUES (%s, %s)", (payment_id, cents)
+            )
+            await commit_within(conn, 2.0)
+    cost:
+      before: { text: "confirmed payments lost on every failover under load", value: 0.9 }
+      after: { text: "0 lost with 1 machine down · 1 round trip per payment", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Server setting
+      note: 'psycopg opens a transaction at the first statement, so `SET LOCAL` applies to exactly this payment. `asyncio.timeout` (Python 3.11) bounds the commit. Because psycopg uses libpq, a connection string can list several hosts, and `target_session_attrs=read-write` picks the one that accepts writes after a failover.'
+      seenIn: '`psycopg.AsyncConnection.commit()`. `target_session_attrs` in libpq connection strings.'
+
+  typescript:
+    before:
+      file: payments.ts
+      source: |
+        // payments.ts
+        app.post("/payments", async (req, res) => {
+          const p = parsePayment(req.body);
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await client.query(
+              "INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3)",
+              [p.id, p.orderId, p.cents],
+            );
+            await client.query("COMMIT"); // returns once the primary's disk has it
+          } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+          } finally {
+            client.release();
+          }
+          res.status(201).json({ status: "paid" });
+        });
+      roles: { context: [2, 19], leader: [7, 11], client: [18, 18] }
+      change:
+        - { after: 6, add: ['    await client.query("SET LOCAL synchronous_commit = on"); // wait for the replicas'] }
+    after:
+      file: payments.ts
+      source: |
+        // payments.ts. In postgresql.conf on the primary:
+        //   synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'
+        //   synchronous_commit = local   (the default for everything else)
+        app.post("/payments", async (req, res) => {
+          const p = parsePayment(req.body);
+          const client = await pool.connect();
+          let healthy = false;
+          try {
+            await client.query("BEGIN");
+            await client.query("SET LOCAL synchronous_commit = on");
+            await client.query(
+              `INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3)
+               ON CONFLICT (id) DO NOTHING`,
+              [p.id, p.orderId, p.cents],
+            );
+            healthy = await commitWithin(client, 2_000);
+          } finally {
+            client.release(!healthy); // true closes the connection, which also rolls back
+          }
+          if (healthy) res.status(201).json({ status: "paid" }); // on two machines now
+          else res.status(202).json({ status: "pending" }); // settled later by payment id
+        });
+
+        /** Waits for the primary and one replica, but not for ever. False means unknown. */
+        async function commitWithin(client: PoolClient, limitMs: number): Promise<boolean> {
+          const commit = client.query("COMMIT").then(() => true, () => false);
+          const limit = new Promise<boolean>((resolve) => setTimeout(resolve, limitMs, false));
+          return Promise.race([commit, limit]);
+        }
+      roles: { strategy: [2, 10], ra: [2, 2], rb: [2, 2], ack: [2, 2], context: [4, 22], choose: [10, 10], leader: [11, 15], insert: [11, 15], client: [20, 20], pending: [21, 21], commit: [24, 29] }
+    again:
+      file: refunds.ts
+      source: |
+        // refunds.ts: refunds get the same guarantee from the same two lines
+        export async function refund(client: PoolClient, paymentId: string, cents: number): Promise<boolean> {
+          await client.query("SET LOCAL synchronous_commit = on");
+          await client.query("INSERT INTO refunds (payment_id, cents) VALUES ($1, $2)", [paymentId, cents]);
+          return commitWithin(client, 2_000);
+        }
+    cost:
+      before: { text: "confirmed payments lost on every failover under load", value: 0.9 }
+      after: { text: "0 lost with 1 machine down · 1 round trip per payment", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Server setting
+      note: 'A promise cannot be cancelled, so the race only stops the waiting. The `COMMIT` is still running on that connection. That is why the client is released with `true`, which closes it and keeps it out of the pool.'
+      seenIn: '`pool.connect()` and `client.release(true)` in node-postgres.'
+
+  rust:
+    before:
+      file: payments.rs
+      source: |
+        // payments.rs
+        async fn record(State(db): State<PgPool>, Json(p): Json<Payment>) -> Result<StatusCode, AppError> {
+            let mut tx = db.begin().await?;
+            sqlx::query("INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3)")
+                .bind(p.id)
+                .bind(p.order_id)
+                .bind(p.cents)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?; // returns once the primary's disk has it
+            Ok(StatusCode::CREATED) // the customer sees "paid"
+        }
+      roles: { context: [2, 12], leader: [4, 10], client: [11, 11] }
+      change:
+        - { after: 3, add: ['    sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?; // wait for the replicas'] }
+    after:
+      file: payments.rs
+      source: |
+        // payments.rs. In postgresql.conf on the primary:
+        //   synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'
+        //   synchronous_commit = local   (the default for everything else)
+        pub enum Commit { Durable, Unknown }
+
+        async fn record(State(db): State<PgPool>, Json(p): Json<Payment>) -> Result<StatusCode, AppError> {
+            let mut tx = db.begin().await?;
+            sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO payments (id, order_id, cents) VALUES ($1, $2, $3) \
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(p.id)
+            .bind(p.order_id)
+            .bind(p.cents)
+            .execute(&mut *tx)
+            .await?;
+            Ok(match commit_within(tx, Duration::from_secs(2)).await {
+                Commit::Durable => StatusCode::CREATED,  // on two machines now
+                Commit::Unknown => StatusCode::ACCEPTED, // pending, settled later by payment id
+            })
+        }
+
+        /// Waits for the primary and one replica, but not for ever.
+        async fn commit_within(tx: Transaction<'_, Postgres>, limit: Duration) -> Commit {
+            match tokio::time::timeout(limit, tx.commit()).await {
+                Ok(Ok(())) => Commit::Durable,
+                _ => Commit::Unknown, // an error or a timeout: it may well be committed
+            }
+        }
+      roles: { strategy: [2, 8], ra: [2, 2], rb: [2, 2], ack: [2, 2], context: [6, 22], choose: [8, 8], leader: [9, 17], insert: [9, 17], client: [19, 19], pending: [20, 20], commit: [24, 30] }
+    again:
+      file: refunds.rs
+      source: |
+        // refunds.rs: refunds get the same guarantee from the same two lines
+        async fn refund(mut tx: Transaction<'_, Postgres>, payment_id: Uuid, cents: i64) -> Result<Commit, sqlx::Error> {
+            sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO refunds (payment_id, cents) VALUES ($1, $2)")
+                .bind(payment_id)
+                .bind(cents)
+                .execute(&mut *tx)
+                .await?;
+            Ok(commit_within(tx, Duration::from_secs(2)).await)
+        }
+    cost:
+      before: { text: "confirmed payments lost on every failover under load", value: 0.9 }
+      after: { text: "0 lost with 1 machine down · 1 round trip per payment", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Server setting
+      note: 'The `Commit` enum has two variants, and the `match` makes the caller handle the unknown one. `commit` takes the transaction by value, so nobody can use it again after a timeout. The guarantee itself still comes from the server setting, which no type can check.'
+      seenIn: '`sqlx::Transaction::commit(self)`. `tokio::time::timeout`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The transaction asks for more than the server's default. For this commit, the primary must hear from a replica.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: choose
+  - text: The primary writes the row to its log and streams the log to both replicas.
+    nodes: [strategy, leader, ra]
+    edges: [strategy>leader, leader>ra]
+    role: insert
+  - text: The rule is any one of two. Replica A flushes the row to its disk and confirms. Replica B may be slow or down, and nobody waits for it.
+    nodes: [strategy, ra]
+    edges: [strategy>ra]
+    role: ack
+  - text: The commit returns, and the row is on two machines. If no confirmation comes within 2 s, the handler stops waiting. The row is on the primary, and may or may not be on a replica.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: commit
+  - text: In that case the customer sees "pending". A background job looks the payment up by its id later, on whichever node is primary by then.
+    nodes: [client, context]
+    edges: [client>context]
+    role: pending
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A database replicates asynchronously. A client gets "saved", and the leader dies 5 ms later. A follower takes over. Is the write there?
+    options:
+      - text: Perhaps. It depends on whether the follower had received it before the crash.
+        correct: true
+        why: Right. The leader confirmed the write without waiting for anyone. If it was still on its way, the new leader does not have it.
+      - text: Yes. "Saved" means it is on every copy.
+        why: That would be synchronous replication to all followers. An asynchronous leader says "saved" once its own disk has the write.
+      - text: No. Asynchronous followers lose all recent writes in a failover.
+        why: They lose only what had not arrived. With a lag of a few milliseconds, most recent writes are there.
+  engineer:
+    question: The rule is ANY 1 of two replicas. Replica A confirmed the last 50 payments. Replica B is 50 payments behind. The primary dies and your script promotes B. What happens?
+    options:
+      - text: Up to 50 confirmed payments are lost. The script should have promoted the replica that had received the most.
+        correct: true
+        why: Right. The rule guarantees that some replica has each confirmed write. It does not say which. Compare the received log positions before you promote.
+      - text: Nothing is lost, because the payments were confirmed by a synchronous replica.
+        why: They are safe on A. The new primary is B, and it continues from its own shorter log.
+      - text: B fetches the missing payments from A before it accepts writes.
+        why: A promotion does not do that by itself. B starts a new history at the point it had reached.
+  deep:
+    question: PostgreSQL is waiting for a synchronous replica, and the client cancels the commit. PostgreSQL returns a warning and not an error. Why?
+    options:
+      - text: The transaction is already committed on the primary. An error would tell the client that it was rolled back.
+        correct: true
+        why: Right. The wait starts after the local commit record is on disk. It cannot be undone, so the server only reports that replication is not confirmed. Your code has to treat this as an unknown outcome.
+      - text: The replica will certainly receive the row later, so there is nothing to report.
+        why: If the primary dies now, the replica may never receive it. The warning says exactly that.
+      - text: Cancelling has no effect on a commit.
+        why: It does have an effect. It ends the wait. The local commit stays.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Leader
+      example: PostgreSQL primary
+      job: Takes every write, puts it in its log and ships the log.
+    - role: Follower
+      example: replica_a, replica_b
+      job: Stores and applies the log in order. One of them takes over when the leader dies.
+    - role: Commit rule
+      example: "synchronous_standby_names and synchronous_commit"
+      job: Says who must have a write before the client hears that it is saved.
+    - role: Bounded commit
+      example: { go: "commitWithin", python: "commit_within", typescript: "commitWithin", rust: "commit_within" }
+      job: Stops waiting after a while and reports an unknown outcome.
+  useWhen:
+    - Use asynchronous replication for writes you could lose or rebuild, such as page views and caches.
+    - Wait for one of several followers when a confirmed write must survive the loss of one machine.
+    - Mix the two. PostgreSQL lets each transaction choose.
+  avoidWhen:
+    - Do not wait for a single named follower with no spare. When it stops, so do your writes.
+    - Do not treat a follower as a backup. A wrong DELETE is replicated as faithfully as everything else.
+  tradeoffs:
+    - Every confirmed write pays a round trip to a follower. Across regions that can be tens of milliseconds or more.
+    - More required confirmations survive more failures and leave you with less room for followers to be down.
+    - A commit that waits needs a time limit, and a time limit creates a third outcome besides yes and no.
+  lookalikes:
+    - name: Consensus (Raft)
+      how: Also waits for a majority, and builds the election into the protocol, so only a node with every committed write can become leader.
+    - name: Quorum writes (leaderless)
+      how: The client or a coordinator writes to several equal nodes. There is no single log and no failover.
+    - name: Replication lag
+      how: The same delay seen by readers. It decides what a follower shows while everything works.
+    - name: Backup
+      how: A copy from an earlier time that later mistakes cannot change.
+---
+
+## [concept] Leader-follower replication
+
+**One node takes the writes and streams its log to copies. Whether it confirms a write before or after a copy has it decides which confirmed writes survive when the leader dies.**
+
+The leader puts every change into a <Term id="replication-log">log</Term>. The followers receive the log and apply it in the same order. That gives you copies to read from, and a copy that can take over. The step that takes over is called <Term id="leader-failover">failover</Term>. Whatever had not reached the new leader is gone.
+
+<Depth level={2}>
+There are three common rules for when the client hears "saved". <Term id="asynchronous-replication">Asynchronous</Term>: once the leader has it. <Term id="synchronous-replication">Synchronous</Term>: once all chosen followers have it. <Term id="semi-synchronous-replication">Semi-synchronous</Term>: once one follower, or a few, have it. The rule changes nothing while the leader is healthy, apart from the speed. It shows its meaning on the day the leader dies.
+</Depth>
+
+<Depth level={3}>
+The log can carry different things. PostgreSQL's streaming replication ships the write-ahead log, which describes changes to pages. Its logical replication ships changed rows. Shipping the SQL statements themselves is the fragile option, because a statement with a random value can give a different result on each copy. Replaying a log only gives equal copies if every step is deterministic.
+</Depth>
+
+## [problem] The commit returned, so it is safe
+
+A payments service runs on PostgreSQL with a primary and two streaming replicas. If the primary dies, a replica takes over. The handler inserts the payment, commits, and tells the customer "paid". Everyone on the team believes that a committed payment is on three machines.
+
+Read it once. The commit waits for one disk, the primary's.
+
+<Depth level={2}>
+Streaming replication is asynchronous unless you say otherwise. The primary answers first, and the replicas get the row some milliseconds later. That gap is <Term id="replication-lag">replication lag</Term>. Every failover under load falls into it.
+</Depth>
+
+<Depth level={3}>
+The PostgreSQL documentation puts it plainly. With asynchronous replication, some committed transactions may not have reached the standby, and the loss is proportional to the delay at the moment of failover. The setting `synchronous_commit` is `on` by default, which sounds as if it covered this. With no standby named in `synchronous_standby_names`, it only means "wait for the local disk".
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the primary died last night and 14 confirmed payments are gone. A confirmed payment must survive losing one machine.
+
+Someone finds the setting with the right name and adds the marked line. The review is quick, the tests pass, and commits are as fast as before. That last fact should have worried them. Three weeks later another failover loses nine payments.
+
+<Depth level={2}>
+The line asked for something that was already on. With an empty list of synchronous standbys there is nobody to wait for, and PostgreSQL does not complain. A durability setting that changes nothing in your latency probably changes nothing in your durability. The only real test is to kill the primary under load and count.
+</Depth>
+
+<Depth level={3}>
+The missing rows are not the end of it. The old primary still has them on its disk. If it comes back, its log and the new primary's log agree up to the failover and differ after it, a <Term id="divergent-log">divergent log</Term>. If it comes back and still accepts writes, you have <Term id="split-brain">split brain</Term>.
+</Depth>
+
+## [morph] Say who must have it
+
+Drag the slider. A commit rule appears between the handler and the database.
+
+The server setting names two replicas and asks for any one of them. Payments opt in to that rule. Other traffic keeps the fast default. The commit now returns when the row is on two machines, and it is allowed to take two seconds at most.
+
+<Depth level={2}>
+Two replicas and one confirmation is a useful shape. One replica can be down for maintenance, and payments go on. With one named replica and no spare, every payment would wait for as long as that replica is away. After 2 s the handler gives up, and the outcome is unknown. It says "pending", because the row may well be committed.
+</Depth>
+
+<Depth level={3}>
+`on` waits until the replica has flushed the row to its disk. `remote_write` accepts that the replica's operating system has it, which survives a crash of the database process there but not of the machine. `remote_apply` waits until queries on the replica can see it. MySQL's semi-synchronous replication makes a different choice when nobody answers. After its timeout it falls back to asynchronous replication and goes on confirming. PostgreSQL keeps waiting. One prefers to stay available, the other prefers to keep the promise.
+</Depth>
+
+## [walk] Follow one payment
+
+One payment through the new path. Use the numbered buttons.
+
+<Depth level={2}>
+The rule gives half of the guarantee. The failover gives the other half. Promote the replica that has received the most log. With "any 1", that replica has every confirmed payment, because each one reached at least one replica and logs have no holes.
+</Depth>
+
+<Depth level={3}>
+On each replica, `pg_last_wal_receive_lsn()` tells you how far it has got. Compare the two before you promote. The old primary cannot simply rejoin. `pg_rewind` can bring it back in line with the new one, and that discards its extra rows. MySQL's manual gives the same advice for semi-synchronous replication. A failed source may hold transactions that no replica confirmed, so do not reuse it as the source.
+</Depth>
+
+## [again] Same rule, for refunds
+
+Refunds need the same guarantee. The server setting is already there. The refund adds the `SET LOCAL` line and calls the same commit helper. Page views and session updates stay on the fast default and never wait for a replica.
+
+<Depth level={2}>
+Choose by what a lost write costs. Ask what you would do if the last second of this table disappeared. If the answer is "phone customers", wait for a replica. If it is "nothing", do not.
+</Depth>
+
+<Depth level={3}>
+Mixed traffic still shares one log. If a payment is confirmed at some log position, every earlier write is on that replica too, including page views that never waited. Fast writes are only at risk for as long as nothing behind them has been confirmed.
+</Depth>
+
+## [play] Kill the leader
+
+A leader, two followers, and a stream of payments. The same payments are judged under all three rules at once. Take some payments, kill the leader, choose who takes over, and count what is missing.
+
+## [lens] What the client library adds
+
+The guarantee is a server setting, so it is the same in every language. The client has two jobs left. It has to limit the wait, and it has to find the new leader afterwards.
+
+Switch the language at the top of the page. The code and the note follow.
+
+<Depth level={2}>
+The payment has an id chosen by the caller, and the insert ignores a duplicate. So the job that settles a pending payment can run the insert again on the new primary. If the row survived, nothing happens. If it did not, it exists now.
+</Depth>
+
+<Depth level={3}>
+Stopping the wait on the client does not stop it on the server. If you cancel the query, PostgreSQL ends its wait with a warning that the transaction has already committed locally but might not have been replicated. It avoids an error on purpose, because an error would suggest a rollback. Many drivers drop warnings, so do not cancel and then trust a successful return.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-replication-leader-follower" />
+
+### The parts of a failover
+
+A failover has four steps, and each can go wrong. Notice that the leader is gone, which can be a false alarm. Choose the follower with the longest log. Make sure the old leader can no longer accept writes. Send the clients to the new one. PostgreSQL gives you the replication and the promotion command. The rest comes from a separate tool or from you. Consensus protocols such as Raft exist to do all four in one design.
