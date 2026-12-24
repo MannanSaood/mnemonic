@@ -1,0 +1,599 @@
+---
+title: Data ownership and distributed data access
+track: software-architecture
+group: Boundaries
+order: 12
+summary: When two services write one table, neither can change it. Give each table one writer, and let every other service ask that writer or keep a copy that is late by a known amount.
+intent: The service that owns some data can change how it is stored without a release from anyone else.
+changeRequest: The carrier wants street, city and postcode as separate fields, so the address column must be split.
+languages: [go, python, typescript, rust]
+glossary: [data-owner, joint-ownership, staleness-budget, service-read-copy, lost-update-across-services, transactional-outbox, eventual-consistency]
+
+prerequisites: [design-patterns/coupling-and-cohesion, software-architecture/what-is-architecture]
+skills: [architecture, data-modeling, distributed-systems]
+depths: [overview, engineer, deep]
+
+playground:
+  model: software-architecture-data-ownership
+  scenarios:
+    - try: "Answer the prediction, then press Split the address column."
+      notice: "All five teams must release together. Shipping, Support and Analytics only read the column, and they are as stuck as the services that write it."
+    - try: "Press Accounts goes down, then switch Shipping to Ask Accounts."
+      notice: "On the table, Shipping kept working. Asking stops the packing line until Accounts is back. A copy gives it both, no shared table and no waiting."
+    - try: "Press A customer moves house and give Shipping the copy that is 1 hour late, then the one that is 1 minute late."
+      notice: "The label is printed 5 minutes after the order. An hour is too late for that and a minute is not. Support looks after 10 seconds, so for Support even a minute is too late."
+    - try: "Rewire all four until every row of the table says nothing."
+      notice: "Billing and Support ask, Shipping and Analytics keep copies. One service can change the column alone, and nobody uses the table any more."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 20, w: 124, h: 48, title: Billing, sub: UPDATE address }
+      after:  { x: 12, y: 20, w: 124, h: 48, title: Billing, sub: asks }
+    - id: owner
+      kind: concrete
+      before: { x: 12, y: 112, w: 124, h: 46, title: Accounts, sub: UPDATE row }
+      after:  { x: 222, y: 20, w: 136, h: 48, title: Accounts, sub: the only writer }
+    - id: shipping
+      kind: concrete
+      before: { x: 12, y: 206, w: 124, h: 46, title: Shipping, sub: SELECT address }
+      after:  { x: 12, y: 206, w: 124, h: 46, title: Shipping, sub: prints labels }
+    - id: context
+      kind: context
+      before: { x: 236, y: 14, w: 312, h: 244, title: customers, sub: one table · three services }
+      after:  { x: 430, y: 20, w: 118, h: 48, title: customers, sub: one writer }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 222, y: 112, w: 136, h: 48, title: outbox, sub: address changed }
+      after:  { x: 222, y: 112, w: 136, h: 48, title: outbox, sub: address changed }
+    - id: copy
+      kind: concrete
+      appears: after
+      before: { x: 222, y: 206, w: 136, h: 46, title: ship_to, sub: "Shipping's copy" }
+      after:  { x: 222, y: 206, w: 136, h: 46, title: ship_to, sub: "Shipping's copy" }
+  edges:
+    - { from: client, to: owner, label: asks }
+    - { from: owner, to: context }
+    - { from: owner, to: strategy }
+    - { from: strategy, to: copy }
+    - { from: shipping, to: copy, label: reads }
+
+code:
+  go:
+    before:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/profile.go: saves the profile page
+        func (a *Accounts) SaveProfile(ctx context.Context, c Customer) error {
+            _, err := a.db.ExecContext(ctx,
+                `UPDATE customers SET name = $2, address = $3 WHERE id = $1`, c.ID, c.Name, c.Address)
+            return err
+        }
+
+        // billing/address.go: corrects the address when an invoice comes back
+        func (b *Billing) FixAddress(ctx context.Context, id, address string) error {
+            _, err := b.db.ExecContext(ctx,
+                `UPDATE customers SET address = $2 WHERE id = $1`, id, address)
+            return err
+        }
+
+        // shipping/label.go: reads the address for a label
+        func (s *Shipping) LabelAddress(ctx context.Context, id string) (string, error) {
+            var address string
+            err := s.db.QueryRowContext(ctx,
+                `SELECT address FROM customers WHERE id = $1`, id).Scan(&address)
+            return address, err
+        }
+      roles: { owner: [1, 6], client: [8, 13], shipping: [15, 21], context: [1, 21] }
+      change:
+        - { line: 4, replace: '        `UPDATE customers SET name = $2, street = $3, city = $4, postcode = $5 WHERE id = $1`, c.ID, c.Name, c.Street, c.City, c.Postcode)' }
+        - { line: 11, replace: '        `UPDATE customers SET street = $2, city = $3, postcode = $4 WHERE id = $1`, id, street, city, postcode)' }
+        - { line: 19, replace: '        `SELECT street || '', '' || postcode || '' '' || city FROM customers WHERE id = $1`, id).Scan(&address)' }
+    after:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/address.go: the only code that writes customers
+        func (a *Accounts) ChangeAddress(ctx context.Context, id, address string) error {
+            tx, err := a.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            var version int64
+            if err := tx.QueryRowContext(ctx,
+                `UPDATE customers SET address = $2, version = version + 1 WHERE id = $1 RETURNING version`,
+                id, address).Scan(&version); err != nil {
+                return err
+            }
+            if err := outbox.Add(ctx, tx, AddressChanged{id, address, version}); err != nil {
+                return err // same transaction: no change without its event
+            }
+            return tx.Commit()
+        }
+
+        // billing/address.go: asks the owner
+        func (b *Billing) FixAddress(ctx context.Context, id, address string) error {
+            return b.accounts.ChangeAddress(ctx, id, address)
+        }
+
+        // shipping/ship_to.go: keeps its own copy, and never goes back to an older version
+        func (s *Shipping) OnAddressChanged(ctx context.Context, e AddressChanged) error {
+            _, err := s.db.ExecContext(ctx, `
+                INSERT INTO ship_to (customer_id, address, version) VALUES ($1, $2, $3)
+                ON CONFLICT (customer_id) DO UPDATE
+                SET address = EXCLUDED.address, version = EXCLUDED.version
+                WHERE ship_to.version < EXCLUDED.version`, e.CustomerID, e.Address, e.Version)
+            return err
+        }
+      roles: { owner: [1, 18], context: [9, 13], strategy: [14, 16], client: [20, 23], copy: [25, 33], shipping: [25, 33] }
+    again:
+      file: accounts/address.go
+      source: |
+        // accounts/address.go: new columns, same method and same event
+        func (a *Accounts) ChangeAddress(ctx context.Context, id, address string) error {
+            to, err := ParseAddress(address)
+            if err != nil {
+                return err
+            }
+            tx, err := a.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            var version int64
+            if err := tx.QueryRowContext(ctx,
+                `UPDATE customers SET street = $2, city = $3, postcode = $4, version = version + 1
+                 WHERE id = $1 RETURNING version`,
+                id, to.Street, to.City, to.Postcode).Scan(&version); err != nil {
+                return err
+            }
+            if err := outbox.Add(ctx, tx, AddressChanged{id, to.String(), version}); err != nil {
+                return err
+            }
+            return tx.Commit()
+        }
+    cost:
+      before: { text: 3 statements · 3 teams · one moment, value: 0.85 }
+      after: { text: 1 statement · 1 team, value: 0.2 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'Give each service its own database user and its own schema, so the rule is enforced by the database and not by review. In Go, passing the `*sql.Tx` into the outbox helper makes it plain that the event belongs to the same transaction. sqlc generates code per service from that service''s own queries, which keeps foreign tables visible.'
+      seenIn: '`database/sql` transactions with an outbox table. `REVOKE INSERT, UPDATE, DELETE ON customers FROM billing` in PostgreSQL. sqlc, with one configuration per service.'
+
+  python:
+    before:
+      file: accounts · billing · shipping
+      source: |
+        # accounts/profile.py: saves the profile page
+        def save_profile(conn: Connection, c: Customer) -> None:
+            conn.execute(
+                "UPDATE customers SET name = %s, address = %s WHERE id = %s", (c.name, c.address, c.id))
+
+        # billing/address.py: corrects the address when an invoice comes back
+        def fix_address(conn: Connection, customer_id: str, address: str) -> None:
+            conn.execute("UPDATE customers SET address = %s WHERE id = %s", (address, customer_id))
+
+        # shipping/label.py: reads the address for a label
+        def label_address(conn: Connection, customer_id: str) -> str:
+            row = conn.execute("SELECT address FROM customers WHERE id = %s", (customer_id,)).fetchone()
+            return row[0]
+      roles: { owner: [1, 4], client: [6, 8], shipping: [10, 13], context: [1, 13] }
+      change:
+        - { line: 4, replace: '        "UPDATE customers SET name = %s, street = %s, city = %s, postcode = %s WHERE id = %s", (c.name, c.street, c.city, c.postcode, c.id))' }
+        - { line: 8, replace: '    conn.execute("UPDATE customers SET street = %s, city = %s, postcode = %s WHERE id = %s", (street, city, postcode, customer_id))' }
+        - { line: 12, replace: '    row = conn.execute("SELECT street || '', '' || postcode || '' '' || city FROM customers WHERE id = %s", (customer_id,)).fetchone()' }
+    after:
+      file: accounts · billing · shipping
+      source: |
+        # accounts/address.py: the only code that writes customers
+        def change_address(conn: Connection, customer_id: str, address: str) -> None:
+            with conn.transaction():
+                row = conn.execute(
+                    "UPDATE customers SET address = %s, version = version + 1 WHERE id = %s RETURNING version",
+                    (address, customer_id)).fetchone()
+                if row is None:
+                    raise CustomerNotFound(customer_id)
+                # same transaction: no change without its event
+                outbox.add(conn, AddressChanged(customer_id, address, version=row[0]))
+
+        # billing/address.py: asks the owner
+        def fix_address(accounts: AccountsClient, customer_id: str, address: str) -> None:
+            accounts.change_address(customer_id, address)
+
+        # shipping/ship_to.py: keeps its own copy, and never goes back to an older version
+        def on_address_changed(conn: Connection, e: AddressChanged) -> None:
+            conn.execute(
+                """
+                INSERT INTO ship_to (customer_id, address, version) VALUES (%s, %s, %s)
+                ON CONFLICT (customer_id) DO UPDATE
+                SET address = EXCLUDED.address, version = EXCLUDED.version
+                WHERE ship_to.version < EXCLUDED.version
+                """,
+                (e.customer_id, e.address, e.version))
+      roles: { owner: [1, 10], context: [4, 8], strategy: [9, 10], client: [12, 14], copy: [16, 25], shipping: [16, 25] }
+    again:
+      file: accounts/address.py
+      source: |
+        # accounts/address.py: new columns, same function and same event
+        def change_address(conn: Connection, customer_id: str, address: str) -> None:
+            to = parse_address(address)
+            with conn.transaction():
+                row = conn.execute(
+                    "UPDATE customers SET street = %s, city = %s, postcode = %s, version = version + 1 "
+                    "WHERE id = %s RETURNING version",
+                    (to.street, to.city, to.postcode, customer_id)).fetchone()
+                if row is None:
+                    raise CustomerNotFound(customer_id)
+                outbox.add(conn, AddressChanged(customer_id, str(to), version=row[0]))
+    cost:
+      before: { text: 3 statements · 3 teams · one moment, value: 0.85 }
+      after: { text: 1 statement · 1 team, value: 0.2 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'A shared package of ORM models is the usual way this goes wrong in Python. Every service imports the same `Customer` model, so every service holds the owner''s columns, and a migration needs all of them. Keep the models inside the owner and let other services define a small type for what they receive.'
+      seenIn: '`conn.transaction()` in psycopg 3. Django and SQLAlchemy models kept private to one service. Celery tasks or a Kafka consumer that apply the owner''s events to a local table.'
+
+  typescript:
+    before:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/profile.ts: saves the profile page
+        export async function saveProfile(db: Pool, c: Customer): Promise<void> {
+          await db.query("UPDATE customers SET name = $2, address = $3 WHERE id = $1", [c.id, c.name, c.address]);
+        }
+
+        // billing/address.ts: corrects the address when an invoice comes back
+        export async function fixAddress(db: Pool, id: string, address: string): Promise<void> {
+          await db.query("UPDATE customers SET address = $2 WHERE id = $1", [id, address]);
+        }
+
+        // shipping/label.ts: reads the address for a label
+        export async function labelAddress(db: Pool, id: string): Promise<string> {
+          const { rows } = await db.query("SELECT address FROM customers WHERE id = $1", [id]);
+          return rows[0].address;
+        }
+      roles: { owner: [1, 4], client: [6, 9], shipping: [11, 15], context: [1, 15] }
+      change:
+        - { line: 3, replace: '  await db.query("UPDATE customers SET name = $2, street = $3, city = $4, postcode = $5 WHERE id = $1", [c.id, c.name, c.street, c.city, c.postcode]);' }
+        - { line: 8, replace: '  await db.query("UPDATE customers SET street = $2, city = $3, postcode = $4 WHERE id = $1", [id, street, city, postcode]);' }
+        - { line: 13, replace: '  const { rows } = await db.query("SELECT street || '', '' || postcode || '' '' || city AS address FROM customers WHERE id = $1", [id]);' }
+    after:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/address.ts: the only code that writes customers
+        export async function changeAddress(db: Pool, id: string, address: string): Promise<void> {
+          await inTransaction(db, async (tx) => {
+            const { rows } = await tx.query(
+              "UPDATE customers SET address = $2, version = version + 1 WHERE id = $1 RETURNING version",
+              [id, address],
+            );
+            if (rows.length === 0) throw new CustomerNotFound(id);
+            // same transaction: no change without its event
+            await outbox.add(tx, { type: "AddressChanged", customerId: id, address, version: rows[0].version });
+          });
+        }
+
+        // billing/address.ts: asks the owner
+        export async function fixAddress(accounts: AccountsClient, id: string, address: string): Promise<void> {
+          await accounts.changeAddress(id, address);
+        }
+
+        // shipping/shipTo.ts: keeps its own copy, and never goes back to an older version
+        export async function onAddressChanged(db: Pool, e: AddressChanged): Promise<void> {
+          await db.query(
+            `INSERT INTO ship_to (customer_id, address, version) VALUES ($1, $2, $3)
+             ON CONFLICT (customer_id) DO UPDATE
+             SET address = EXCLUDED.address, version = EXCLUDED.version
+             WHERE ship_to.version < EXCLUDED.version`,
+            [e.customerId, e.address, e.version],
+          );
+        }
+      roles: { owner: [1, 12], context: [4, 8], strategy: [9, 10], client: [14, 17], copy: [19, 28], shipping: [19, 28] }
+    again:
+      file: accounts/address.ts
+      source: |
+        // accounts/address.ts: new columns, same function and same event
+        export async function changeAddress(db: Pool, id: string, address: string): Promise<void> {
+          const to = parseAddress(address);
+          await inTransaction(db, async (tx) => {
+            const { rows } = await tx.query(
+              `UPDATE customers SET street = $2, city = $3, postcode = $4, version = version + 1
+               WHERE id = $1 RETURNING version`,
+              [id, to.street, to.city, to.postcode],
+            );
+            if (rows.length === 0) throw new CustomerNotFound(id);
+            await outbox.add(tx, { type: "AddressChanged", customerId: id, address: oneLine(to), version: rows[0].version });
+          });
+        }
+    cost:
+      before: { text: 3 statements · 3 teams · one moment, value: 0.85 }
+      after: { text: 1 statement · 1 team, value: 0.2 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'One Prisma schema shared by several services is a shared table with better types. The compiler finds every use of a renamed column in one repo, and all those services still have to be deployed together with the migration. Give each service its own schema file and its own generated client.'
+      seenIn: 'A Prisma or Drizzle schema per service. `pool.connect()` in node-postgres for the transaction, since `BEGIN` and `COMMIT` must run on one client. KafkaJS consumers that update a local table.'
+
+  rust:
+    before:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/profile.rs: saves the profile page
+        pub async fn save_profile(db: &PgPool, c: &Customer) -> sqlx::Result<()> {
+            sqlx::query("UPDATE customers SET name = $2, address = $3 WHERE id = $1")
+                .bind(&c.id).bind(&c.name).bind(&c.address).execute(db).await?;
+            Ok(())
+        }
+
+        // billing/address.rs: corrects the address when an invoice comes back
+        pub async fn fix_address(db: &PgPool, id: &str, address: &str) -> sqlx::Result<()> {
+            sqlx::query("UPDATE customers SET address = $2 WHERE id = $1")
+                .bind(id).bind(address).execute(db).await?;
+            Ok(())
+        }
+
+        // shipping/label.rs: reads the address for a label
+        pub async fn label_address(db: &PgPool, id: &str) -> sqlx::Result<String> {
+            sqlx::query_scalar("SELECT address FROM customers WHERE id = $1").bind(id).fetch_one(db).await
+        }
+      roles: { owner: [1, 6], client: [8, 13], shipping: [15, 18], context: [1, 18] }
+      change:
+        - { line: 3, replace: '    sqlx::query("UPDATE customers SET name = $2, street = $3, city = $4, postcode = $5 WHERE id = $1")' }
+        - { line: 4, replace: '        .bind(&c.id).bind(&c.name).bind(&c.street).bind(&c.city).bind(&c.postcode).execute(db).await?;' }
+        - { line: 10, replace: '    sqlx::query("UPDATE customers SET street = $2, city = $3, postcode = $4 WHERE id = $1")' }
+        - { line: 11, replace: '        .bind(id).bind(street).bind(city).bind(postcode).execute(db).await?;' }
+        - { line: 17, replace: '    sqlx::query_scalar("SELECT street || '', '' || postcode || '' '' || city FROM customers WHERE id = $1").bind(id).fetch_one(db).await' }
+    after:
+      file: accounts · billing · shipping
+      source: |
+        // accounts/address.rs: the only code that writes customers
+        pub async fn change_address(db: &PgPool, id: &str, address: &str) -> sqlx::Result<()> {
+            let mut tx = db.begin().await?;
+            let version: i64 = sqlx::query_scalar(
+                "UPDATE customers SET address = $2, version = version + 1 WHERE id = $1 RETURNING version",
+            )
+            .bind(id).bind(address).fetch_one(&mut *tx).await?;
+            // same transaction: no change without its event
+            outbox::add(&mut tx, &AddressChanged { customer_id: id, address, version }).await?;
+            tx.commit().await
+        }
+
+        // billing/address.rs: asks the owner
+        pub async fn fix_address(accounts: &AccountsClient, id: &str, address: &str) -> Result<(), ApiError> {
+            accounts.change_address(id, address).await
+        }
+
+        // shipping/ship_to.rs: keeps its own copy, and never goes back to an older version
+        pub async fn on_address_changed(db: &PgPool, e: &AddressChanged<'_>) -> sqlx::Result<()> {
+            sqlx::query(
+                "INSERT INTO ship_to (customer_id, address, version) VALUES ($1, $2, $3)
+                 ON CONFLICT (customer_id) DO UPDATE
+                 SET address = EXCLUDED.address, version = EXCLUDED.version
+                 WHERE ship_to.version < EXCLUDED.version",
+            )
+            .bind(e.customer_id).bind(e.address).bind(e.version).execute(db).await?;
+            Ok(())
+        }
+      roles: { owner: [1, 11], context: [4, 7], strategy: [8, 9], client: [13, 16], copy: [18, 28], shipping: [18, 28] }
+    again:
+      file: accounts/address.rs
+      source: |
+        // accounts/address.rs: new columns, same function and same event
+        pub async fn change_address(db: &PgPool, id: &str, address: &str) -> Result<(), AddressError> {
+            let to: Address = address.parse()?;
+            let mut tx = db.begin().await?;
+            let version: i64 = sqlx::query_scalar(
+                "UPDATE customers SET street = $2, city = $3, postcode = $4, version = version + 1
+                 WHERE id = $1 RETURNING version",
+            )
+            .bind(id).bind(&to.street).bind(&to.city).bind(&to.postcode).fetch_one(&mut *tx).await?;
+            outbox::add(&mut tx, &AddressChanged { customer_id: id, address: &to.to_string(), version }).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+    cost:
+      before: { text: 3 statements · 3 teams · one moment, value: 0.85 }
+      after: { text: 1 statement · 1 team, value: 0.2 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'The `sqlx::query!` macro checks a query against a real database at compile time. In a shared database that finds the broken statement when the crate is built, which is earlier than production and still too late for a service that is already running. With one database per service, each service checks only tables it owns.'
+      seenIn: 'sqlx transactions with an outbox table, and one `migrations/` folder per service. The rdkafka crate for a consumer that applies the owner''s events.'
+
+walk:
+  - text: An invoice comes back, so Billing has a corrected address. It does not write it. It asks Accounts to change it.
+    nodes: [client, owner]
+    edges: [client>owner]
+    role: client
+  - text: Accounts updates the row and raises its version. It is the only service that knows how the address is stored.
+    nodes: [owner, context]
+    edges: [owner>context]
+    role: context
+  - text: In the same transaction, Accounts records that the address changed. Either both are saved or neither is.
+    nodes: [owner, strategy]
+    edges: [owner>strategy]
+    role: strategy
+  - text: A moment later Shipping receives the event and updates its copy, unless it already has a newer version.
+    nodes: [strategy, copy]
+    edges: [strategy>copy]
+    role: copy
+  - text: Shipping prints a label from its own table. It is late by the time the event took, and it works when Accounts is down.
+    nodes: [shipping, copy]
+    edges: [shipping>copy]
+    role: shipping
+
+checks:
+  overview:
+    question: Shipping only reads a column in a table that Accounts owns. Why is that still a problem?
+    options:
+      - text: Accounts cannot rename or split the column without breaking Shipping, so both must release together.
+        correct: true
+        why: Right. A query names the columns it uses. Reading is enough to freeze them.
+      - text: Reads from another service can corrupt the data.
+        why: Reads change nothing. The damage is to the owner's freedom to change the table.
+      - text: Databases do not allow two services to connect to one table.
+        why: They do, and that is why it happens so easily. The database can forbid it, if you give each service its own user and permissions.
+  engineer:
+    question: A warehouse screen shows customer names, is read 50 times a second, must work during an Accounts outage, and may be a few minutes old. How should it get them?
+    options:
+      - text: Keep a copy of the names, updated from the events Accounts publishes.
+        correct: true
+        why: Right. The screen accepts a delay and does not accept an outage. That is what a copy trades.
+      - text: Call Accounts for each name, so that the screen is always right.
+        why: Freshness it does not need, bought with the outage it cannot have.
+      - text: Read the customers table directly, but only with SELECT.
+        why: It survives the outage and freezes the name columns. The next change to them needs a release from the warehouse team.
+  deep:
+    question: Why does Shipping compare versions before it updates its copy?
+    options:
+      - text: Events can arrive twice or out of order, and an older one must not overwrite a newer address.
+        correct: true
+        why: Right. The outbox gives at-least-once delivery. The comparison makes a repeat harmless and drops an event that arrives late.
+      - text: To lock the row, so that two consumers cannot write at once.
+        why: The upsert already takes a row lock. The version decides which of the two writes should win.
+      - text: To be sure the copy is never older than the original.
+        why: A copy is always behind for a moment. The version stops it from going backwards.
+
+reference:
+  roles:
+    - role: Owner
+      example: Accounts
+      job: The only service that writes the table. Decides the columns, checks the rules and publishes changes.
+    - role: Service that asks
+      example: Billing, Support
+      job: Calls the owner for each read or change. Always current, and stuck when the owner is down.
+    - role: Service with a copy
+      example: Shipping, Analytics
+      job: Keeps the few fields it needs, updated from events. Late by a known amount, independent of the owner.
+    - role: Published contract
+      example: AddressChanged, ChangeAddress
+      job: What others may depend on. It stays the same while the columns behind it change.
+  useWhen:
+    - More than one service, or more than one team, uses the same table.
+    - A schema change needs a meeting.
+    - A reader must keep working when the owner is down, or reads far more than the owner can serve.
+  avoidWhen:
+    - One application and one team. Modules in one database can share a transaction and a foreign key, and that is worth keeping.
+    - Two services must change the same rows in one transaction all the time. They are probably one service.
+  tradeoffs:
+    - Foreign keys and joins stop at the border. A reference to another service's row can point at nothing, and the code must cope.
+    - Asking adds a network call and ties your availability to the owner's.
+    - Copies cost storage, a consumer to run and a delay to monitor.
+    - A report over everything needs its own copy of everything, usually a warehouse.
+  lookalikes:
+    - name: Read replica
+      how: A copy of the whole database with the same columns. It spreads the reads and leaves every reader tied to the schema.
+    - name: Cache
+      how: Filled when someone asks, and expires. A read copy is filled when something changes, and also holds rows nobody asked for yet.
+    - name: Saga
+      how: Coordinates changes to data with different owners. Ownership comes first, and the saga deals with what it splits.
+---
+
+## [concept] One table, one writer
+
+**When two services write one table, neither can change it alone. Give every table one writer. Every other service either asks that writer, or keeps a copy that is late by an amount it can accept.**
+
+The service that writes a table is its <Term id="data-owner">owner</Term>. It can rename a column, split it or move it to another database, because nobody else knows the column exists. What others see is a call or an event, and that stays the same.
+
+A shared table looks like the easy option because it needs no API. It has one all the same. The API is the list of columns, and nobody can change it.
+
+<Depth level={2}>
+When several services write the same table, that is <Term id="joint-ownership">joint ownership</Term>. There are four ways out. Name one writer and let the others call it, as here. Split the table, if each service writes different columns. Merge the services, if they always change the same rows together. Or accept a small shared schema between a few services, and accept that they change it together.
+</Depth>
+
+<Depth level={3}>
+"Each service has its own database" is about access, not servers. Separate schemas on one PostgreSQL server are enough, if each service connects as its own user and has no rights on the others' tables. A server of its own adds separate capacity and separate failures, which is a different decision.
+</Depth>
+
+## [problem] Three services on one table
+
+Accounts saves the profile page. Billing corrects the address when a paper invoice comes back. Shipping reads the address to print a label. All three run SQL on `customers`. It is fast, always up to date, and there was nothing to build.
+
+<Depth level={2}>
+There is already a bug that nobody has reported. The profile page saves the whole row, including the address it loaded a minute ago. If Billing corrected the address in that minute, the correction is gone. This is a <Term id="lost-update-across-services">lost update</Term>, and neither team can see it in its own code.
+</Depth>
+
+<Depth level={3}>
+Row locks do not prevent it. Each UPDATE is correct on its own, and they run one after the other. The stale value comes from the read that happened earlier, in a different request. [Isolation levels](/databases/isolation-levels-and-anomalies/) cannot help either, because the read and the write are not in one transaction.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the carrier wants street, city and postcode as separate fields, so the address column must be split.
+
+Accounts can write the migration in an hour. It cannot run it. The moment `address` disappears, Billing's update and Shipping's query fail. Three teams must agree on a time, release together, and be ready to roll back together.
+
+<Depth level={2}>
+There is a slower way that avoids the shared moment. Add the new columns, write both, move the readers one by one, then drop the old column. It works, and it needs every team to act before the last step. The column often stays for years because one report still reads it.
+</Depth>
+
+<Depth level={3}>
+Finding the readers is a task of its own. A table does not record who queries it. Logs show the queries that ran this week and miss the one that runs at the end of the quarter.
+</Depth>
+
+## [morph] Name the owner
+
+Drag the slider. Accounts becomes the only writer. Billing calls Accounts to change an address. Shipping keeps a small table of its own, `ship_to`, filled from the changes Accounts publishes.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Billing and Shipping got different answers because they need different things. Billing changes data, and changes go to the owner. Shipping only reads, and the packing line cannot stop when Accounts is down. So it keeps a <Term id="service-read-copy">read copy</Term>. Its label is printed 5 minutes after the order, so a delay of a minute does no harm. That is its <Term id="staleness-budget">staleness budget</Term>. Write it down for each reader and raise an alarm when the delay passes it.
+</Depth>
+
+<Depth level={3}>
+The event is written to a <Term id="transactional-outbox">transactional outbox</Term> in the same transaction as the row. Sending it straight to a broker after the commit can lose it, if the process dies between the two. Reading the owner's write-ahead log with change data capture also works. If you publish the table's rows as they are, though, consumers depend on the columns again. Publish an event you designed.
+</Depth>
+
+## [walk] Follow one corrected address
+
+From Billing's correction to the label that Shipping prints. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">After a successful `Commit`, the deferred `Rollback` returns `sql.ErrTxDone` and does nothing. If the customer does not exist, `Scan` returns `sql.ErrNoRows` and no event is written.</Lang>
+<Lang only="python">In psycopg 3, `conn.transaction()` commits when the block ends and rolls back when it raises, so a failure in `outbox.add` also undoes the update.</Lang>
+<Lang only="typescript">`inTransaction` takes one client from the pool and runs `BEGIN`, the callback, and `COMMIT` or `ROLLBACK` on it. The callback must use `tx`, because a query on `db` would run on another connection, outside the transaction.</Lang>
+<Lang only="rust">The sqlx transaction rolls back when it is dropped without a commit, so each `?` leaves neither the update nor the event behind.</Lang>
+</Depth>
+
+## [again] The same request, the second time
+
+Accounts changes its columns and builds the same one-line address for the event. The method that Billing calls and the event that Shipping reads are as they were. One team releases, on a day it chooses.
+
+<Depth level={2}>
+Shipping will want the separate fields one day, since the carrier asked for them. Accounts then adds them to the event next to the old one, and Shipping starts reading them when it is ready. A consumer that ignores fields it does not know is not affected. Taking a field away would break it.
+</Depth>
+
+<Depth level={3}>
+A new copy starts empty. Shipping has to load all current customers once, then apply events. The version makes the two safe to overlap, since a row from the load cannot replace a newer one from an event. The same procedure repairs a copy that went wrong.
+</Depth>
+
+## [play] Wire five services
+
+Four services use the table that Accounts keeps. Decide for each one whether it uses the table, asks, or keeps a copy, and how late the copy is. Then run four events against your wiring. Using the table does well in two of them, which is why teams keep doing it.
+
+## [lens] How each language does it
+
+The idea is the same everywhere. What differs is how a shared model sneaks in, through an ORM package, a schema file or a struct that every service imports.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="software-architecture-data-ownership" />
+
+### Ask or copy
+
+Two questions decide most cases. How old may the data be when this service acts on it? And must it keep working when the owner is down? If the data must be current, ask, and accept the outage. If it must keep working, copy, and accept the delay. If it needs both, the data probably belongs to that service, or the two services should be one. For what a reader sees while a copy catches up, read [replication lag](/distributed-systems/replication-lag-and-session-guarantees/).
