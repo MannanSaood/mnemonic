@@ -1,0 +1,518 @@
+---
+title: The VFS and file descriptors
+track: linux
+group: Files and memory
+order: 14
+summary: A descriptor points at an open file description, which points at an inode. Those three tables explain shared offsets after dup and fork, and why deleting an open log file frees no space.
+intent: Know which of the three objects a call touches, so you can predict who shares a position and when disk space comes back.
+changeRequest: "Rotate the audit log every night and keep one old copy. The disk is only 20 GB."
+languages: [go, python, typescript, rust]
+glossary: [file-descriptor, descriptor-table, open-file-description, file-inode, directory-entry, virtual-file-system, close-on-exec, sparse-file]
+
+prerequisites: [linux/syscall-path]
+skills: [linux, storage]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-vfs-and-file-descriptors
+  scenarios:
+    - try: "Predict, then press rm app.log."
+      notice: "df does not move. The 8 GB now sit in an inode with no name, and du cannot find them. Press close and they come back."
+    - try: "Reset. Press dup, then fork(), then rm. Now close descriptors until the space returns."
+      notice: "Four descriptors point at one description. The space comes back only when the last of them goes, and exiting closes the child's."
+    - try: "Reset. Press open, then write 2 GB on the new descriptor. Try again with O_APPEND."
+      notice: "A second open has its own offset, so it writes over the start of the log. With O_APPEND every write goes to the end."
+    - try: "Reset, rm, then press empty it, then write 2 GB."
+      notice: "Emptying the open file frees the space without a restart. The old offset stays, so the next write leaves an 8 GB hole, which takes no space."
+
+# before: the program holds "the file". after: three tables, and a path that now leads somewhere else.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: fd
+      kind: client
+      before: { x: 8, y: 108, w: 116, h: 50, title: Service, sub: writes audit.log }
+      after:  { x: 8, y: 108, w: 116, h: 50, title: Descriptor 3, sub: in the service }
+    - id: desc
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 108, w: 140, h: 50, title: "" }
+      after:  { x: 206, y: 108, w: 140, h: 50, title: Description, sub: offset · flags }
+    - id: inode
+      kind: context
+      before: { x: 200, y: 18, w: 352, h: 236, title: audit.log, sub: the file }
+      after:  { x: 424, y: 108, w: 128, h: 50, title: Inode 71, sub: the old log }
+    - id: name
+      kind: concrete
+      before: { x: 226, y: 92, w: 300, h: 46, title: its name, sub: /var/log/audit.log }
+      after:  { x: 206, y: 14, w: 140, h: 50, title: audit.log, sub: a directory entry }
+    - id: fresh
+      kind: concrete
+      appears: after
+      before: { x: 424, y: 14, w: 128, h: 50, title: "" }
+      after:  { x: 424, y: 14, w: 128, h: 50, title: Inode 88, sub: the new log }
+    - id: blocks
+      kind: concrete
+      before: { x: 226, y: 164, w: 300, h: 46, title: its data, sub: gone after rm }
+      after:  { x: 424, y: 206, w: 128, h: 50, title: Disk blocks, sub: freed last }
+  edges:
+    - { from: fd, to: desc }
+    - { from: desc, to: inode }
+    - { from: name, to: fresh, label: names }
+    - { from: inode, to: blocks }
+
+code:
+  go:
+    before:
+      file: audit.go
+      source: |
+        // audit.go: append one line per payment event
+        type AuditLog struct {
+            mu sync.Mutex
+            f  *os.File
+        }
+
+        func Open(path string) (*AuditLog, error) {
+            f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+            if err != nil {
+                return nil, err
+            }
+            return &AuditLog{f: f}, nil
+        }
+
+        func (l *AuditLog) Append(line []byte) error {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            _, err := l.f.Write(line)
+            return err
+        }
+      roles: { fd: [2, 5], inode: [7, 13], name: [8, 8], blocks: [18, 18] }
+      change:
+        - { after: 18, add: ['    // cron: mv audit.log audit.log.1 every night. We still write to the old file.', '    // two nights later it is deleted and still growing: df 100%, du 3%'] }
+    after:
+      file: audit.go
+      source: |
+        type AuditLog struct {
+            mu   sync.Mutex
+            path string
+            f    *os.File
+        }
+
+        func (l *AuditLog) Append(line []byte) error {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            if err := l.reopenIfMoved(); err != nil {
+                return err
+            }
+            _, err := l.f.Write(line)
+            return err
+        }
+
+        // reopenIfMoved opens path again when it no longer names our file
+        func (l *AuditLog) reopenIfMoved() error {
+            named, errNamed := os.Stat(l.path) // follows the path
+            open, err := l.f.Stat()            // follows the descriptor
+            if err != nil {
+                return err
+            }
+            if errNamed == nil && os.SameFile(named, open) {
+                return nil
+            }
+            f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+            if err != nil {
+                return err
+            }
+            l.f.Close() // the last reference to the old file, if it was deleted
+            l.f = f
+            return nil
+        }
+      roles: { fd: [1, 5], desc: [13, 13], name: [19, 19], inode: [20, 26], fresh: [27, 30], blocks: [31, 31], append: [7, 15], compare: [19, 26], reopen: [27, 32], release: [31, 31] }
+    again:
+      file: audit.go
+      source: |
+        // night 1: mv audit.log audit.log.1. The next Append opens a new audit.log.
+        // night 2: audit.log.1 is replaced. Nobody has it open, so its space returns.
+    cost:
+      before: { text: "disk full · 19 GB that du cannot find", value: 0.9 }
+      after: { text: "2 files on disk, both have names", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`os.File` wraps a descriptor, and `os.OpenFile` sets close-on-exec for you. Every write is a system call, because `os.File` has no buffer. If you drop an `os.File` without closing it, the garbage collector may close it much later, so a leak can look like it comes and goes. Close it with `defer`.'
+      seenIn: '`os.SameFile`, `(*os.File).Fd`, `exec.Cmd.ExtraFiles` to hand descriptors to a child on purpose.'
+
+  python:
+    before:
+      file: audit.py
+      source: |
+        # audit.py: append one line per payment event
+        class AuditLog:
+            def __init__(self, path: str) -> None:
+                self.f = open(path, "ab", buffering=0)
+
+            def append(self, line: bytes) -> None:
+                self.f.write(line)
+      roles: { fd: [2, 4], inode: [3, 7], name: [4, 4], blocks: [7, 7] }
+      change:
+        - { after: 7, add: ['        # cron: mv audit.log audit.log.1 every night. We still write to the old file.', '        # two nights later it is deleted and still growing: df 100%, du 3%'] }
+    after:
+      file: audit.py
+      source: |
+        class AuditLog:
+            def __init__(self, path: str) -> None:
+                self.path = path
+                self.f = open(path, "ab", buffering=0)
+
+            def append(self, line: bytes) -> None:
+                if self._moved():
+                    fresh = open(self.path, "ab", buffering=0)
+                    self.f.close()  # the last reference to the old file, if it was deleted
+                    self.f = fresh
+                self.f.write(line)
+
+            def _moved(self) -> bool:
+                """True when path no longer names the file we have open."""
+                try:
+                    named = os.stat(self.path)  # follows the path
+                except FileNotFoundError:
+                    return True
+                return not os.path.samestat(named, os.fstat(self.f.fileno()))
+      roles: { fd: [2, 4], desc: [11, 11], name: [16, 16], inode: [13, 19], fresh: [8, 10], blocks: [9, 9], append: [6, 11], compare: [13, 19], reopen: [7, 10], release: [9, 9] }
+    again:
+      file: audit.py
+      source: |
+        # night 1: mv audit.log audit.log.1. The next append opens a new audit.log.
+        # night 2: audit.log.1 is replaced. Nobody has it open, so its space returns.
+    cost:
+      before: { text: "disk full · 19 GB that du cannot find", value: 0.9 }
+      after: { text: "2 files on disk, both have names", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: '`logging.handlers.WatchedFileHandler` does this check for you: it compares device and inode before each record. A Python file object usually adds a buffer on top of the descriptor, so after a fork both processes can hold the same unwritten bytes and write them twice. Flush before you fork.'
+      seenIn: '`WatchedFileHandler`, `os.dup2`, `pass_fds` in `subprocess`. Descriptors are close-on-exec by default since Python 3.4.'
+
+  typescript:
+    before:
+      file: audit.ts
+      source: |
+        // audit.ts: append one line per payment event
+        export class AuditLog {
+          private fd: number;
+
+          constructor(path: string) {
+            this.fd = openSync(path, "a", 0o640);
+          }
+
+          append(line: string): void {
+            writeSync(this.fd, line);
+          }
+        }
+      roles: { fd: [2, 3], inode: [5, 11], name: [6, 6], blocks: [10, 10] }
+      change:
+        - { after: 10, add: ['    // cron: mv audit.log audit.log.1 every night. We still write to the old file.', '    // two nights later it is deleted and still growing: df 100%, du 3%'] }
+    after:
+      file: audit.ts
+      source: |
+        export class AuditLog {
+          private fd: number;
+
+          constructor(private readonly path: string) {
+            this.fd = openSync(path, "a", 0o640);
+          }
+
+          append(line: string): void {
+            if (this.moved()) {
+              const fresh = openSync(this.path, "a", 0o640);
+              closeSync(this.fd); // the last reference to the old file, if it was deleted
+              this.fd = fresh;
+            }
+            writeSync(this.fd, line);
+          }
+
+          /** True when path no longer names the file we have open. */
+          private moved(): boolean {
+            const named = statSync(this.path, { bigint: true, throwIfNoEntry: false });
+            const open = fstatSync(this.fd, { bigint: true });
+            return named?.ino !== open.ino || named?.dev !== open.dev;
+          }
+        }
+      roles: { fd: [2, 6], desc: [14, 14], name: [19, 19], inode: [18, 22], fresh: [10, 12], blocks: [11, 11], append: [8, 15], compare: [18, 22], reopen: [9, 13], release: [11, 11] }
+    again:
+      file: audit.ts
+      source: |
+        // night 1: mv audit.log audit.log.1. The next append opens a new audit.log.
+        // night 2: audit.log.1 is replaced. Nobody has it open, so its space returns.
+    cost:
+      before: { text: "disk full · 19 GB that du cannot find", value: 0.9 }
+      after: { text: "2 files on disk, both have names", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: '`fs.appendFile(path, …)` opens and closes the file on every call, so it always follows the name. A stream from `fs.createWriteStream` opens once and keeps its descriptor, so it needs this check or a reopen signal. Most Node services log to standard output and leave rotation to the platform.'
+      seenIn: '`fs.openSync`, `FileHandle`, `createWriteStream`. The `stdio` option of `spawn` passes descriptors to a child.'
+
+  rust:
+    before:
+      file: audit.rs
+      source: |
+        // audit.rs: append one line per payment event
+        pub struct AuditLog {
+            file: File,
+        }
+
+        impl AuditLog {
+            pub fn open(path: &Path) -> io::Result<Self> {
+                let file = File::options().create(true).append(true).open(path)?;
+                Ok(Self { file })
+            }
+
+            pub fn append(&mut self, line: &[u8]) -> io::Result<()> {
+                self.file.write_all(line)
+            }
+        }
+      roles: { fd: [2, 4], inode: [6, 15], name: [8, 8], blocks: [13, 13] }
+      change:
+        - { after: 13, add: ['        // cron: mv audit.log audit.log.1 every night. We still write to the old file.', '        // two nights later it is deleted and still growing: df 100%, du 3%'] }
+    after:
+      file: audit.rs
+      source: |
+        use std::os::unix::fs::MetadataExt;
+
+        pub struct AuditLog {
+            path: PathBuf,
+            file: File,
+        }
+
+        impl AuditLog {
+            pub fn append(&mut self, line: &[u8]) -> io::Result<()> {
+                if self.moved()? {
+                    // the old File is dropped here, which closes its descriptor
+                    self.file = File::options().create(true).append(true).open(&self.path)?;
+                }
+                self.file.write_all(line)
+            }
+
+            /// True when `path` no longer names the file we have open.
+            fn moved(&self) -> io::Result<bool> {
+                let open = self.file.metadata()?; // follows the descriptor
+                Ok(match fs::metadata(&self.path) { // follows the path
+                    Ok(named) => (named.dev(), named.ino()) != (open.dev(), open.ino()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(e),
+                })
+            }
+        }
+      roles: { fd: [3, 6], desc: [14, 14], name: [20, 20], inode: [18, 25], fresh: [12, 12], blocks: [11, 12], append: [9, 15], compare: [18, 25], reopen: [10, 13], release: [11, 12] }
+    again:
+      file: audit.rs
+      source: |
+        // night 1: mv audit.log audit.log.1. The next append opens a new audit.log.
+        // night 2: audit.log.1 is replaced. Nobody has it open, so its space returns.
+    cost:
+      before: { text: "disk full · 19 GB that du cannot find", value: 0.9 }
+      after: { text: "2 files on disk, both have names", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: '`File` owns its descriptor and closes it when dropped, so leaks are rare and the replaced log is released by the assignment itself. Drop ignores errors from close. `File::try_clone` duplicates the descriptor, and the two `File` values share one offset.'
+      seenIn: '`std::os::fd::OwnedFd` and `AsFd`, `File::try_clone`, `Stdio::from(file)` to give a file to a child.'
+
+walk:
+  - text: A payment event arrives the morning after a rotation. The service has descriptor 3 open, as it has for weeks.
+    nodes: [fd, desc, inode]
+    edges: [fd>desc, desc>inode]
+    role: append
+  - text: "It asks two questions. Which inode does the path name now? Which inode does my descriptor lead to? The rename moved the name, so the answers differ."
+    nodes: [name, fresh, inode]
+    edges: [name>fresh, desc>inode]
+    role: compare
+  - text: It opens the path again. If no file has that name, the kernel creates one with a new inode. The new description starts with its own offset and with O_APPEND.
+    nodes: [name, fresh]
+    edges: [name>fresh]
+    role: reopen
+  - text: It closes the old descriptor. The old log still has the name audit.log.1, so it stays for a day. When cron replaces it, no name and no description are left, and the kernel frees the blocks.
+    nodes: [inode, blocks]
+    edges: [inode>blocks]
+    role: release
+
+checks:
+  overview:
+    question: You delete a 15 GB log file and df does not change. What is the most likely reason?
+    options:
+      - text: A process still has the file open. The space comes back when the last descriptor is closed.
+        correct: true
+        why: Right. rm removes the name. The data stays as long as an open file description points at the inode.
+      - text: The kernel frees deleted files in the background and needs a few minutes.
+        why: There is no such delay for a file nobody has open. Its space comes back when the delete runs.
+      - text: df shows cached numbers. du is the one to trust.
+        why: It is the other way round. du adds up files it can find by name, so it misses this one. df asks the file system.
+  engineer:
+    question: Two workers must append to one log file. Each opens it by path, without O_APPEND. What goes wrong?
+    options:
+      - text: Each open has its own offset, so the workers write over each other's lines.
+        correct: true
+        why: Right. Two opens make two descriptions. With O_APPEND the kernel moves to the end before every write, as one step.
+      - text: Nothing. The kernel keeps one offset for each file.
+        why: The offset lives in the open file description. The inode has a size, but no current position.
+      - text: The second open fails, because the file is already in use.
+        why: Linux lets any number of processes open the same file. Locks are separate and have to be requested.
+  deep:
+    question: "A service without O_APPEND has a 9 GB deleted log open. You run : > /proc/812/fd/3 and the space returns. The service then writes 100 bytes. What does the file look like?"
+    options:
+      - text: A little over 9 GB long, with a hole at the start that takes no disk space.
+        correct: true
+        why: Right. Truncating changed the inode. The offset in the service's description stayed at 9 GB, so the write landed there and everything before it is a hole.
+      - text: 100 bytes long, because truncating reset the offset to zero.
+        why: The offset belongs to the service's own description, and truncating through another one does not touch it. With O_APPEND this would be the result.
+      - text: The write fails, because the file was replaced.
+        why: The file is the same inode. Only its size changed.
+
+reference:
+  roles:
+    - role: Descriptor
+      example: "3, /proc/PID/fd/3"
+      job: A small number in one process's table. Carries only the close-on-exec flag.
+    - role: Open file description
+      example: "/proc/PID/fdinfo/3"
+      job: Made by open(). Holds the offset and status flags, and is shared after dup and fork.
+    - role: Inode
+      example: "ls -i, stat"
+      job: The file. Holds owner, mode, size, link count and the location of the data.
+    - role: Directory entry
+      example: "the names that ls prints"
+      job: Maps a name to an inode. One inode can have several names, or none.
+  useWhen:
+    - df and du disagree. Look for deleted files that are still open with lsof +L1.
+    - A process outlives the names of its files, as with rotated logs, replaced certificates and swapped config files.
+    - A process reports "too many open files". List /proc/PID/fd and see what piles up.
+  avoidWhen:
+    - Your platform collects standard output. Let it rotate the logs, and keep file handling out of the service.
+    - You can signal the process. Reopening on a signal costs nothing per write, and logrotate can send it from postrotate.
+  tradeoffs:
+    - Comparing path and descriptor adds two system calls to every write. For a busy log, check once a second.
+    - logrotate's copytruncate needs no change in the service, but lines written between the copy and the truncate can be lost.
+    - Sharing a description lets a parent and child append in turn without O_APPEND. It also means that a seek in one moves the other.
+  lookalikes:
+    - name: Path
+      how: Looked up each time you use it, and may lead to a different file tomorrow. A descriptor keeps leading to the same one.
+    - name: Hard link
+      how: A second name for the same inode. The file goes when the last name and the last open description are gone.
+    - name: Symbolic link
+      how: A small file that contains a path. It does not keep its target alive.
+---
+
+## [concept] The VFS and file descriptors
+
+**Behind every open file there are three objects. The <Term id="file-descriptor">descriptor</Term> is a number in your process. It points at an <Term id="open-file-description">open file description</Term>, which holds the position. That points at the <Term id="file-inode">inode</Term>, which is the file.**
+
+The path is used once, when you open the file. After that, renaming or deleting the path does not affect your descriptor.
+
+<Depth level={2}>
+Different calls touch different objects. `open` makes a new description. `dup` adds a descriptor that points at an existing one. `fork` copies the whole <Term id="descriptor-table">descriptor table</Term>, so parent and child share every description. `rm` removes a <Term id="directory-entry">directory entry</Term>. The inode and its data go away when no name and no description lead to it any more.
+</Depth>
+
+<Depth level={3}>
+The <Term id="virtual-file-system">VFS</Term> is the kernel layer that owns these objects. In the source they are `struct file` (the description), `struct dentry` (a name) and `struct inode`, plus `struct super_block` for each mounted file system. Each carries a table of function pointers that the file system fills in. That is how one `read()` works on ext4, on NFS, on a pipe and on a file in `/proc`.
+</Depth>
+
+## [problem] An audit log that is opened once
+
+A payments service writes one line for each event to `audit.log`. It opens the file at start and keeps it open, which saves an open and a close for every line.
+
+The author chose append mode and put a lock around the write. The code is correct, and it has run for months.
+
+<Depth level={2}>
+The model behind it is that the service has "the file audit.log" open. The variable, the path and the data feel like one thing. As long as nobody touches the path, you cannot tell the difference.
+</Depth>
+
+<Depth level={3}>
+Append mode matters here. `O_APPEND` is a flag on the description, and it makes the kernel move to the end of the file and write as one step. Two processes that each open the log this way do not overwrite each other on a local file system. NFS does not give that guarantee.
+</Depth>
+
+## [pain] Then the log gets rotated
+
+A nightly cron job renames `audit.log` to `audit.log.1`, which replaces the previous copy. The service keeps writing through its descriptor, now into `audit.log.1`.
+
+The next night that file loses its last name. The service still writes to it. The disk fills up, `df` says 100%, and `du` finds almost nothing.
+
+<Depth level={2}>
+`du` walks directories and adds up what it finds. A file with no name is not in any directory. `df` asks the file system how many blocks are in use, and those blocks are. The gap between the two is the size of the deleted files that are still open. `lsof +L1` lists them, with the process that holds each one.
+</Depth>
+
+<Depth level={3}>
+There is a way out that needs no restart. `: > /proc/PID/fd/3` opens the same inode through the descriptor's entry in `/proc` and truncates it, and the blocks are freed. It is safe for a log opened with `O_APPEND`. Without that flag, the next write lands at the old offset and leaves a <Term id="sparse-file">sparse file</Term>.
+</Depth>
+
+## [morph] From "the file" to three tables
+
+Drag the slider. The box called `audit.log` comes apart. The descriptor, the description and the old inode form one chain. The name has moved away and leads to a different inode.
+
+The new code compares the two ends. If the path and the descriptor lead to different inodes, it opens the path again.
+
+<Depth level={2}>
+Inode numbers are unique only inside one file system, so the check compares the device number too. A missing file counts as moved, because opening it will create it.
+</Depth>
+
+<Depth level={3}>
+Something can still happen between the check and the write. A rename in that gap sends one line to the old file. That is harmless here, since the old file is kept for a day. A gap like this is a real problem when the check decides about permissions, and there you should open first and check the descriptor.
+</Depth>
+
+## [walk] Follow the first line after a rotation
+
+One append, the morning after cron renamed the log. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Looking up the path is cheap. The kernel keeps recent names in the dentry cache, including names that do not exist, so the check usually needs no disk access. It costs two system calls, `stat` on the path and `fstat` on the descriptor.
+</Depth>
+
+## [again] The same rotation, followed
+
+Cron renames the file. The next line goes to a new `audit.log`. A night later the old copy is replaced, nobody has it open, and its space comes back at once.
+
+<Depth level={2}>
+The other common answer is a signal. The rotation tool renames the file and tells the service to reopen its log, often with `SIGHUP`. It needs no check per write, but it needs a signal handler and a rotation job that knows the process.
+</Depth>
+
+<Depth level={3}>
+Every process that holds a description counts, including children. A helper started without <Term id="close-on-exec">close-on-exec</Term> inherits the log's descriptor and keeps the old file alive after the service has closed it. Go, Python and Rust set the flag for files they open.
+</Depth>
+
+## [play] Delete an open file
+
+The service has an 8 GB log open on a 20 GB disk. Delete it, copy descriptors, open it twice, and watch which table changes.
+
+## [lens] What each language puts on top
+
+The descriptor is the same everywhere. The languages differ in who closes it and whether a buffer sits in front of it.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={3}>
+Closing a file does not put its data on the disk. `close` gives up the descriptor, and the data may stay in the page cache for a while. If a line must survive a power cut, call `fsync` before you report success.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-vfs-and-file-descriptors" />
+
+### Which call touches which table
+
+| Call | Descriptor | Description | Inode |
+|---|---|---|---|
+| `open` | new | new, offset 0 | found by name, or created |
+| `dup` | new | same | same |
+| `fork` | copied into the child | same | same |
+| `lseek`, `read`, `write` | same | offset moves | size and times may change |
+| `rename` | same | same | same, the name moves |
+| `unlink` (`rm`) | same | same | loses one name |
+| `close` | gone | gone if it was the last descriptor | freed if no name and no description is left |
+
+A process can run out of descriptors long before the disk is full. The limit per process is `ulimit -n`, and the current list is in `/proc/PID/fd`. If the list fills with sockets, some code path does not close its connections.
