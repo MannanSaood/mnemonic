@@ -1,0 +1,623 @@
+---
+title: Condition variables, semaphores and monitors
+track: operating-systems
+group: Concurrency
+order: 13
+summary: Every lock, semaphore and condition variable has to put a thread to sleep and wake it again. A wake is not stored, so the kernel compares a word in memory before it lets a thread sleep, and that closes the gap.
+intent: Build waits in which a wake can never fall into the gap between looking and sleeping, and skip the kernel when nobody waits.
+changeRequest: Give every tenant its own audit writer, so that a busy tenant cannot delay the others.
+languages: [go, python, typescript, rust]
+glossary: [futex, kernel-wait-queue, lost-wakeup, spurious-wakeup, condition-variable, counting-semaphore, monitor, system-call]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [operating-systems/races-and-critical-sections, concurrency/monitors-and-condition-variables]
+skills: [os, concurrency]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: operating-systems-condition-variables-semaphores-monitors
+  scenarios:
+    - try: "Predict, then run the writer once, the request twice and the writer again."
+      notice: "The wake finds nobody asleep. The writer then sleeps, and one event waits behind it."
+    - try: "Choose Sleep if unchanged and play the same order."
+      notice: "The word no longer says empty, so the kernel refuses to let the writer sleep. It looks again and finds the event."
+    - try: "Choose the version with a mark, and run the request twice while the writer is awake."
+      notice: "There is no mark in the word, so the request skips the wake. The system call count stays at zero."
+    - try: "Try every order and count calls."
+      notice: "One order in six gets stuck with a blind sleep, and none with a compare. The mark takes 1,000 busy events from 1,000 wake calls to 1."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: app
+      kind: client
+      before: { x: 8, y: 40, w: 112, h: 50, title: Request, sub: "adds an event" }
+      after:  { x: 8, y: 30, w: 112, h: 50, title: Request, sub: "adds an event" }
+    - id: word
+      kind: context
+      before: { x: 150, y: 14, w: 398, h: 246, title: "Wake signal", sub: "heard, or gone" }
+      after:  { x: 214, y: 30, w: 132, h: 50, title: Word, sub: "has it changed?" }
+    - id: writer
+      kind: concrete
+      before: { x: 172, y: 76, w: 354, h: 46, title: "Writer: look, then sleep" }
+      after:  { x: 440, y: 30, w: 112, h: 50, title: Writer, sub: "look, sleep" }
+    - id: queue
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 140, w: 150, h: 40, title: "" }
+      after:  { x: 204, y: 180, w: 152, h: 58, title: Kernel queue, sub: "compares first" }
+    - id: late
+      kind: concrete
+      appears: change
+      before: { x: 172, y: 180, w: 354, h: 50, title: "Quiet tenant", sub: "event 39 minutes late" }
+      after:  { x: 440, y: 180, w: 112, h: 58, title: Quiet tenant, sub: "on time" }
+  edges:
+    - { from: app, to: word, label: set }
+    - { from: writer, to: word, label: look }
+    - { from: app, to: queue, label: wake }
+    - { from: writer, to: queue, label: sleep }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: audit.go
+      source: |
+        // audit.go: requests add events, one goroutine ships them in batches
+        type Writer struct {
+            mu      sync.Mutex
+            pending []Event
+            wake    chan struct{}
+        }
+
+        func NewWriter() *Writer {
+            w := &Writer{wake: make(chan struct{})}
+            go w.run()
+            return w
+        }
+
+        func (w *Writer) Add(e Event) {
+            w.mu.Lock()
+            w.pending = append(w.pending, e)
+            w.mu.Unlock()
+            select {
+            case w.wake <- struct{}{}: // the writer is waiting, wake it
+            default: // it is not waiting, so it must be busy
+            }
+        }
+
+        func (w *Writer) run() {
+            for {
+                batch := w.take() // under the lock, leaves pending empty
+                if len(batch) == 0 {
+                    <-w.wake // sleep until the next event
+                    continue
+                }
+                ship(batch)
+            }
+        }
+
+        var audit = NewWriter() // shared by all tenants
+      roles: { app: [14, 20], writer: [26, 28], word: [5, 5] }
+      change:
+        - { line: 35, replace: "var audit = map[string]*Writer{} // one per tenant, filled at start" }
+    after:
+      file: audit.go
+      source: |
+        // audit.go: requests add events, one goroutine ships them in batches
+        type Writer struct {
+            mu      sync.Mutex
+            pending []Event
+            wake    chan struct{} // holds one wake
+        }
+
+        func NewWriter() *Writer {
+            w := &Writer{wake: make(chan struct{}, 1)}
+            go w.run()
+            return w
+        }
+
+        func (w *Writer) Add(e Event) {
+            w.mu.Lock()
+            w.pending = append(w.pending, e)
+            w.mu.Unlock()
+            select {
+            case w.wake <- struct{}{}: // leave a wake, even if nobody waits yet
+            default: // one is there already, and that is enough
+            }
+        }
+
+        func (w *Writer) run() {
+            for {
+                batch := w.take() // under the lock, leaves pending empty
+                if len(batch) == 0 {
+                    <-w.wake // returns at once if a wake was left
+                    continue
+                }
+                ship(batch)
+            }
+        }
+
+        var audit = map[string]*Writer{} // one per tenant, filled at start
+      roles: { app: [14, 20], writer: [26, 28], word: [9, 9], queue: [28, 28], late: [35, 35], look: [26, 27], put: [15, 17], wake: [18, 20], compare: [28, 29] }
+    again:
+      file: tenant.log
+      source: |
+        // tenant 4471, a quiet evening      unbuffered     buffer of 1
+        // 21:04:10  writer looks            nothing        nothing
+        // 21:04:10  request adds, wakes     nobody waits   wake is kept
+        // 21:04:10  writer goes to sleep    sleeps         returns at once
+        // event shipped                     21:43:32       21:04:10
+    cost:
+      before: { text: "an event shipped 39 minutes late", value: 0.95 }
+      after: { text: "shipped at once", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: One character
+      note: "An unbuffered channel hands over a value only if the other side is there. A buffer of one is the mark in the word: the wake stays until someone reads it. Goroutines wait in the Go runtime, so a blocked receive costs no system call of its own. When a thread of the runtime itself has nothing to run, it sleeps on a futex on Linux."
+      seenIn: "`signal.Notify` never blocks when it sends, so its documentation asks for a channel with enough buffer. `sync.Cond` and `x/sync/semaphore` cover the other two kinds of wait."
+
+  python:
+    before:
+      file: audit.py
+      source: |
+        # audit.py: requests add events, one thread ships them in batches
+        import threading
+
+        class Writer:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._pending: list[Event] = []
+                self._wake = threading.Condition()
+                threading.Thread(target=self._run, daemon=True).start()
+
+            def add(self, event: Event) -> None:
+                with self._lock:
+                    self._pending.append(event)
+                with self._wake:
+                    self._wake.notify()  # wake the writer
+
+            def _run(self) -> None:
+                while True:
+                    batch = self._take()  # under the lock, leaves pending empty
+                    if not batch:
+                        with self._wake:
+                            self._wake.wait()  # sleep until the next event
+                        continue
+                    ship(batch)
+
+        audit = Writer()  # shared by all tenants
+      roles: { app: [11, 15], writer: [19, 22], word: [8, 8] }
+      change:
+        - { line: 26, replace: "audit = {tenant: Writer() for tenant in tenants}" }
+    after:
+      file: audit.py
+      source: |
+        # audit.py: requests add events, one thread ships them in batches
+        import threading
+
+        class Writer:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._pending: list[Event] = []
+                self._wake = threading.Event()  # stays set until it is cleared
+                threading.Thread(target=self._run, daemon=True).start()
+
+            def add(self, event: Event) -> None:
+                with self._lock:
+                    self._pending.append(event)
+                self._wake.set()  # leave a wake, even if nobody waits yet
+
+            def _run(self) -> None:
+                while True:
+                    batch = self._take()  # under the lock, leaves pending empty
+                    if not batch:
+                        self._wake.wait()  # returns at once if it is set
+                        self._wake.clear()  # clear first, then look again
+                        continue
+                    ship(batch)
+
+        audit = {tenant: Writer() for tenant in tenants}
+      roles: { app: [11, 14], writer: [18, 21], word: [8, 8], queue: [20, 20], late: [25, 25], look: [18, 19], put: [12, 13], wake: [14, 14], compare: [20, 22] }
+    again:
+      file: tenant.log
+      source: |
+        # tenant 4471, a quiet evening      Condition      Event
+        # 21:04:10  writer looks            nothing        nothing
+        # 21:04:10  request adds, wakes     nobody waits   the event is set
+        # 21:04:10  writer goes to sleep    sleeps         returns at once
+        # event shipped                     21:43:32       21:04:10
+    cost:
+      before: { text: "an event shipped 39 minutes late", value: 0.95 }
+      after: { text: "shipped at once", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Pick the right object
+      note: "`Condition.notify` wakes threads that already wait and is forgotten otherwise. `Event` keeps a flag. A `Condition` is right too, if the check for pending events happens inside the same `with` block as the `wait`. `queue.Queue` does that for you, and it is the better choice when events can be shipped one at a time."
+      seenIn: "`threading.Event`, `threading.Semaphore`, whose `release` is counted even if nobody waits, and `queue.Queue`, which has conditions inside. On Linux, CPython 3.12 builds its locks on POSIX semaphores."
+
+  typescript:
+    before:
+      file: audit.ts
+      source: |
+        // audit.ts: the main thread adds events to a shared ring, a worker ships them
+        // signal[0] counts the events that were ever added
+
+        export function add(ring: Ring, signal: Int32Array, event: AuditEvent): void {
+          ring.push(event);
+          Atomics.add(signal, 0, 1);
+          Atomics.notify(signal, 0, 1); // wake the worker
+        }
+
+        export function run(ring: Ring, signal: Int32Array): never {
+          for (;;) {
+            const batch = ring.takeAll();
+            if (batch.length === 0) {
+              const now = Atomics.load(signal, 0);
+              Atomics.wait(signal, 0, now); // sleep until the next event
+              continue;
+            }
+            ship(batch);
+          }
+        }
+
+        startWriter(); // shared by all tenants
+      roles: { app: [4, 7], writer: [12, 15], word: [2, 2] }
+      change:
+        - { line: 22, replace: "for (const tenant of tenants) startWriter(tenant); // one worker each" }
+    after:
+      file: audit.ts
+      source: |
+        // audit.ts: the main thread adds events to a shared ring, a worker ships them
+        // signal[0] counts the events that were ever added
+
+        export function add(ring: Ring, signal: Int32Array, event: AuditEvent): void {
+          ring.push(event);
+          Atomics.add(signal, 0, 1);
+          Atomics.notify(signal, 0, 1); // wake the worker
+        }
+
+        export function run(ring: Ring, signal: Int32Array): never {
+          for (;;) {
+            const seen = Atomics.load(signal, 0); // read the word before looking
+            const batch = ring.takeAll();
+            if (batch.length === 0) {
+              Atomics.wait(signal, 0, seen); // returns at once if it has changed
+              continue;
+            }
+            ship(batch);
+          }
+        }
+
+        for (const tenant of tenants) startWriter(tenant); // one worker each
+      roles: { app: [4, 7], writer: [12, 15], word: [2, 2], queue: [15, 15], late: [22, 22], look: [12, 14], put: [5, 6], wake: [7, 7], compare: [15, 16] }
+    again:
+      file: tenant.log
+      source: |
+        // tenant 4471, a quiet evening      read late      read first
+        // 21:04:10  worker looks            nothing        count 8, nothing
+        // 21:04:10  main adds, notifies     count 9        count 9
+        // 21:04:10  worker goes to sleep    9 is 9, sleeps 9 is not 8, returns
+        // event shipped                     21:43:32       21:04:10
+    cost:
+      before: { text: "an event shipped 39 minutes late", value: 0.95 }
+      after: { text: "shipped at once", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Only with shared memory
+      note: "`Atomics.wait` is the futex wait of JavaScript, with the same compare. It protects you only if the value you pass was read before you looked for work. It returns `ok`, `not-equal` or `timed-out`. Between threads that exchange messages with `postMessage` the problem does not come up, because messages are queued."
+      seenIn: "`Atomics.wait` and `Atomics.notify` on a `SharedArrayBuffer`. V8 implements them itself, with mutexes and condition variables, on every platform. Browsers do not allow `Atomics.wait` on the main thread, and `Atomics.waitAsync` is the version that does not block."
+
+  rust:
+    before:
+      file: audit.rs
+      source: |
+        // audit.rs: requests add events, one thread ships them in batches
+        use atomic_wait::{wait, wake_one};
+
+        pub struct Writer {
+            pending: Mutex<Vec<Event>>,
+            signal: AtomicU32, // counts the events that were ever added
+        }
+
+        impl Writer {
+            pub fn add(&self, event: Event) {
+                self.pending.lock().unwrap().push(event);
+                self.signal.fetch_add(1, Release);
+                wake_one(&self.signal); // wake the writer
+            }
+
+            fn run(&self) {
+                loop {
+                    let batch = mem::take(&mut *self.pending.lock().unwrap());
+                    if batch.is_empty() {
+                        let now = self.signal.load(Acquire);
+                        wait(&self.signal, now); // sleep until the next event
+                        continue;
+                    }
+                    ship(batch);
+                }
+            }
+        }
+
+        static AUDIT: LazyLock<Arc<Writer>> = LazyLock::new(start_writer); // all tenants
+      roles: { app: [10, 13], writer: [18, 21], word: [6, 6] }
+      change:
+        - { line: 29, replace: "static AUDIT: LazyLock<HashMap<TenantId, Arc<Writer>>> = LazyLock::new(start_writers);" }
+    after:
+      file: audit.rs
+      source: |
+        // audit.rs: requests add events, one thread ships them in batches
+        use atomic_wait::{wait, wake_one};
+
+        pub struct Writer {
+            pending: Mutex<Vec<Event>>,
+            signal: AtomicU32, // counts the events that were ever added
+        }
+
+        impl Writer {
+            pub fn add(&self, event: Event) {
+                self.pending.lock().unwrap().push(event);
+                self.signal.fetch_add(1, Release);
+                wake_one(&self.signal); // wake the writer
+            }
+
+            fn run(&self) {
+                loop {
+                    let seen = self.signal.load(Acquire); // read the word before looking
+                    let batch = mem::take(&mut *self.pending.lock().unwrap());
+                    if batch.is_empty() {
+                        wait(&self.signal, seen); // returns at once if it has changed
+                        continue;
+                    }
+                    ship(batch);
+                }
+            }
+        }
+
+        static AUDIT: LazyLock<HashMap<TenantId, Arc<Writer>>> = LazyLock::new(start_writers);
+      roles: { app: [10, 13], writer: [18, 21], word: [6, 6], queue: [21, 21], late: [29, 29], look: [18, 20], put: [11, 12], wake: [13, 13], compare: [21, 22] }
+    again:
+      file: tenant.log
+      source: |
+        // tenant 4471, a quiet evening      read late      read first
+        // 21:04:10  writer looks            nothing        count 8, nothing
+        // 21:04:10  request adds, wakes     count 9        count 9
+        // 21:04:10  writer goes to sleep    9 is 9, sleeps 9 is not 8, returns
+        // event shipped                     21:43:32       21:04:10
+    cost:
+      before: { text: "an event shipped 39 minutes late", value: 0.95 }
+      after: { text: "shipped at once", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Usually in std
+      note: "The small `atomic-wait` crate gives you the kernel's wait and wake on Linux, FreeBSD, Windows and macOS. You rarely need it. `std::thread::park` keeps one wake for you, and `Condvar::wait_while` does the whole loop. On Linux, `Mutex`, `Condvar` and `park` in the standard library are each a word and two futex calls."
+      seenIn: "`std::thread::park` and `Thread::unpark`, where an unpark that comes first makes the next park return at once. `std::sync::Condvar` reads its counter before it releases the lock, for the reason in this lesson."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The writer looks for events and finds none. It decides to sleep on what it has seen. From here on, that knowledge can be out of date.
+    nodes: [writer, word]
+    edges: [writer>word]
+    role: look
+  - text: A request adds an event and changes the word. The change stays in memory, whether or not anybody is listening. It happens before the wake, so whoever hears the wake also finds the event.
+    nodes: [app, word]
+    edges: [app>word]
+    role: put
+  - text: The request sends the wake. On Linux the kernel looks in the queue for this word and finds nobody, because the writer is not asleep yet. The wake is over and leaves nothing behind.
+    nodes: [app, queue]
+    edges: [app>queue]
+    role: wake
+  - text: Now the writer asks to sleep and says what it expects the word to be. The word has changed, so the call returns at once. If it had not, the writer would be in the queue by the time any later wake looks there.
+    nodes: [writer, queue, word]
+    edges: [writer>queue]
+    role: compare
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A thread calls wake while nobody is asleep. What is left of that wake a moment later?
+    options:
+      - text: Nothing, unless the caller also changed something in memory that the other thread will compare.
+        correct: true
+        why: Right. The kernel wakes who is in the queue now. Whatever must be remembered has to be in the word.
+      - text: The kernel keeps it and gives it to the next thread that sleeps.
+        why: A semaphore works that way, because it keeps a count in memory. The plain wake call does not.
+      - text: The call fails, so the caller can try again.
+        why: It succeeds and reports that it woke zero threads. Trying again later would be guessing.
+  engineer:
+    question: "A worker runs `if queue is empty: wait(word, read(word))`, and the read of the word happens inside that call. Events still get stuck sometimes. Why?"
+    options:
+      - text: The word is read after the queue was checked, so a change in between is already in the expected value.
+        correct: true
+        why: Right. The compare then succeeds, and the thread sleeps. Read the word first, check the queue, and pass the value you read.
+      - text: The kernel does not compare atomically with going to sleep.
+        why: It does. The check and the start of the sleep are one step for other calls on the same word.
+      - text: Every wait can return for no reason.
+        why: It can, and that only leads to one more look at the queue. It cannot leave an event stuck.
+  deep:
+    question: How does the Linux kernel make "compare, then sleep" one step for a wake that comes at the same moment?
+    options:
+      - text: It holds the lock of the queue while it reads the word and adds the thread. A wake that might find a waiter takes the same lock.
+        correct: true
+        why: Right. So the waker comes either before, and then the word has changed, or after, and then the thread is in the queue.
+      - text: It turns off interrupts on all cores while it compares.
+        why: Stopping every core for each wait would be far too expensive. A lock per hash bucket is enough.
+      - text: It copies the word into the kernel and polls the copy.
+        why: The kernel reads the word once in the wait call. After that the thread sleeps until something wakes it.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: The word
+      example: a counter, a flag, a buffer of one
+      job: Records in ordinary memory that something happened.
+    - role: Waiter
+      example: the audit writer
+      job: Reads the word, looks for work, and asks to sleep with the value it read.
+    - role: Waker
+      example: a request
+      job: Changes the shared state, changes the word, then wakes.
+    - role: Kernel queue
+      example: a futex hash bucket on Linux
+      job: Holds the sleeping threads, and compares the word before it adds one.
+  useWhen:
+    - You review or debug code that waits, and want to know whether a wake can be lost.
+    - You choose between a condition variable, a semaphore, an event and a channel.
+    - A profile shows many futex calls, and you want to know what they mean.
+  avoidWhen:
+    - A blocking queue or a channel already does the job. Use it.
+    - The wait is for data on a socket or a file. The kernel has other calls for that, such as epoll.
+  tradeoffs:
+    - Sleeping frees the core, and costs two switches and a wake. For a wait of well under a microsecond, a short spin can be cheaper.
+    - A mark for "somebody sleeps" saves a call on every wake, and makes the protocol harder to get right.
+    - A timeout on every wait hides a lost wake as a delay. It limits the damage and does not fix the bug.
+  lookalikes:
+    - name: Wake sent to the wrong thread
+      how: There the wake is heard, by a thread that cannot use it. The lesson on monitors shows that case.
+    - name: Deadlock
+      how: In a deadlock each thread waits for something that another one holds. Here nobody holds anything, and one new event frees the writer.
+    - name: Slow consumer
+      how: A slow consumer has a growing backlog and uses its core. A sleeping one shows no CPU at all.
+---
+
+## [concept] The gap between looking and sleeping
+
+**A thread that waits does two things: it looks, and then it sleeps. If the news arrives between the two, the wake finds nobody asleep, and the thread sleeps through it. The kernel closes this gap by comparing a word in memory before it lets the thread sleep.**
+
+Locks, <Term id="condition-variable">condition variables</Term>, <Term id="counting-semaphore">semaphores</Term> and <Term id="monitor">monitors</Term> all need this. How to use them is covered in [Monitors and condition variables](/concurrency/monitors-and-condition-variables/) and [Semaphores and reader-writer locks](/concurrency/semaphores-and-rw-locks/). This lesson is about the part below them.
+
+<Depth level={2}>
+On Linux that part is the <Term id="futex">futex</Term>, a 32-bit number in your program's own memory. Two calls work on it. Wait says "put me to sleep if the number is still 7". Wake says "wake one thread that sleeps on this number".
+
+The number itself is read and changed with ordinary atomic instructions. So a lock that nobody else wants is taken and released without a <Term id="system-call">system call</Term>. The kernel comes in only when somebody has to sleep.
+</Depth>
+
+<Depth level={3}>
+Windows has the same idea under the name `WaitOnAddress`. In both cases the kernel gives the number no meaning. Whether 1 means "locked", "events are there" or "one permit left" is up to the library, and that is why one mechanism carries locks, semaphores and condition variables.
+</Depth>
+
+## [problem] One writer for the audit log
+
+A service records who did what. Requests add audit events to a list, and one writer ships them in batches, so that requests never wait for the network. When the list is empty, the writer sleeps until a request wakes it.
+
+It has run for a year. Events arrive all day and are shipped within milliseconds.
+
+<Depth level={2}>
+<Lang only="go">`Add` never blocks, because of the `default` branch. The comment there says "it is not waiting, so it must be busy". That looks safe, since a busy writer checks the list again when it is done.</Lang>
+<Lang only="python">The list has a lock of its own, and the condition is used only as a doorbell. Each `with` block is correct by itself.</Lang>
+<Lang only="typescript">The worker is a real thread, so it may block in `Atomics.wait`. The author knows that this call compares, and passes it the current value.</Lang>
+<Lang only="rust">The author knows that `wait` compares, and passes it the current value of the signal.</Lang>
+</Depth>
+
+<Depth level={3}>
+A thread that sleeps is in a <Term id="kernel-wait-queue">wait queue</Term> and is not runnable, so the scheduler does not consider it. Ten thousand sleeping threads use no CPU. They also have no way to notice anything, so everything depends on the wake.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** give every tenant its own writer, so that a busy tenant cannot delay the others.
+
+The marked line is the only change. Soon a customer reports that an audit event appeared 39 minutes late. The writer was not busy, and nothing is in the error log.
+
+<Depth level={2}>
+The writer looked and found nothing. Before it was asleep, a request added an event and rang. Nobody was listening yet. Then the writer went to sleep. This is a <Term id="lost-wakeup">lost wakeup</Term>.
+
+It also happened with the shared writer, and the next event freed it a few milliseconds later. A quiet tenant has no next event for 39 minutes. The change made an old bug visible.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Between `take` returning and the receive starting, the goroutine is not a waiting receiver. A non-blocking send to an unbuffered channel succeeds only if one is waiting, so `default` runs.</Lang>
+<Lang only="python">`notify` wakes threads that are in `wait` at that moment. The list was checked outside the condition's lock, so `add` can append and notify before the writer gets there.</Lang>
+<Lang only="typescript">`Atomics.wait` does compare. But `now` is read after the ring was checked, so it already includes the new event. The compare finds 9 where it expects 9, and lets the worker sleep.</Lang>
+<Lang only="rust">`wait` does compare. But `now` is read after the list was checked, so it already includes the new event. The compare finds 9 where it expects 9, and lets the thread sleep.</Lang>
+
+In the playground, one of the six possible orders does this. On a real machine the gap is tiny, and it takes many events to hit it once.
+</Depth>
+
+## [morph] From a shout to a mark in memory
+
+Drag the slider. The wake signal turns into two things. One is a word in memory that records that something happened. The other is the kernel's queue, which compares the word before it lets anyone in.
+
+<Lang only="go">In the code it is a buffer of one. The wake now stays in the channel until the writer reads it.</Lang>
+<Lang only="python">In the code, an `Event` replaces the condition. It stays set until the writer clears it.</Lang>
+<Lang only="typescript">In the code, one line moves up. The worker reads the word before it looks for events.</Lang>
+<Lang only="rust">In the code, one line moves up. The writer reads the word before it looks for events.</Lang>
+
+<Depth level={2}>
+The order is the same in every correct wait. The waiter reads the word, looks for work, and sleeps only if the word is unchanged. The waker does the reverse: it adds the work, changes the word, then wakes. Swap the lines on either side and the gap is back.
+
+A <Term id="spurious-wakeup">wait may also return for no reason</Term>, so always look again after it. All four versions here do, because they are loops.
+</Depth>
+
+<Depth level={3}>
+Inside Linux, wait takes a lock on the queue for that word, reads the word again and compares. If it is unchanged, the kernel adds the thread to the queue, releases the lock and switches to another thread. A wake that could find a waiter takes the same lock. So it comes entirely before, and the compare fails, or entirely after, and the thread is in the queue.
+
+The kernel also counts waiters. If the count is zero, a wake returns without taking the lock at all.
+</Depth>
+
+## [walk] Follow the wake that nobody heard
+
+The bad order from above, with the compare in place. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The buffer and the word are two different things, and both matter. The word tells the writer to look again. The lock around the list makes sure that what it finds is complete.
+</Depth>
+
+## [again] The quiet tenant, again
+
+The same evening and the same unlucky moment. The writer asks to sleep, is told that something has changed, looks again and ships the event.
+
+<Depth level={2}>
+There is one more thing to gain. A wake is a system call, and most of them find nobody. If a waiter leaves a mark before it sleeps, the waker can check the mark and skip the call.
+
+Rust's standard mutex on Linux does this with three values: free, locked, and locked with somebody waiting. Unlock makes the system call only when it finds the third.
+</Depth>
+
+<Depth level={3}>
+To see it on a live process, count the calls for a few seconds with `strace -f -c -e trace=futex -p <pid>`. Many futex calls mean that threads often have to sleep or be woken, which usually points to a contended lock or to work handed over in very small pieces. Tracing slows the process down, so keep it short in production.
+</Depth>
+
+## [play] Stand in the gap
+
+You are the scheduler. Decide after every line which thread runs next, and get an event stuck behind the sleeping writer.
+
+Then change how the writer goes to sleep, and try to do it again.
+
+## [lens] Which waits remember
+
+Each language has waits that remember a wake and waits that do not. The bug in this lesson is choosing the second kind and using it like the first.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="operating-systems-condition-variables-semaphores-monitors" />
+
+### What happens to a wake when nobody waits
+
+| Tool | A wake with nobody waiting | So you must |
+|---|---|---|
+| Condition variable | Is gone | Check the state under the lock, then wait under the same lock |
+| Futex wake | Is gone | Change the word first |
+| Event, park, channel with a buffer of one | Is kept once | Look for all the work after each wake |
+| Semaphore | Is counted | Take one unit of work per permit |
+
+### How a library builds the others from a word
+
+| Tool | The word holds | Sleep when |
+|---|---|---|
+| Mutex | Free, locked, or locked with waiters | It is locked |
+| Semaphore | The number of permits | It is zero |
+| Condition variable | A counter that changes with each signal | It is still the value read before the lock was released |
+
+The last row is how Rust's standard `Condvar` works on Linux. A monitor is a mutex and one or more condition variables around the same data.
