@@ -30,9 +30,9 @@ const CSS = `
 
 const ENTRY: Record<Entry, string> = { property: "@property", cached: "@cached_property", method: "method", value: "plain value", none: "nothing" };
 const CODE: Record<Entry, string> = {
-  property: "class Invoice:\n    @property\n    def tax(self): return tax_service.quote(self)",
-  cached: "class Invoice:\n    @cached_property\n    def tax(self): return tax_service.quote(self)",
-  method: "class Invoice:\n    def tax(self): return tax_service.quote(self)",
+  property: "class Invoice:\n    @property\n    def tax(self):\n        return tax_service.quote(self)",
+  cached: "class Invoice:\n    @cached_property\n    def tax(self):\n        return tax_service.quote(self)",
+  method: "class Invoice:\n    def tax(self):\n        return tax_service.quote(self)",
   value: "class Invoice:\n    tax = 0",
   none: "class Invoice:\n    pass",
 };
