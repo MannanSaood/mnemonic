@@ -1,0 +1,545 @@
+---
+title: Life of a kubectl apply
+track: kubernetes
+group: Control plane
+order: 7
+summary: No component runs a rollout from start to end. Each one watches the API server, does its one step and writes the result back. So a stuck rollout is found by asking which record has not been written.
+intent: Read the records of a rollout in the order they are written, find the first missing one, and send the problem to whoever can fix it.
+changeRequest: When a deploy is stuck, send the alert to the team that can fix it, with the reason.
+languages: [go, python, typescript, rust]
+glossary: [k8s-status-condition, observed-generation, kube-apiserver-role, controller-manager-role, pod-binding, kubelet-role, endpoint-slice, watch-stream]
+
+prerequisites: [kubernetes/control-plane-components, kubernetes/api-objects-labels-ownership]
+skills: [kubernetes, debugging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: kubernetes-life-of-a-kubectl-apply
+  scenarios:
+    - try: "In the first stuck rollout, open Node name set before anything else."
+      notice: "It is written, so the three records above it must be too. One look cleared half the chain."
+    - try: "In the second one, look at the pods."
+      notice: "There are none to describe. The reason sits one record earlier, on the ReplicaSet, whose controller was refused."
+    - try: "Compare the third and the fourth. Both stop at the node name."
+      notice: "One left a message and the other left nothing. A message means it tried. Silence means nobody looked."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 124, h: 52, title: deploy bot, sub: "apply, then wait" }
+      after:  { x: 12, y: 20, w: 126, h: 52, title: deploy bot, sub: reads the records }
+    - id: context
+      kind: context
+      before: { x: 214, y: 18, w: 334, h: 236, title: kubectl apply, sub: imagined as one long call }
+      after:  { x: 424, y: 20, w: 124, h: 52, title: API server, sub: holds them all }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 20, w: 134, h: 52, title: "" }
+      after:  { x: 214, y: 20, w: 134, h: 52, title: first missing, sub: names who to ask }
+    - id: controllers
+      kind: concrete
+      before: { x: 234, y: 66, w: 294, h: 36, title: creates the pods }
+      after:  { x: 12, y: 126, w: 164, h: 52, title: controllers, sub: ReplicaSet · pods }
+    - id: scheduler
+      kind: concrete
+      before: { x: 234, y: 112, w: 294, h: 36, title: finds a node }
+      after:  { x: 198, y: 126, w: 164, h: 52, title: scheduler, sub: node name }
+    - id: kubelet
+      kind: concrete
+      before: { x: 234, y: 158, w: 294, h: 36, title: starts them }
+      after:  { x: 384, y: 126, w: 164, h: 52, title: kubelet, sub: containers · ready }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 234, y: 204, w: 294, h: 36, title: guess who to alert }
+      after:  { x: 12, y: 208, w: 536, h: 44, title: right team and reason, sub: read from the record that stopped }
+  edges:
+    - { from: client, to: strategy, label: asks }
+    - { from: strategy, to: context, label: reads }
+    - { from: controllers, to: context }
+    - { from: scheduler, to: context }
+    - { from: kubelet, to: context }
+
+code:
+  go:
+    before:
+      file: deploybot.go
+      source: |
+        // deploybot.go: apply, wait, and report a timeout
+        func (b *Bot) Deploy(ctx context.Context, app App) error {
+            if err := b.kube.Apply(ctx, app); err != nil {
+                return fmt.Errorf("apply %s: %w", app.Name, err)
+            }
+            deadline := time.Now().Add(10 * time.Minute)
+            for time.Now().Before(deadline) {
+                if b.kube.Available(ctx, app.Name) == app.Replicas {
+                    return nil
+                }
+                time.Sleep(5 * time.Second)
+            }
+            team := "platform"
+            b.page(team, app.Name+" timed out") // someone will find out why
+            return ErrStuck
+        }
+      roles: { client: [2, 2], context: [3, 5], controllers: [7, 12], scheduler: [7, 12], kubelet: [8, 8], change: [13, 14] }
+      change:
+        - { after: 13, add: ['    events := b.kube.Events(ctx, app.Name)', '    if strings.Contains(events, "pull") || strings.Contains(events, "probe") {', '        team = app.Team // and quota? and no node? and when the events have expired?', '    }'] }
+    after:
+      file: stuck.go
+      source: |
+        // stuck.go: read the records in the order they are written
+        type Stuck struct{ Record, Team, Why string }
+
+        func firstMissing(app App, d *appsv1.Deployment, rs *appsv1.ReplicaSet, pods []corev1.Pod, endpoints int) *Stuck {
+            if d.Status.ObservedGeneration < d.Generation || rs == nil {
+                return &Stuck{"ReplicaSet", "platform", "the deployment controller has not acted"}
+            }
+            if len(pods) < int(*rs.Spec.Replicas) {
+                return &Stuck{"pods", app.Team, rsMessage(rs, appsv1.ReplicaSetReplicaFailure)}
+            }
+            for _, p := range pods {
+                if p.Spec.NodeName == "" {
+                    return &Stuck{"node name", "platform", podMessage(p, corev1.PodScheduled)}
+                }
+                for _, c := range p.Status.ContainerStatuses {
+                    if w := c.State.Waiting; w != nil {
+                        return &Stuck{"containers", app.Team, w.Reason + ": " + w.Message}
+                    }
+                }
+                if !podTrue(p, corev1.PodReady) {
+                    return &Stuck{"ready", app.Team, podMessage(p, corev1.PodReady)}
+                }
+            }
+            if endpoints < len(pods) {
+                return &Stuck{"endpoints", app.Team, "the Service selector does not match the pods"}
+            }
+            return nil
+        }
+      roles: { client: [4, 4], context: [4, 4], strategy: [4, 28], controllers: [5, 10], scheduler: [12, 14], kubelet: [15, 22], change: [2, 2], replicaset: [5, 7], pods: [8, 10], node: [12, 14], start: [15, 22], endpoints: [24, 26] }
+    again:
+      file: deploybot.go
+      source: |
+        // deploybot.go: after the deadline, or at any moment before it
+        if s := firstMissing(app, dep, rs, pods, endpoints); s != nil {
+            if s.Why == "" {
+                s.Team, s.Why = "platform", "no message: the component has not acted"
+            }
+            b.page(s.Team, fmt.Sprintf("%s stopped at %s: %s", app.Name, s.Record, s.Why))
+        }
+    cost:
+      before: { text: every timeout pages the platform team, value: 0.85 }
+      after: { text: one alert to the right team, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The API types come straight from `k8s.io/api`, so each check is a field access. `rsMessage`, `podMessage` and `podTrue` are three-line loops over `Status.Conditions`. Pointers such as `rs.Spec.Replicas` are filled in by API server defaults on anything you read back.'
+      seenIn: '`kubectl rollout status` reads the Deployment''s status and stops there. `kubectl describe` prints the conditions and events of one object at a time.'
+
+  python:
+    before:
+      file: deploybot.py
+      source: |
+        # deploybot.py: apply, wait, and report a timeout
+        def deploy(app: App) -> None:
+            kube.apply(app)
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                if kube.available(app.name) == app.replicas:
+                    return
+                time.sleep(5)
+            team = "platform"
+            page(team, f"{app.name} timed out")  # someone will find out why
+            raise RolloutStuck(app.name)
+      roles: { client: [2, 2], context: [3, 3], controllers: [5, 8], scheduler: [5, 8], kubelet: [6, 6], change: [9, 10] }
+      change:
+        - { after: 9, add: ['    events = kube.events(app.name)', '    if "pull" in events or "probe" in events:', '        team = app.team  # and quota? and no node? and when the events have expired?'] }
+    after:
+      file: stuck.py
+      source: |
+        # stuck.py: read the records in the order they are written
+        class Stuck(NamedTuple):
+            record: str
+            team: str
+            why: str
+
+
+        def first_missing(app, dep, rs, pods, endpoints: int) -> Stuck | None:
+            if (dep.status.observed_generation or 0) < dep.metadata.generation or rs is None:
+                return Stuck("ReplicaSet", "platform", "the deployment controller has not acted")
+            if len(pods) < rs.spec.replicas:
+                return Stuck("pods", app.team, message(rs, "ReplicaFailure"))
+            for p in pods:
+                if not p.spec.node_name:
+                    return Stuck("node name", "platform", message(p, "PodScheduled"))
+                for c in p.status.container_statuses or []:
+                    if w := c.state.waiting:
+                        return Stuck("containers", app.team, f"{w.reason}: {w.message}")
+                if not is_true(p, "Ready"):
+                    return Stuck("ready", app.team, message(p, "Ready"))
+            if endpoints < len(pods):
+                return Stuck("endpoints", app.team, "the Service selector does not match the pods")
+            return None
+      roles: { client: [8, 8], context: [8, 8], strategy: [8, 23], controllers: [9, 12], scheduler: [14, 15], kubelet: [16, 20], change: [2, 5], replicaset: [9, 10], pods: [11, 12], node: [14, 15], start: [16, 20], endpoints: [21, 22] }
+    again:
+      file: deploybot.py
+      source: |
+        # deploybot.py: after the deadline, or at any moment before it
+        if stuck := first_missing(app, dep, rs, pods, endpoints):
+            if not stuck.why:
+                stuck = stuck._replace(team="platform", why="no message: the component has not acted")
+            page(stuck.team, f"{app.name} stopped at {stuck.record}: {stuck.why}")
+    cost:
+      before: { text: every timeout pages the platform team, value: 0.85 }
+      after: { text: one alert to the right team, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The official `kubernetes` client returns None for empty lists and unset fields, so a pod that no kubelet has touched has `container_statuses` of None. Treat None as "not written yet". `message` and `is_true` search `status.conditions` by type.'
+      seenIn: 'The official `kubernetes` client: `CoreV1Api.list_namespaced_pod` and `AppsV1Api.list_namespaced_replica_set`, with a label selector.'
+
+  typescript:
+    before:
+      file: deploybot.ts
+      source: |
+        // deploybot.ts: apply, wait, and report a timeout
+        export async function deploy(app: App): Promise<void> {
+          await kube.apply(app);
+          const deadline = Date.now() + 600_000;
+          while (Date.now() < deadline) {
+            if ((await kube.available(app.name)) === app.replicas) return;
+            await setTimeout(5_000); // from node:timers/promises
+          }
+          let team = "platform";
+          await page(team, `${app.name} timed out`); // someone will find out why
+          throw new RolloutStuck(app.name);
+        }
+      roles: { client: [2, 2], context: [3, 3], controllers: [5, 8], scheduler: [5, 8], kubelet: [6, 6], change: [9, 10] }
+      change:
+        - { after: 9, add: ['  const events = await kube.events(app.name);', '  if (/pull|probe/.test(events)) {', '    team = app.team; // and quota? and no node? and when the events have expired?', '  }'] }
+    after:
+      file: stuck.ts
+      source: |
+        // stuck.ts: read the records in the order they are written
+        export interface Stuck { record: string; team: string; why: string }
+
+        export function firstMissing(app: App, dep: V1Deployment, rs: V1ReplicaSet | undefined, pods: V1Pod[], endpoints: number): Stuck | null {
+          if ((dep.status?.observedGeneration ?? 0) < (dep.metadata?.generation ?? 0) || !rs) {
+            return { record: "ReplicaSet", team: "platform", why: "the deployment controller has not acted" };
+          }
+          if (pods.length < (rs.spec?.replicas ?? 1)) {
+            return { record: "pods", team: app.team, why: message(rs.status, "ReplicaFailure") };
+          }
+          for (const p of pods) {
+            if (!p.spec?.nodeName) {
+              return { record: "node name", team: "platform", why: message(p.status, "PodScheduled") };
+            }
+            for (const c of p.status?.containerStatuses ?? []) {
+              const w = c.state?.waiting;
+              if (w) return { record: "containers", team: app.team, why: `${w.reason}: ${w.message ?? ""}` };
+            }
+            if (!isTrue(p.status, "Ready")) {
+              return { record: "ready", team: app.team, why: message(p.status, "Ready") };
+            }
+          }
+          if (endpoints < pods.length) {
+            return { record: "endpoints", team: app.team, why: "the Service selector does not match the pods" };
+          }
+          return null;
+        }
+      roles: { client: [4, 4], context: [4, 4], strategy: [4, 27], controllers: [5, 10], scheduler: [12, 14], kubelet: [15, 21], change: [2, 2], replicaset: [5, 7], pods: [8, 10], node: [12, 14], start: [15, 21], endpoints: [23, 25] }
+    again:
+      file: deploybot.ts
+      source: |
+        // deploybot.ts: after the deadline, or at any moment before it
+        const stuck = firstMissing(app, dep, rs, pods, endpoints);
+        if (stuck) {
+          const team = stuck.why ? stuck.team : "platform";
+          const why = stuck.why || "no message: the component has not acted";
+          await page(team, `${app.name} stopped at ${stuck.record}: ${why}`);
+        }
+    cost:
+      before: { text: every timeout pages the platform team, value: 0.85 }
+      after: { text: one alert to the right team, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The generated types in `@kubernetes/client-node` mark almost every field optional. That is honest, because a missing field here means a component has not written it yet. `message` and `isTrue` are small helpers that find a condition by type.'
+      seenIn: '`@kubernetes/client-node` types `V1Deployment`, `V1ReplicaSet` and `V1Pod`.'
+
+  rust:
+    before:
+      file: deploybot.rs
+      source: |
+        // deploybot.rs: apply, wait, and report a timeout
+        pub async fn deploy(bot: &Bot, app: &App) -> anyhow::Result<()> {
+            bot.kube.apply(app).await?;
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while Instant::now() < deadline {
+                if bot.kube.available(&app.name).await? == app.replicas {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let mut team = "platform";
+            bot.page(team, &format!("{} timed out", app.name)).await?; // someone will find out why
+            anyhow::bail!("{} is stuck", app.name)
+        }
+      roles: { client: [2, 2], context: [3, 3], controllers: [5, 10], scheduler: [5, 10], kubelet: [6, 6], change: [11, 12] }
+      change:
+        - { after: 11, add: ['    let events = bot.kube.events(&app.name).await?;', '    if events.contains("pull") || events.contains("probe") {', '        team = &app.team; // and quota? and no node? and when the events have expired?', '    }'] }
+    after:
+      file: stuck.rs
+      source: |
+        // stuck.rs: read the records in the order they are written
+        pub struct Stuck { pub record: &'static str, pub team: String, pub why: String }
+
+        pub fn first_missing(app: &App, dep: &Deployment, rs: Option<&ReplicaSet>, pods: &[Pod], endpoints: usize) -> Option<Stuck> {
+            let stuck = |record, team: &str, why: String| Some(Stuck { record, team: team.to_string(), why });
+            let seen = dep.status.as_ref().and_then(|s| s.observed_generation).unwrap_or(0);
+            let Some(rs) = rs.filter(|_| seen >= dep.metadata.generation.unwrap_or(0)) else {
+                return stuck("ReplicaSet", "platform", "the deployment controller has not acted".into());
+            };
+            let wanted = rs.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1) as usize;
+            if pods.len() < wanted {
+                return stuck("pods", &app.team, rs_message(rs, "ReplicaFailure"));
+            }
+            for p in pods {
+                if p.spec.as_ref().and_then(|s| s.node_name.as_ref()).is_none() {
+                    return stuck("node name", "platform", pod_message(p, "PodScheduled"));
+                }
+                if let Some(why) = waiting(p) { // reason and message of the first waiting container
+                    return stuck("containers", &app.team, why);
+                }
+                if !pod_true(p, "Ready") {
+                    return stuck("ready", &app.team, pod_message(p, "Ready"));
+                }
+            }
+            if endpoints < pods.len() {
+                return stuck("endpoints", &app.team, "the Service selector does not match the pods".into());
+            }
+            None
+        }
+      roles: { client: [4, 4], context: [4, 4], strategy: [4, 29], controllers: [6, 13], scheduler: [15, 17], kubelet: [18, 23], change: [2, 2], replicaset: [6, 9], pods: [10, 13], node: [15, 17], start: [18, 23], endpoints: [25, 27] }
+    again:
+      file: deploybot.rs
+      source: |
+        // deploybot.rs: after the deadline, or at any moment before it
+        if let Some(mut s) = first_missing(app, &dep, rs.as_ref(), &pods, endpoints) {
+            if s.why.is_empty() {
+                s.team = "platform".into();
+                s.why = "no message: the component has not acted".into();
+            }
+            bot.page(&s.team, &format!("{} stopped at {}: {}", app.name, s.record, s.why)).await?;
+        }
+    cost:
+      before: { text: every timeout pages the platform team, value: 0.85 }
+      after: { text: one alert to the right team, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The `k8s-openapi` types make unset fields `Option`, so the compiler asks what "not written yet" means at every step. `rs_message`, `pod_message`, `pod_true` and `waiting` are short iterator chains over the status.'
+      seenIn: 'The `kube` crate returns these `k8s-openapi` types from `Api::<Pod>::list` and `Api::<Deployment>::get`.'
+
+walk:
+  - text: You apply a Deployment. The API server checks who you are, what you may do and what admission says, then stores the object and answers. That answer is all kubectl gets. The deployment controller sees the new object and writes a ReplicaSet.
+    nodes: [context, controllers]
+    edges: [controllers>context]
+    role: replicaset
+  - text: The replicaset controller sees a ReplicaSet with too few pods and creates them. If a quota or an admission rule refuses, there is no pod to describe. The reason goes on the ReplicaSet.
+    nodes: [controllers, context]
+    edges: [controllers>context]
+    role: pods
+  - text: The scheduler sees pods with no node and writes a node name on each. If nothing fits, it writes a PodScheduled condition with the reason instead.
+    nodes: [scheduler, context]
+    edges: [scheduler>context]
+    role: node
+  - text: The kubelet on that node sees a pod with its name on it. It sets up the sandbox, pulls the image, starts the containers and runs the probe. It writes each result into the pod's status.
+    nodes: [kubelet, context]
+    edges: [kubelet>context]
+    role: start
+  - text: The endpointslice controller sees ready pods that match a Service and lists their addresses. If the list is short while every pod is ready, the selector is the suspect.
+    nodes: [controllers, context, strategy]
+    edges: [controllers>context, strategy>context]
+    role: endpoints
+
+checks:
+  overview:
+    question: "kubectl apply printed that the Deployment was created. What does that tell you?"
+    options:
+      - text: The API server accepted and stored the Deployment. Nothing about the pods yet.
+        correct: true
+        why: Right. Everything after that happens in other components, each reacting to a stored record.
+      - text: The pods are running, because kubectl waits for them.
+        why: kubectl apply returns once the object is stored. Use kubectl rollout status if you want to wait.
+      - text: A node has been chosen, and the image is being pulled.
+        why: No pod exists at that moment. The controllers still have to create them.
+  engineer:
+    question: "A Deployment wants 3 pods. kubectl get pods shows none, and the ReplicaSet exists. Where do you look?"
+    options:
+      - text: At the ReplicaSet's events and conditions, because its controller could not create the pods.
+        correct: true
+        why: Right. The pods are the first missing record, and the component that should write them reports on the ReplicaSet. A full quota is a common reason.
+      - text: At the scheduler, because no pod has a node.
+        why: The scheduler only acts on pods that exist. It is waiting for a record that is not there.
+      - text: At the container logs of the new version.
+        why: There is no pod, so there is no container and no log.
+  deep:
+    question: Three pods have been pending for ten minutes. They have no node name, no PodScheduled condition and no events. What is the best explanation?
+    options:
+      - text: The scheduler has not processed them. It may be down, or the pods name another scheduler that is not running.
+        correct: true
+        why: Right. A scheduler that tried and failed writes PodScheduled as False with a message. Nothing at all means nobody tried.
+      - text: No node has enough memory for them.
+        why: Then the condition and a FailedScheduling event would say so, node by node.
+      - text: The image name is wrong, so the kubelet cannot pull it.
+        why: No kubelet looks at a pod without a node name. Pulling comes two records later.
+
+reference:
+  roles:
+    - role: API server
+      example: "deployment.apps/invoices created"
+      job: Checks and stores the object, or refuses it. A refusal goes back to the caller and leaves no object.
+    - role: Deployment controller
+      example: ReplicaSet invoices-6c9f
+      job: Writes a ReplicaSet for each new pod template, and the Deployment's status.
+    - role: ReplicaSet controller
+      example: 3 pods with no node
+      job: Creates the pods. Records a refusal as ReplicaFailure on the ReplicaSet.
+    - role: Scheduler
+      example: "spec.nodeName: node-b"
+      job: Binds each pod to a node, or writes PodScheduled as False with the reason.
+    - role: Kubelet
+      example: ImagePullBackOff
+      job: Starts containers and writes their states and the Ready condition.
+    - role: EndpointSlice controller
+      example: 3 addresses
+      job: Lists the ready pods that match the Service's selector.
+  useWhen:
+    - Read the records in this order whenever a rollout, a Job or a new pod does not get where it should.
+    - Build the same order into deploy tools, so an alert carries the record, the reason and the team.
+  avoidWhen:
+    - When the pods are ready and listed but answers are wrong, the chain is complete. Look at the application, its configuration and its dependencies.
+  tradeoffs:
+    - No single place shows the whole rollout, so you have to join several objects to see it.
+    - In exchange, any component can restart in the middle, read the records again and continue.
+    - Events are easy to read and are deleted after a while. Conditions stay on the object as long as it exists.
+  lookalikes:
+    - name: A workflow engine
+      how: One process holds the plan and calls each step, so it can say which step failed. In Kubernetes each step starts itself when its input appears.
+    - name: kubectl rollout status
+      how: Watches the Deployment's own status. It tells you that the rollout has not finished, and the reason may sit on another object.
+---
+
+## [concept] Life of a kubectl apply
+
+**`kubectl apply` stores one object. After that nobody calls anybody. Each component watches the API server, waits for the record it needs, does one step and writes the next record. A stuck rollout stopped at the first record that is missing.**
+
+The records come in a fixed order: the Deployment, a ReplicaSet, the pods, a node name on each pod, running containers, a Ready condition, and the addresses behind the Service. Each has exactly one component that writes it. So the first gap tells you whom to ask.
+
+<Depth level={2}>
+What the component left behind tells you what to fix. If there is a message, it tried and was refused. Fix what the message names. If there is nothing, it never acted. Look at the component itself.
+</Depth>
+
+<Depth level={3}>
+Failures are records too. A pod's status carries <Term id="k8s-status-condition">conditions</Term> such as PodScheduled and Ready, each with a reason and a message. A Deployment's <Term id="observed-generation">observedGeneration</Term> says which version of the spec its controller has handled. An old number means the rest of the status describes an old version.
+</Depth>
+
+## [problem] A bot that waits ten minutes
+
+A deploy bot applies the new version and checks every five seconds whether enough pods are available. After ten minutes it gives up and pages the platform team. Most deploys finish in one minute, so nobody has thought much about the last two lines.
+
+<Depth level={2}>
+The bot treats a rollout as one long call that can only succeed or time out. The rollout has six or seven steps in five components, and the bot looks only at the final count.
+</Depth>
+
+<Depth level={3}>
+Watching the Deployment instead of polling would report success sooner. It would still say little about a rollout that stops, because the reason is often on a ReplicaSet or a pod.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** when a deploy is stuck, send the alert to the team that can fix it, with the reason.
+
+The bot starts to search event texts for words. "pull" means the image is wrong, "probe" means the app is not ready. The next week a quota fills up. No pod was created, so the pod events are empty, and the platform team is paged at night for a limit that the service team could have raised.
+
+<Depth level={2}>
+Each new cause adds another word to the list. None of them answers the question the alert needs, which is how far the rollout got.
+</Depth>
+
+<Depth level={3}>
+Events are also a weak source. The API server deletes them after one hour by default. A rollout that stopped last night may have no events this morning, while the condition on the object is still there.
+</Depth>
+
+## [morph] Ask which record is missing
+
+Drag the slider. The one long call becomes separate components around the API server. The bot reads their records in order and stops at the first gap.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The function takes objects and returns one answer, so you can test it with plain values. It needs no list of error texts. A cause it has never seen still shows up at the right record, with the message the component wrote.
+</Depth>
+
+<Depth level={3}>
+A few pods can be behind while the others are fine. Reading pod by pod reports the first one that is stuck. If you want a summary, group the pods by the record they wait for.
+</Depth>
+
+## [walk] Follow one Deployment
+
+One new Deployment, from the stored object to an address behind the Service. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Between the node name and the first container the kubelet has a sequence of its own. It mounts volumes, creates the sandbox and sets up networking, and then sets the condition PodReadyToStartContainers to True. Image pulls come after that. So a pod that shows ContainerCreating with that condition at False is waiting for a volume or the network, and the image is not the problem yet.
+</Depth>
+
+## [again] The same stuck deploy, one line long
+
+The quota fills up again. The bot finds the Deployment and the ReplicaSet, and no pods. It sends the service team one line: invoices stopped at pods, exceeded quota. The platform team sleeps.
+
+<Depth level={2}>
+Once the quota is raised, the rollout continues without another apply. The ReplicaSet still asks for three pods, and its controller keeps trying. Only a request that the API server refused has to be sent again, because it left no record behind.
+</Depth>
+
+<Depth level={3}>
+This is also why a component can restart in the middle of a rollout. It lists the objects, starts a new <Term id="watch-stream">watch</Term> and finds the unfinished work there. It keeps no private plan that could be lost. Retries slow down after repeated failures, so a fixed cause may take a moment to show.
+</Depth>
+
+## [play] Find the missing write
+
+Seven rollouts look exactly the same from outside. Open records in any order, name the first missing one, and decide whether to fix what the message names or the component itself.
+
+## [lens] How each language does it
+
+The order is the same everywhere. What differs is how a client shows a field that nobody has written yet. Go gives you zero values such as an empty string. Python gives None, TypeScript gives undefined, and Rust makes you handle an `Option`.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Keep the function pure in every language. Fetch the objects in one place, then decide in another. The cases that wake people up become unit tests with three or four fields each.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="kubernetes-life-of-a-kubectl-apply" />
+
+### The records, in order
+
+| First one missing | Look at | Usual reasons |
+|---|---|---|
+| Deployment | The answer kubectl got | No permission, an admission webhook, invalid fields |
+| ReplicaSet | kube-controller-manager | It is not running, or the Deployment is paused |
+| Pods | `kubectl describe rs` | Quota, an admission rule for pods |
+| Node name | The PodScheduled condition | Requests that fit nowhere, taints, node selectors, or a scheduler that is down |
+| Running containers | `kubectl describe pod` | Image name, registry login, a volume that does not mount |
+| Ready | Container logs and the probe | The app crashes, or the probe asks for the wrong path |
+| Endpoints | The Service's selector | Labels do not match |
