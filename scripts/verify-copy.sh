@@ -5,7 +5,8 @@ cd "$(dirname "$0")/../../mnemonic-ci" || exit 1
 log=$(mktemp -d)
 node scripts/gen-registry.mjs
 node --experimental-strip-types --no-warnings scripts/check.ts > "$log/check" 2>&1 & c=$!
-npm test > "$log/test" 2>&1 & t=$!
+# Three test processes at a time: one per core ran the machine out of memory while authors were working.
+node --experimental-strip-types --no-warnings --test --test-concurrency=3 tests/*.test.ts > "$log/test" 2>&1 & t=$!
 npx tsc --noEmit > "$log/types" 2>&1 & y=$!
 wait $c; rc=$?; wait $t; rt=$?; wait $y; ry=$?
 echo "check=$rc ok=$(grep -c '^ok' "$log/check") test=$rt $(grep -E '^# (pass|fail)' "$log/test" | tr '\n' ' ') types=$ry"
