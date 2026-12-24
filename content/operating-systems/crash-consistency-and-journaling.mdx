@@ -1,0 +1,604 @@
+---
+title: Crash consistency and journaling
+track: operating-systems
+group: Persistence
+order: 25
+summary: One append changes several blocks, and the power can fail between any two of them. A journal turns those writes into one that either counts or does not.
+intent: Write down everything you are about to change, mark it complete with one small write, and only then change it.
+changeRequest: Move the storage nodes to cheaper hosts that can lose power without a warning.
+languages: [go, python, typescript, rust]
+glossary: [crash-consistency, inode, block-bitmap, fs-journal, commit-record, fs-checkpoint, fsck, write-ahead-log, fsync]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [operating-systems/file-system-implementation]
+skills: [os, storage]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: operating-systems-crash-consistency-and-journaling
+  scenarios:
+    - try: "Make a prediction. Then let only the inode reach the disk, cut the power, and let another file grow."
+      notice: "The file shows data from a deleted file. Then the other file gets the same block, and its data turns up inside payments.log."
+    - try: "Let the inode and the bitmap land, but not block 5."
+      notice: "The two agree with each other, so a checker finds nothing wrong. The data is still wrong."
+    - try: "Press Try every possible crash. Switch to Journal first and press it again."
+      notice: "In place, 3 of 8 crashes leave a correct disk. With the journal, all 16 do."
+    - try: "With the journal, stop waiting before the mark. Let two copies and the commit mark land, then cut the power."
+      notice: "Recovery trusts the mark and copies leftovers into place. The order of the writes is what makes a journal work."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: app
+      kind: client
+      before: { x: 8, y: 40, w: 112, h: 50, title: Append, sub: "one block" }
+      after:  { x: 8, y: 40, w: 112, h: 50, title: Append, sub: "one block" }
+    - id: memory
+      kind: context
+      before: { x: 150, y: 14, w: 398, h: 246, title: "Disk", sub: "three writes, any order" }
+      after:  { x: 196, y: 180, w: 130, h: 56, title: Recovery, sub: "replay or skip" }
+    - id: journal
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 100, w: 120, h: 40, title: "" }
+      after:  { x: 196, y: 40, w: 130, h: 50, title: Journal, sub: "all three" }
+    - id: first
+      kind: concrete
+      before: { x: 170, y: 76, w: 170, h: 40, title: "Index block" }
+      after:  { x: 418, y: 20, w: 130, h: 44, title: Index block }
+    - id: second
+      kind: concrete
+      before: { x: 358, y: 76, w: 170, h: 40, title: "Bitmap" }
+      after:  { x: 418, y: 96, w: 130, h: 44, title: Bitmap, sub: "and data" }
+    - id: big
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 180, w: 358, h: 50, title: "Power cut", sub: "any subset survives" }
+      after:  { x: 418, y: 180, w: 130, h: 56, title: Checksum, sub: "all or nothing" }
+  edges:
+    - { from: app, to: journal, label: log }
+    - { from: journal, to: first, label: apply }
+    - { from: journal, to: second }
+    - { from: journal, to: memory, label: reboot }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: volume.go
+      source: |
+        // volume.go: add one block to an upload, in the node's own on-disk layout
+        func (v *Volume) Append(up *Upload, data []byte) error {
+            block := v.bitmap.TakeFree()
+            up.Blocks = append(up.Blocks, block)
+
+            if err := v.write(up.IndexBlock, up.Encode()); err != nil {
+                return err
+            }
+            if err := v.write(bitmapBlock, v.bitmap.Encode()); err != nil {
+                return err
+            }
+            if err := v.write(block, data); err != nil {
+                return err
+            }
+            return v.disk.Sync()
+        }
+      roles: { app: [2, 2], memory: [6, 15], first: [6, 6], second: [9, 9] }
+      change:
+        - { line: 15, replace: "    return v.disk.Sync() // power can fail before this returns, with any of the three on disk" }
+    after:
+      file: volume.go
+      source: |
+        // volume.go: the same append, but the journal gets it first
+        type Write struct {
+            Block uint64
+            Data  []byte
+        }
+
+        func (v *Volume) Append(up *Upload, data []byte) error {
+            block := v.bitmap.TakeFree()
+            up.Blocks = append(up.Blocks, block)
+            return v.commit([]Write{
+                {up.IndexBlock, up.Encode()},
+                {bitmapBlock, v.bitmap.Encode()},
+                {block, data},
+            })
+        }
+
+        func (v *Volume) commit(ws []Write) error {
+            rec := encodeRecord(ws) // block numbers and contents
+            rec = binary.LittleEndian.AppendUint32(rec, crc32.ChecksumIEEE(rec))
+            if _, err := v.journal.WriteAt(rec, 0); err != nil {
+                return err
+            }
+            if err := v.journal.Sync(); err != nil { // after this, the append counts
+                return err
+            }
+            return v.apply(ws)
+        }
+
+        func (v *Volume) apply(ws []Write) error {
+            for _, w := range ws {
+                if err := v.write(w.Block, w.Data); err != nil {
+                    return err
+                }
+            }
+            return v.disk.Sync() // before the next record replaces this one
+        }
+
+        // Recover runs at start, before anything reads the volume.
+        func (v *Volume) Recover() error {
+            ws, ok := readRecord(v.journal) // not ok if the checksum is wrong
+            if !ok {
+                return nil // the record is unfinished, so nothing was changed in place
+            }
+            return v.apply(ws)
+        }
+      roles: { app: [7, 7], journal: [17, 23], memory: [38, 44], first: [11, 11], second: [12, 12], big: [19, 19], write: [10, 14], flush: [18, 23], apply: [29, 35], recover: [38, 44] }
+    again:
+      file: crash.txt
+      source: |
+        // The power fails while one block is being added to an upload.
+        // before the record is complete: bad checksum, skipped, the upload is as it was
+        // after that, at any point:      replayed, the upload has the new block
+        // cost: every block is written twice, and each append waits for two flushes
+    cost:
+      before: { text: "5 of 8 possible crashes leave damage", value: 0.9 }
+      after: { text: "0 damaged, each block written twice", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: In a library
+      note: "Go has everything you need in the standard library: `File.WriteAt`, `File.Sync` and `hash/crc32`. A write that fails halfway returns an error with a short count, so check every one. Unless storage is your product, let an embedded database keep the journal for you."
+      seenIn: "`go.etcd.io/bbolt` keeps a tree in one file and switches to a new version of it in one write. SQLite through a driver gives you a write-ahead log."
+
+  python:
+    before:
+      file: volume.py
+      source: |
+        # volume.py: add one block to an upload, in the node's own on-disk layout
+        import os
+
+        class Volume:
+            def append(self, up: Upload, data: bytes) -> None:
+                block = self.bitmap.take_free()
+                up.blocks.append(block)
+
+                self._write(up.index_block, up.encode())
+                self._write(BITMAP_BLOCK, self.bitmap.encode())
+                self._write(block, data)
+                os.fsync(self._disk)
+
+            def _write(self, block: int, data: bytes) -> None:
+                os.pwrite(self._disk, data, block * BLOCK_SIZE)
+      roles: { app: [5, 5], memory: [9, 12], first: [9, 9], second: [10, 10] }
+      change:
+        - { line: 12, replace: "        os.fsync(self._disk)  # power can fail before this returns, with any of the three on disk" }
+    after:
+      file: volume.py
+      source: |
+        # volume.py: the same append, but the journal gets it first
+        import os
+        import zlib
+
+        type Write = tuple[int, bytes]  # block number, contents
+
+        class Volume:
+            def append(self, up: Upload, data: bytes) -> None:
+                block = self.bitmap.take_free()
+                up.blocks.append(block)
+                self._commit([
+                    (up.index_block, up.encode()),
+                    (BITMAP_BLOCK, self.bitmap.encode()),
+                    (block, data),
+                ])
+
+            def _commit(self, writes: list[Write]) -> None:
+                record = encode_record(writes)  # block numbers and contents
+                record += zlib.crc32(record).to_bytes(4, "little")
+                os.pwrite(self._journal, record, 0)
+                os.fsync(self._journal)  # after this, the append counts
+                self._apply(writes)
+
+            def _apply(self, writes: list[Write]) -> None:
+                for block, data in writes:
+                    os.pwrite(self._disk, data, block * BLOCK_SIZE)
+                os.fsync(self._disk)  # before the next record replaces this one
+
+            def recover(self) -> None:
+                """Runs at start, before anything reads the volume."""
+                writes = read_record(self._journal)  # None if the checksum is wrong
+                if writes is not None:  # None: unfinished, so nothing was changed in place
+                    self._apply(writes)
+      roles: { app: [8, 8], journal: [17, 21], memory: [29, 33], first: [12, 12], second: [13, 13], big: [19, 19], write: [11, 15], flush: [18, 21], apply: [24, 27], recover: [29, 33] }
+    again:
+      file: crash.txt
+      source: |
+        # The power fails while one block is being added to an upload.
+        # before the record is complete: bad checksum, skipped, the upload is as it was
+        # after that, at any point:      replayed, the upload has the new block
+        # cost: every block is written twice, and each append waits for two flushes
+    cost:
+      before: { text: "5 of 8 possible crashes leave damage", value: 0.9 }
+      after: { text: "0 damaged, each block written twice", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Use sqlite3
+      note: "Python ships with `sqlite3`, which is a journal, a recovery step and a tested file format in one import. Reach for it before you write `_commit` yourself. `os.pwrite` writes at an offset without moving the file position, and it is available on Unix."
+      seenIn: "`sqlite3`, where `PRAGMA journal_mode=WAL` switches from the default rollback journal to a write-ahead log. `zlib.crc32` for the checksum."
+
+  typescript:
+    before:
+      file: volume.ts
+      source: |
+        // volume.ts: add one block to an upload, in the node's own on-disk layout
+        export class Volume {
+          constructor(private readonly disk: FileHandle, private readonly bitmap: Bitmap) {}
+
+          async append(up: Upload, data: Buffer): Promise<void> {
+            const block = this.bitmap.takeFree();
+            up.blocks.push(block);
+
+            await this.write(up.indexBlock, up.encode());
+            await this.write(BITMAP_BLOCK, this.bitmap.encode());
+            await this.write(block, data);
+            await this.disk.sync();
+          }
+
+          private async write(block: number, data: Buffer): Promise<void> {
+            await this.disk.write(data, 0, data.length, block * BLOCK_SIZE);
+          }
+        }
+      roles: { app: [5, 5], memory: [9, 12], first: [9, 9], second: [10, 10] }
+      change:
+        - { line: 12, replace: "    await this.disk.sync(); // power can fail before this returns, with any of the three on disk" }
+    after:
+      file: volume.ts
+      source: |
+        // volume.ts: the same append, but the journal gets it first
+        import { crc32 } from "node:zlib";
+
+        interface Write { block: number; data: Buffer }
+
+        export class Volume {
+          constructor(private readonly disk: FileHandle, private readonly journal: FileHandle, private readonly bitmap: Bitmap) {}
+
+          async append(up: Upload, data: Buffer): Promise<void> {
+            const block = this.bitmap.takeFree();
+            up.blocks.push(block);
+            await this.commit([
+              { block: up.indexBlock, data: up.encode() },
+              { block: BITMAP_BLOCK, data: this.bitmap.encode() },
+              { block, data },
+            ]);
+          }
+
+          private async commit(writes: Write[]): Promise<void> {
+            const body = encodeRecord(writes); // block numbers and contents
+            const sum = Buffer.alloc(4);
+            sum.writeUInt32LE(crc32(body));
+            const record = Buffer.concat([body, sum]);
+            await this.journal.write(record, 0, record.length, 0);
+            await this.journal.sync(); // after this, the append counts
+            await this.apply(writes);
+          }
+
+          private async apply(writes: Write[]): Promise<void> {
+            for (const { block, data } of writes) {
+              await this.disk.write(data, 0, data.length, block * BLOCK_SIZE);
+            }
+            await this.disk.sync(); // before the next record replaces this one
+          }
+
+          /** Runs at start, before anything reads the volume. */
+          async recover(): Promise<void> {
+            const writes = await readRecord(this.journal); // null if the checksum is wrong
+            if (writes) await this.apply(writes); // null: unfinished, so nothing was changed in place
+          }
+        }
+      roles: { app: [9, 9], journal: [19, 25], memory: [36, 39], first: [13, 13], second: [14, 14], big: [22, 22], write: [12, 16], flush: [20, 25], apply: [29, 33], recover: [36, 39] }
+    again:
+      file: crash.txt
+      source: |
+        // The power fails while one block is being added to an upload.
+        // before the record is complete: bad checksum, skipped, the upload is as it was
+        // after that, at any point:      replayed, the upload has the new block
+        // cost: every block is written twice, and each append waits for two flushes
+    cost:
+      before: { text: "5 of 8 possible crashes leave damage", value: 0.9 }
+      after: { text: "0 damaged, each block written twice", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Mind the awaits
+      note: "Every `await` is a place where a second `append` can start. Two appends that share one journal would overwrite each other's record, so run them one at a time, for example through a promise chain. The code here leaves that to the caller."
+      seenIn: "`FileHandle.sync` and `FileHandle.write` with a position, from `node:fs/promises`. `zlib.crc32` is in recent Node.js versions. The `better-sqlite3` package gives you a database with a journal."
+
+  rust:
+    before:
+      file: volume.rs
+      source: |
+        // volume.rs: add one block to an upload, in the node's own on-disk layout
+        impl Volume {
+            pub fn append(&mut self, up: &mut Upload, data: &[u8]) -> io::Result<()> {
+                let block = self.bitmap.take_free();
+                up.blocks.push(block);
+
+                self.write(up.index_block, &up.encode())?;
+                self.write(BITMAP_BLOCK, &self.bitmap.encode())?;
+                self.write(block, data)?;
+                self.disk.sync_data()
+            }
+
+            fn write(&self, block: u64, data: &[u8]) -> io::Result<()> {
+                self.disk.write_all_at(data, block * BLOCK_SIZE)
+            }
+        }
+      roles: { app: [3, 3], memory: [7, 10], first: [7, 7], second: [8, 8] }
+      change:
+        - { line: 10, replace: "        self.disk.sync_data() // power can fail before this returns, with any of the three on disk" }
+    after:
+      file: volume.rs
+      source: |
+        // volume.rs: the same append, but the journal gets it first
+        type Write = (u64, Vec<u8>); // block number, contents
+
+        impl Volume {
+            pub fn append(&mut self, up: &mut Upload, data: &[u8]) -> io::Result<()> {
+                let block = self.bitmap.take_free();
+                up.blocks.push(block);
+                self.commit(&[
+                    (up.index_block, up.encode()),
+                    (BITMAP_BLOCK, self.bitmap.encode()),
+                    (block, data.to_vec()),
+                ])
+            }
+
+            fn commit(&self, writes: &[Write]) -> io::Result<()> {
+                let mut record = encode_record(writes); // block numbers and contents
+                let sum = crc32fast::hash(&record);
+                record.extend_from_slice(&sum.to_le_bytes());
+                self.journal.write_all_at(&record, 0)?;
+                self.journal.sync_data()?; // after this, the append counts
+                self.apply(writes)
+            }
+
+            fn apply(&self, writes: &[Write]) -> io::Result<()> {
+                for (block, data) in writes {
+                    self.disk.write_all_at(data, block * BLOCK_SIZE)?;
+                }
+                self.disk.sync_data() // before the next record replaces this one
+            }
+
+            /// Runs at start, before anything reads the volume.
+            pub fn recover(&self) -> io::Result<()> {
+                match read_record(&self.journal)? {
+                    Some(writes) => self.apply(&writes),
+                    None => Ok(()), // unfinished, so nothing was changed in place
+                }
+            }
+        }
+      roles: { app: [5, 5], journal: [15, 20], memory: [31, 35], first: [9, 9], second: [10, 10], big: [17, 17], write: [8, 12], flush: [16, 20], apply: [24, 28], recover: [31, 35] }
+    again:
+      file: crash.txt
+      source: |
+        // The power fails while one block is being added to an upload.
+        // before the record is complete: bad checksum, skipped, the upload is as it was
+        // after that, at any point:      replayed, the upload has the new block
+        // cost: every block is written twice, and each append waits for two flushes
+    cost:
+      before: { text: "5 of 8 possible crashes leave damage", value: 0.9 }
+      after: { text: "0 damaged, each block written twice", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: In a crate
+      note: "`append` takes `&mut self`, so the compiler rules out two appends at the same time on one volume. `write_all_at` comes from the Unix `FileExt` trait. `sync_data` is enough here because the files never change size. If they grew, you would want `sync_all`."
+      seenIn: "The `redb` crate is an embedded database in plain Rust, and `rusqlite` wraps SQLite. `crc32fast` computes the checksum."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The append works out all three blocks in memory first. The upload's index gets a new entry, the bitmap marks the block as used, and the data goes with them. Nothing has been written yet.
+    nodes: [app]
+    edges: [app>journal]
+    role: write
+  - text: All three go into one record in the journal, with a checksum over the whole of it. Then the code waits for the disk. Once that flush returns, the append counts, whatever happens next.
+    nodes: [journal]
+    edges: [app>journal]
+    role: flush
+  - text: Now the blocks are written to their real places, in any order. This is called the checkpoint. A crash here does no harm, because the journal still has a complete copy.
+    nodes: [journal, first, second]
+    edges: [journal>first, journal>second]
+    role: apply
+  - text: After a crash, recovery reads the record. If the checksum is right, it writes all three blocks again, and doing that twice changes nothing. If it is wrong, the record was never finished and is ignored.
+    nodes: [journal, memory, big]
+    edges: [journal>memory]
+    role: recover
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: The power fails while a journaled append is being copied to its real place. What happens after the reboot?
+    options:
+      - text: The file system reads the journal and writes the whole update again.
+        correct: true
+        why: Right. The record was complete before anything was changed in place, so recovery can always finish the job.
+      - text: The half-finished update stays, and a checker has to scan the disk.
+        why: That is how it works without a journal. With one, recovery only looks at the journal.
+      - text: The append is undone and the old blocks come back.
+        why: The old blocks may already be overwritten. This kind of journal holds the new contents, so recovery goes forward.
+  engineer:
+    question: A file system journals metadata only, and writes the data first, straight to its place. What does that promise after a crash?
+    options:
+      - text: The structures agree, and a file does not point to a new block that was never written. Data you overwrote in place can still be a mix of old and new.
+        correct: true
+        why: Right. The order protects new blocks. An overwrite has no copy in the journal, so a crash can catch it halfway.
+      - text: Every write is all or nothing, data included.
+        why: For that the data has to go through the journal too, and be written twice.
+      - text: Nothing useful, because the data is not in the journal.
+        why: The structures are the part that would otherwise need a scan of the whole disk. Keeping them right is most of the benefit.
+  deep:
+    question: Why must the copies in the journal be on disk before the commit mark is?
+    options:
+      - text: Recovery trusts the mark. If the mark lands first, recovery copies whatever was in the journal before over good blocks.
+        correct: true
+        why: Right. A disk may reorder writes in its cache, so the file system flushes in between. The other way is a checksum in the record that shows when a part is missing.
+      - text: The mark holds the block numbers, which are not known until the copies are written.
+        why: The numbers are known from the start, and they are stored at the front of the record.
+      - text: The disk rejects a mark without its copies.
+        why: The disk knows nothing about journals. It stores whatever blocks it gets, in the order it likes.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Metadata
+      example: an inode or index block, and a bitmap
+      job: Says which blocks belong to which file, and which are free. The two must agree.
+    - role: Journal
+      example: a reserved area of the disk
+      job: Holds a complete copy of an update before any of it is made in place.
+    - role: Commit mark
+      example: a commit block, or a checksum over the record
+      job: Shows that a record is complete. It is the single write that decides.
+    - role: Checkpoint
+      example: the three writes to their real places
+      job: Brings the disk up to date, so the space in the journal can be used again.
+    - role: Recovery
+      example: runs when the file system is mounted
+      job: Writes complete records again and ignores incomplete ones.
+  useWhen:
+    - One change has to touch two or more places on a disk, and half of it would be wrong.
+    - You need a restart after a crash to be fast, whatever the size of the disk.
+    - You store your own format in a file. Use an embedded database, or follow the same steps it does.
+  avoidWhen:
+    - You replace one small file as a whole. A temporary file and a rename are simpler.
+    - The data can be rebuilt, such as a cache. Throwing it away after a crash costs less.
+    - A layer below already does it. Two journals mean more writes, so know what each of them protects.
+  tradeoffs:
+    - Journaling the data too makes every write all or nothing, and writes each block twice.
+    - Journaling only metadata is cheaper, and leaves overwritten data unprotected.
+    - Putting many updates in one record saves flushes. A crash can then lose a few seconds of updates that nobody asked to flush.
+    - A checksum in the record saves one flush, and costs a little CPU time.
+  lookalikes:
+    - name: Write-ahead log in a database
+      how: The same idea one layer up. It protects tables and transactions, while a file system journal protects the file system's own structures.
+    - name: fsync
+      how: It makes one file durable when a program asks. A journal keeps the structures of the disk right even if nobody asks.
+    - name: Backup
+      how: A journal survives a power cut. It does not help with a deleted file or a dead disk.
+---
+
+## [concept] One change, several writes
+
+**Adding to a file changes several blocks on the disk. The disk writes them one by one, and the power can fail in between. A <Term id="fs-journal">journal</Term> makes sure that you get all of the change or none of it.**
+
+An append needs the new data, a new entry in the file's <Term id="inode">inode</Term>, and a mark in the <Term id="block-bitmap">bitmap</Term> of used blocks. With only some of them on disk, a file can show data from another file, or two files can own the same block. So the file system first writes down the complete change in one place, and only then makes it.
+
+<Depth level={2}>
+Before journals, file systems let this happen and repaired it later. A checker such as <Term id="fsck">fsck</Term> reads the structures of the whole disk after a crash and makes them agree. That takes longer the bigger the disk is. It also cannot see wrong data in a block when the structures around it agree. A journal needs a look at the last few records.
+</Depth>
+
+<Depth level={3}>
+The steps have names. First the <Term id="write-ahead-log">log write</Term> puts the new contents and their addresses in the journal. The commit is one small write that marks the record as complete. The <Term id="fs-checkpoint">checkpoint</Term> copies the blocks to their real places. Then the space in the journal can be used again. Because the journal holds new contents and recovery applies them, this is called redo logging.
+</Depth>
+
+## [problem] A storage node with its own layout
+
+A storage node keeps uploads on a large volume, in a layout of its own. Each upload has an index block that lists its data blocks, and a bitmap says which blocks are taken. To add to an upload, the node writes all three and then flushes.
+
+It has run for years. Every restart was a clean one, and the volume was always in order.
+
+<Depth level={2}>
+The flush at the end looks like enough. It does its job if you get that far: when it returns, all three blocks are on disk. It promises nothing about a crash before it returns. Until then, the kernel and the disk may write the blocks in any order they like.
+</Depth>
+
+<Depth level={3}>
+The disk has a cache too. It can report a write as finished while the block is still in that cache, and then write it out later in a different order. So even with writes that go straight to the disk, the order in which you issued them is no guarantee. Only a flush between two writes gives them an order.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** move the storage nodes to cheaper hosts that can lose power without a warning.
+
+After the first outage, one customer opens an invoice and finds a page of another customer's document in the middle of it. The node's own logs show no error.
+
+The marked line is where the trouble starts. The power failed before it returned.
+
+<Depth level={2}>
+Two of the three writes had landed: the index of the first upload, and its data. The bitmap still said that the block was free. After the restart, the node gave the same block to another upload, which wrote its own data there. Both uploads now point to it, and neither index looks wrong on its own.
+</Depth>
+
+<Depth level={3}>
+Can a better order fix it? Write the data first, then the bitmap, then the index, with a flush after each. The worst case is then a block that is marked as used and belongs to nobody. That is a leak, which is much better than shared data. But it costs three flushes for each append, and the volume still needs a scan to find the lost blocks. Other operations, such as moving a block from one file to another, have no safe order at all.
+</Depth>
+
+## [morph] From three writes to one that counts
+
+Drag the slider. The three separate writes move behind a journal, and a recovery step appears that runs after a crash.
+
+The code gets longer. Append no longer touches the volume. It hands all three blocks to `commit`, and only a finished record leads to changes in place.
+
+<Depth level={2}>
+Look at the checksum. Many file systems write the record, flush, and then write a separate <Term id="commit-record">commit record</Term>. Here the checksum does that job. If any part of the record is missing, the sum does not match, and recovery treats the record as unfinished. That saves one flush for each append.
+</Depth>
+
+<Depth level={3}>
+This journal has room for one record, and the next append writes over it. That is safe because `apply` flushes before it returns, so the old record is no longer needed. A real file system uses a ring of many records and lets the checkpoint run later. It also puts the updates of many programs in one transaction. On ext4, a transaction is held open for at most 5 seconds by default.
+</Depth>
+
+## [walk] Follow one append
+
+One append through the journal, and then the recovery after a crash. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Recovery can crash as well. That is fine, because writing the same contents to the same blocks again gives the same result. So recovery simply starts over at the next boot. This works because the record holds complete contents. A record that said "add one block to the list" would add two if it ran twice.
+</Depth>
+
+## [again] The same outage, with the journal
+
+The same hosts and the same power cut. Whenever it comes, the upload either has its new block or is as it was before. No block has two owners.
+
+<Depth level={2}>
+The price is in the writes. Every block goes to the disk twice, and each append waits for two flushes instead of one. The usual way to save is to journal only the metadata. The data is written once, to its real place, before the metadata is committed. This is what ext4 does by default, under the name `data=ordered`.
+</Depth>
+
+<Depth level={3}>
+In ordered mode, the metadata never points to a new block before its data is there. Overwriting an existing block is a different matter. No copy exists, so a crash can leave a mix of old and new blocks. With `data=journal`, ext4 sends the data through the journal too. In both modes, a program that needs several of its own writes to succeed together still has to arrange that itself.
+</Depth>
+
+## [play] Choose what survives
+
+Add a block to a file and decide which of the three writes reach the disk before the power fails. Then see what a program reads, and what happens when the next file needs a block.
+
+After that, do the same with a journal. Look for a crash that still leaves damage, first with the wait before the commit mark and then without it.
+
+## [lens] Journals you already use
+
+Few people write a journal by hand. You use the one in your file system every day, and probably another one in a database.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="operating-systems-crash-consistency-and-journaling" />
+
+### What each subset leaves behind
+
+| On disk after the crash | The file reads | Damage |
+|---|---|---|
+| Nothing, or only the data | As before | None. The append is lost |
+| Only the inode | Old data in the new block | The block can be given to another file |
+| Only the bitmap, or bitmap and data | As before | The block is lost |
+| Inode and bitmap | Old data in the new block | None that a checker can see |
+| Inode and data | The new data | The block can be given to another file |
+| All three | The new data | None |
+
+### Two designs without a separate journal
+
+A copy-on-write file system never changes a block in place. It writes new versions of the changed blocks to free space, up to the root of its tree, and then switches to the new root in one write. A log-structured file system goes further and writes everything as one long log. Old versions pile up in it, so it needs a cleaner that copies what is still in use and frees the rest.
