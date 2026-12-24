@@ -1,0 +1,624 @@
+---
+title: The CPU run queue and scheduler latency
+track: performance
+group: CPU
+order: 8
+summary: A thread that is ready but not running is waiting. CPU utilisation counts only the running, so two hosts at 40% can behave very differently. Run-queue latency shows the difference.
+intent: Tell "the CPU is busy" from "my threads are waiting for it", measure the second one directly, and know which kinds of work create a queue on a half-idle host.
+changeRequest: The dispatcher polls the database 200 times a second. Fetch 32 webhooks per poll instead of 2, and poll every 80 ms.
+languages: [go, python, typescript, rust]
+glossary: [cpu-run-queue, run-queue-latency, runnable-thread, cpu-affinity, context-switch, nice-value, pressure-stall-information, saturation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [operating-systems/scheduling-basics, performance/use-method]
+skills: [os, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-cpu-run-queue
+  scenarios:
+    - try: "Predict, then switch from 2 threads every 5 ms to 32 every 80 ms."
+      notice: "CPU stays at 40%. The p99 wait goes from 0 to 28 ms, and up to 28 threads are ready at once with nowhere to run."
+    - try: "At 32 threads, drag the moment from 0 to 40 ms."
+      notice: "Every CPU has a queue that empties by 28 ms. From 32 ms on all four are idle, which is what pulls the average down."
+    - try: "Choose 4 threads and pin them to CPUs 0 and 1."
+      notice: "The host still reads 40%, but two CPUs are at 80% and two at 0%, and half of the deliveries wait."
+    - try: "Choose 2 threads on all four CPUs and add the batch job at nice 19."
+      notice: "CPU jumps to 100% and no delivery waits. A busy CPU and a queue are separate facts."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 100, h: 52, title: Dispatcher, sub: polls }
+      after:  { x: 12, y: 30, w: 100, h: 52, title: Dispatcher, sub: polls }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: 4 CPUs, sub: what we picture }
+      after:  { x: 410, y: 30, w: 138, h: 52, title: 4 CPUs, sub: 4 threads run }
+    - id: load
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 64, w: 230, h: 36, title: 32 every 80 ms }
+      after:  { x: 12, y: 200, w: 120, h: 48, title: 4 per 10 ms, sub: one per CPU }
+    - id: util
+      kind: concrete
+      before: { x: 210, y: 112, w: 230, h: 36, title: "CPU 40%: healthy" }
+      after:  { x: 410, y: 200, w: 138, h: 48, title: CPU graph, sub: "40%, no change" }
+    - id: wait
+      kind: concrete
+      before: { x: 210, y: 160, w: 230, h: 36, title: "delivery: slow?" }
+      after:  { x: 200, y: 200, w: 138, h: 48, title: Wait metric, sub: 28 ms at p99 }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 30, w: 138, h: 52, title: "" }
+      after:  { x: 200, y: 30, w: 138, h: 52, title: Run queue, sub: ready, waiting }
+  edges:
+    - { from: client, to: strategy, label: wakes }
+    - { from: strategy, to: context, label: runs }
+    - { from: strategy, to: wait, label: delay }
+    - { from: context, to: util, label: busy }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: dispatcher.go
+      source: |
+        // dispatcher.go
+        const (
+            batch = 2
+            every = 5 * time.Millisecond
+        )
+
+        func (d *Dispatcher) Run(ctx context.Context) {
+            tick := time.NewTicker(every)
+            defer tick.Stop()
+            for {
+                select {
+                case <-ctx.Done():
+                    return
+                case <-tick.C:
+                }
+                for _, hook := range d.due(ctx, batch) { // one query per poll
+                    go d.deliver(ctx, hook) // compress and sign, 4 ms of CPU, then send
+                }
+            }
+        }
+
+        // alerts.yaml: host CPU above 80% for 5 minutes. At 40% there is room to spare.
+      roles: { client: [7, 20], context: [16, 18], load: [2, 5], util: [22, 22], wait: [17, 17] }
+      change:
+        - { line: 3, replace: "    batch = 32" }
+        - { line: 4, replace: "    every = 80 * time.Millisecond // 16 times fewer queries" }
+    after:
+      file: dispatcher.go
+      source: |
+        // dispatcher.go
+        const every = 10 * time.Millisecond
+
+        var batch = runtime.GOMAXPROCS(0) // 4 here: no more goroutines wake than can run at once
+
+        func init() {
+            // go_sched_latencies_seconds: time goroutines were ready before they ran
+            prometheus.Unregister(collectors.NewGoCollector())
+            prometheus.MustRegister(collectors.NewGoCollector(
+                collectors.WithGoCollectorRuntimeMetrics(collectors.MetricsScheduler),
+            ))
+        }
+
+        func (d *Dispatcher) Run(ctx context.Context) {
+            tick := time.NewTicker(every)
+            defer tick.Stop()
+            for {
+                select {
+                case <-ctx.Done():
+                    return
+                case <-tick.C:
+                }
+                for _, hook := range d.due(ctx, batch) {
+                    go d.deliver(ctx, hook)
+                }
+            }
+        }
+
+        // alerts.yaml: p99 of go_sched_latencies_seconds above 10 ms for 5 minutes.
+      roles: { client: [14, 27], context: [23, 25], strategy: [24, 24], load: [2, 4], util: [29, 29], wait: [6, 12], wake: [23, 25], queue: [24, 24], measure: [6, 12], blind: [29, 29], spread: [2, 4] }
+    again:
+      file: dispatcher_test.go
+      source: |
+        // dispatcher_test.go: 400 deliveries on 4 CPUs must not queue for the CPU
+        func TestDeliveriesDoNotQueue(t *testing.T) {
+            var mu sync.Mutex
+            var waits []time.Duration
+            d := newDispatcher(fakeHooks(400), func(due time.Time) { // called first in deliver
+                mu.Lock()
+                defer mu.Unlock()
+                waits = append(waits, time.Since(due))
+            })
+            ctx, cancel := context.WithTimeout(t.Context(), 1100*time.Millisecond)
+            defer cancel()
+            d.Run(ctx)
+
+            mu.Lock()
+            defer mu.Unlock()
+            slices.Sort(waits)
+            if p99 := waits[len(waits)*99/100]; p99 > 10*time.Millisecond { // 28 ms with 32 at once
+                t.Fatalf("p99 wait before running = %v", p99)
+            }
+        }
+    cost:
+      before: { text: "delivery p99 32 ms · CPU 40%", value: 0.85 }
+      after: { text: "delivery p99 4 ms · CPU 40%", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Two queues
+      note: 'Go has its own run queues on top of the kernel''s. At most GOMAXPROCS threads run Go code, so 32 ready goroutines wait inside the runtime and the kernel''s queue can look empty. `/sched/latencies:seconds` measures that wait. Check the kernel''s run queue as well when other processes share the host.'
+      seenIn: '`runtime/metrics`. `go tool trace`, which draws ready goroutines waiting. `GODEBUG=schedtrace=1000` prints queue lengths every second.'
+
+  python:
+    before:
+      file: dispatcher.py
+      source: |
+        # dispatcher.py
+        BATCH = 2
+        EVERY = 0.005  # seconds
+
+        pool = ThreadPoolExecutor(max_workers=32)
+
+        def run(stop: threading.Event) -> None:
+            while not stop.wait(EVERY):
+                for hook in due(BATCH):  # one query per poll
+                    pool.submit(deliver, hook)
+
+        def deliver(hook: Webhook) -> None:
+            body = gzip.compress(hook.payload)  # 4 ms of CPU, and it releases the GIL
+            send(hook.url, body, sign(body))
+
+        # alerts.yaml: host CPU above 80% for 5 minutes. At 40% there is room to spare.
+      roles: { client: [7, 10], context: [9, 10], load: [2, 3], util: [16, 16], wait: [10, 10] }
+      change:
+        - { line: 2, replace: "BATCH = 32" }
+        - { line: 3, replace: "EVERY = 0.080  # seconds, 16 times fewer queries" }
+    after:
+      file: dispatcher.py
+      source: |
+        # dispatcher.py
+        BATCH = len(os.sched_getaffinity(0))  # 4 here: no more threads wake than can run at once
+        EVERY = 0.010  # seconds
+
+        pool = ThreadPoolExecutor(max_workers=BATCH)
+
+        def run_queue_wait_seconds() -> float:
+            """Time this process's threads have been ready but not running."""
+            total = 0
+            for stat in Path("/proc/self/task").glob("*/schedstat"):
+                total += int(stat.read_text().split()[1])  # field 2: nanoseconds on a run queue
+            return total / 1e9
+
+        WAIT = Gauge("process_run_queue_wait_seconds", "Total time ready but not running")
+        WAIT.set_function(run_queue_wait_seconds)
+
+        def run(stop: threading.Event) -> None:
+            while not stop.wait(EVERY):
+                for hook in due(BATCH):
+                    pool.submit(deliver, hook)
+
+        def deliver(hook: Webhook) -> None:
+            body = gzip.compress(hook.payload)
+            send(hook.url, body, sign(body))
+
+        # alerts.yaml: more than 1 s of run-queue wait gained per second, for 5 minutes.
+      roles: { client: [17, 20], context: [19, 20], strategy: [20, 20], load: [2, 3], util: [26, 26], wait: [7, 15], wake: [19, 20], queue: [20, 20], measure: [7, 15], blind: [26, 26], spread: [2, 5] }
+    again:
+      file: test_dispatcher.py
+      source: |
+        # test_dispatcher.py: 400 deliveries on 4 CPUs must not queue for the CPU
+        def test_deliveries_do_not_queue(fake_hooks):
+            fake_hooks(400)
+            before = run_queue_wait_seconds()
+
+            stop = threading.Event()
+            threading.Timer(1.1, stop.set).start()
+            run(stop)
+
+            waited = run_queue_wait_seconds() - before
+            assert waited / 400 < 0.005  # seconds each; 0.014 with 32 at once
+    cost:
+      before: { text: "delivery p99 32 ms · CPU 40%", value: 0.85 }
+      after: { text: "delivery p99 4 ms · CPU 40%", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Also the GIL
+      note: 'Python threads can wait twice: on the kernel''s run queue for a CPU, and on the GIL for the right to run bytecode. A thread waiting for the GIL is asleep, so the run queue does not show it. Compression releases the GIL, so here the kernel''s queue is the one that matters. With worker processes it always is.'
+      seenIn: '`/proc/PID/task/*/schedstat`. `os.sched_getaffinity`. `py-spy dump` shows which thread holds the GIL. gunicorn and Celery worker counts.'
+
+  typescript:
+    before:
+      file: dispatcher.ts
+      source: |
+        // dispatcher.ts, started with UV_THREADPOOL_SIZE=32
+        const BATCH = 2;
+        const EVERY_MS = 5;
+        const gzip = promisify(zlib.gzip);
+
+        export function start(): NodeJS.Timeout {
+          return setInterval(async () => {
+            const hooks = await due(BATCH); // one query per poll
+            await Promise.all(hooks.map(deliver));
+          }, EVERY_MS);
+        }
+
+        async function deliver(hook: Webhook): Promise<void> {
+          const body = await gzip(hook.payload); // 4 ms of CPU on a libuv pool thread
+          await send(hook.url, body, sign(body));
+        }
+
+        // alerts.yaml: host CPU above 80% for 5 minutes. At 40% there is room to spare.
+      roles: { client: [6, 11], context: [8, 9], load: [2, 3], util: [18, 18], wait: [9, 9] }
+      change:
+        - { line: 2, replace: "const BATCH = 32;" }
+        - { line: 3, replace: "const EVERY_MS = 80; // 16 times fewer queries" }
+    after:
+      file: dispatcher.ts
+      source: |
+        // dispatcher.ts, started with UV_THREADPOOL_SIZE=4: one pool thread per CPU
+        const BATCH = os.availableParallelism(); // 4 here: no more threads wake than can run at once
+        const EVERY_MS = 10;
+        const gzip = promisify(zlib.gzip);
+
+        /** Seconds this process's threads have been ready but not running. */
+        export function runQueueWaitSeconds(): number {
+          let ns = 0;
+          for (const tid of readdirSync("/proc/self/task")) {
+            const stat = readFileSync(`/proc/self/task/${tid}/schedstat`, "utf8");
+            ns += Number(stat.split(" ")[1]); // field 2: nanoseconds on a run queue
+          }
+          return ns / 1e9;
+        }
+
+        new Gauge({
+          name: "process_run_queue_wait_seconds",
+          help: "Total time ready but not running",
+          collect() { this.set(runQueueWaitSeconds()); },
+        });
+
+        export function start(): NodeJS.Timeout {
+          return setInterval(async () => {
+            const hooks = await due(BATCH);
+            await Promise.all(hooks.map(deliver));
+          }, EVERY_MS);
+        }
+
+        async function deliver(hook: Webhook): Promise<void> {
+          const body = await gzip(hook.payload);
+          await send(hook.url, body, sign(body));
+        }
+
+        // alerts.yaml: more than 1 s of run-queue wait gained per second, for 5 minutes.
+      roles: { client: [22, 27], context: [24, 25], strategy: [25, 25], load: [2, 3], util: [34, 34], wait: [6, 20], wake: [24, 25], queue: [25, 25], measure: [6, 20], blind: [34, 34], spread: [1, 3] }
+    again:
+      file: dispatcher.test.ts
+      source: |
+        // dispatcher.test.ts: 400 deliveries on 4 CPUs must not queue for the CPU
+        test("deliveries do not queue for a CPU", async () => {
+          fakeHooks(400);
+          const before = runQueueWaitSeconds();
+
+          const timer = start();
+          await setTimeout(1100); // from node:timers/promises
+          clearInterval(timer);
+
+          const waited = runQueueWaitSeconds() - before;
+          assert.ok(waited / 400 < 0.005); // seconds each; 0.014 with 32 at once
+        });
+    cost:
+      before: { text: "delivery p99 32 ms · CPU 40%", value: 0.85 }
+      after: { text: "delivery p99 4 ms · CPU 40%", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: One hot thread
+      note: 'JavaScript runs on one thread. When it is full, an 8-CPU host shows about 12% used and every callback waits in the event loop, which no CPU graph shows. `monitorEventLoopDelay` and `eventLoopUtilization` measure that queue. Compression and some crypto run on the libuv pool, 4 threads by default, with a queue of its own in front.'
+      seenIn: '`perf_hooks.monitorEventLoopDelay`. `performance.eventLoopUtilization`. `UV_THREADPOOL_SIZE`. `node:cluster` for one process per CPU.'
+
+  rust:
+    before:
+      file: dispatcher.rs
+      source: |
+        // dispatcher.rs
+        const BATCH: usize = 2;
+        const EVERY: Duration = Duration::from_millis(5);
+
+        pub fn run(self: Arc<Self>, stop: &AtomicBool) {
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(EVERY);
+                for hook in self.due(BATCH) { // one query per poll
+                    let this = Arc::clone(&self);
+                    thread::spawn(move || this.deliver(hook));
+                }
+            }
+        }
+
+        fn deliver(&self, hook: Webhook) {
+            let body = gzip(&hook.payload); // 4 ms of CPU
+            self.send(&hook.url, &body, &self.sign(&body));
+        }
+
+        // alerts.yaml: host CPU above 80% for 5 minutes. At 40% there is room to spare.
+      roles: { client: [5, 13], context: [8, 11], load: [2, 3], util: [20, 20], wait: [10, 10] }
+      change:
+        - { line: 2, replace: "const BATCH: usize = 32;" }
+        - { line: 3, replace: "const EVERY: Duration = Duration::from_millis(80); // 16 times fewer queries" }
+    after:
+      file: dispatcher.rs
+      source: |
+        // dispatcher.rs
+        const EVERY: Duration = Duration::from_millis(10);
+
+        /// Time the calling thread has been ready but not running.
+        fn run_queue_wait() -> io::Result<Duration> {
+            let stat = fs::read_to_string("/proc/thread-self/schedstat")?;
+            let ns = stat.split_whitespace().nth(1).and_then(|f| f.parse().ok()); // field 2
+            Ok(Duration::from_nanos(ns.unwrap_or(0)))
+        }
+
+        pub fn run(self: Arc<Self>, stop: &AtomicBool) {
+            let batch = thread::available_parallelism().map_or(1, |n| n.get()); // 4 here
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(EVERY);
+                for hook in self.due(batch) { // no more threads wake than can run at once
+                    let this = Arc::clone(&self);
+                    thread::spawn(move || this.deliver(hook));
+                }
+            }
+        }
+
+        fn deliver(&self, hook: Webhook) {
+            let body = gzip(&hook.payload);
+            if let Ok(wait) = run_queue_wait() { // a new thread, so this is one delivery's wait
+                histogram!("webhook_run_queue_wait_seconds").record(wait.as_secs_f64());
+            }
+            self.send(&hook.url, &body, &self.sign(&body));
+        }
+
+        // alerts.yaml: p99 of webhook_run_queue_wait_seconds above 10 ms for 5 minutes.
+      roles: { client: [11, 20], context: [15, 18], strategy: [17, 17], load: [2, 2], util: [30, 30], wait: [4, 9], wake: [15, 18], queue: [17, 17], measure: [24, 26], blind: [30, 30], spread: [12, 15] }
+    again:
+      file: dispatcher.rs (tests)
+      source: |
+        // dispatcher.rs, mod tests: a full batch must not queue for the CPU
+        #[test]
+        fn a_batch_does_not_queue() {
+            let batch = thread::available_parallelism().unwrap().get(); // was 32
+            let hook = sample_hook();
+
+            let waits: Vec<Duration> = thread::scope(|s| {
+                let threads: Vec<_> = (0..batch)
+                    .map(|_| s.spawn(|| { gzip(&hook.payload); run_queue_wait().unwrap() }))
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+
+            assert!(waits.iter().max().unwrap() < &Duration::from_millis(10)); // 28 ms with 32
+        }
+    cost:
+      before: { text: "delivery p99 32 ms · CPU 40%", value: 0.85 }
+      after: { text: "delivery p99 4 ms · CPU 40%", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Kernel threads
+      note: 'A `std::thread` is a kernel thread, so what the kernel reports is the whole story. An async runtime adds a queue: Tokio tasks wait for a worker thread, and one task that computes for 4 ms without yielding delays the others behind it. Send that work to `spawn_blocking` or a rayon pool sized to the CPUs.'
+      seenIn: '`tokio::runtime::Handle::metrics`, with `global_queue_depth`. `tokio-console`. `rayon`, one thread per CPU by default.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A poll returns 32 webhooks, and 32 threads become ready at the same moment. Being ready is not the same as running.
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: wake
+  - text: Four threads start at once, one per CPU. The other 28 sit in the CPUs' run queues, about 7 each. The last ones start after 7 turns of 4 ms, which is 28 ms.
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: queue
+  - text: The CPUs are busy for 32 ms and idle for 48 ms of each 80 ms. The graph averages that to 40%, exactly as before the change, and has no line for threads that waited.
+    nodes: [context, util]
+    edges: [context>util]
+    role: blind
+  - text: The kernel records the wait. Each thread's schedstat holds the time it spent on a run queue, and runqlat draws the distribution. This is the number that moved.
+    nodes: [strategy, wait]
+    edges: [strategy>wait]
+    role: measure
+  - text: Wake 4 threads every 10 ms and each finds a free CPU. The work, the throughput and the CPU graph stay the same, and the wait is gone.
+    nodes: [load, client, strategy]
+    edges: [client>strategy]
+    role: spread
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A host's CPU graph says 40%. Can its threads be waiting for a CPU?
+    options:
+      - text: Yes. If many become ready together they queue, and the idle time afterwards lowers the average.
+        correct: true
+        why: Right. Utilisation is an average of busy time. A burst can keep every CPU busy for 32 ms while others wait, and the quiet 48 ms after it bring the figure back to 40%.
+      - text: No. At 40%, there is always a free CPU for a ready thread.
+        why: There is a free CPU 60% of the time. The threads that wake together during the other 40% find none.
+      - text: Only if the CPU is slow.
+        why: A faster CPU shortens each turn, but threads that wake together still take turns.
+  engineer:
+    question: "`vmstat 1` prints r = 24 on a host with 8 CPUs, and it stays there. What does that mean?"
+    options:
+      - text: About 16 threads are ready and waiting. The CPUs are saturated.
+        correct: true
+        why: Right. On Linux, r counts running threads as well as waiting ones, so subtract the 8 that are running.
+      - text: 24 threads are waiting for a CPU.
+        why: r includes the threads that are running now. On 8 busy CPUs, 8 of the 24 are not waiting.
+      - text: 24 threads are waiting for disk.
+        why: Threads blocked on I/O are in the b column. The r column holds threads that need only a CPU.
+  deep:
+    question: A Go service with GOMAXPROCS=4 has 500 goroutines ready to run on a 4-CPU host. `runqlat` shows almost no wait. Why?
+    options:
+      - text: The goroutines wait in the Go scheduler's queues, and the kernel sees only the few threads that run them.
+        correct: true
+        why: Right. Go runs at most GOMAXPROCS threads of Go code, so the kernel has about one ready thread per CPU. Read `/sched/latencies:seconds` for the wait inside the runtime.
+      - text: runqlat samples, so it misses short waits.
+        why: It hooks every wakeup and every switch to a task, so it does not sample. The wait it measures belongs to threads, and goroutines are not threads.
+      - text: Goroutines cannot wait for a CPU.
+        why: They can. A ready goroutine waits for a P, and that wait delays a request as surely as the kernel's queue does.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Runnable threads
+      example: vmstat 1, column r
+      job: How many threads run or wait right now. Subtract the CPUs to get the queue.
+    - role: Run-queue latency
+      example: { go: "/sched/latencies:seconds, runqlat", python: "/proc/PID/task/*/schedstat, runqlat", typescript: "/proc/PID/task/*/schedstat, runqlat", rust: "/proc/thread-self/schedstat, runqlat" }
+      job: How long ready threads wait before they run. This is what a request feels.
+    - role: CPU pressure
+      example: /proc/pressure/cpu
+      job: The share of time in which at least one task waited for a CPU. Cheap, always on, and available per cgroup.
+    - role: Per-CPU utilisation
+      example: mpstat -P ALL 1
+      job: Shows one full CPU that the host average hides.
+  useWhen:
+    - Latency rises and the CPU graph is flat or low. Check run-queue latency before you rule out the CPU.
+    - Work arrives in bursts from timers, batch polls or fan-out. Those create queues at any average.
+    - Several services share a host, and one of them wakes many threads at once.
+  avoidWhen:
+    - Threads are asleep on disk, network or a lock. They are not in the run queue, so trace the wait or profile off-CPU time.
+    - The process runs in a container with a CPU limit and the host is idle. Look at throttling in cpu.stat first.
+  tradeoffs:
+    - Smaller, more frequent batches remove the queue and cost more queries. Larger batches do the reverse. Choose with both numbers in view.
+    - A pool with one thread per CPU keeps the kernel's queue short for everything on the host. The waiting moves to your pool's queue, so measure that too.
+    - A lower priority for batch work keeps the CPUs full without delaying the rest. The batch work then runs only when there is room.
+    - runqlat hooks every wakeup and context switch. On a host with a very high switch rate, measure its overhead first, or read schedstat.
+  lookalikes:
+    - name: CPU utilisation
+      how: The share of time the CPUs were busy. It can be 100% with nobody waiting, or 40% with a long queue.
+    - name: Load average
+      how: On Linux it also counts tasks in uninterruptible sleep, often waiting for disk, so a high value does not prove a CPU queue.
+    - name: Off-CPU time
+      how: All time a thread is not running, for any reason. Run-queue latency is the part in which it could have run.
+---
+
+## [concept] The CPU run queue
+
+**A CPU runs one thread at a time. Threads that are ready but not running wait in a <Term id="cpu-run-queue">run queue</Term>. That wait, the <Term id="run-queue-latency">run-queue latency</Term>, is real delay, and CPU utilisation does not include it.**
+
+Utilisation answers "how much of the time were the CPUs busy?" Your request asks something else: "when I was ready, how long until I ran?"
+
+<Depth level={2}>
+Read three numbers together: utilisation per CPU, how many threads are <Term id="runnable-thread">runnable</Term>, and how long they wait. `vmstat` gives the count in its r column, which on Linux includes the threads that are running. `runqlat` gives the wait as a histogram, and `/proc/pressure/cpu` gives the share of time in which some task was waiting.
+</Depth>
+
+<Depth level={3}>
+Linux keeps one run queue per CPU, so CPUs do not fight over one lock and threads tend to stay near their warm caches. A balancer moves threads when the queues become uneven, and an idle CPU looks for work to pull. Moving a thread has a price: its data may still be in the old CPU's cache. <Term id="cpu-affinity">Affinity</Term> settings limit what the balancer may do.
+</Depth>
+
+## [problem] A dispatcher with room to spare
+
+A dispatcher polls for due webhooks and starts one thread for each. A delivery compresses and signs its payload, which takes 4 ms of CPU, then sends it. At 400 a second that is 1.6 CPUs of work on a 4-CPU host, so the graph reads 40%. An alert fires at 80%.
+
+Read it with the usual mental model: 60% of the CPU is idle, so a thread that needs a CPU gets one.
+
+<Depth level={2}>
+That is true for 2 threads every 5 ms. They always find a free CPU. The claim depends on when threads wake, and the CPU graph has no information about that.
+</Depth>
+
+<Depth level={3}>
+A CPU graph usually plots an average over 10 seconds to a minute. The queues in this lesson form and drain within 30 ms. No refresh rate you would use on a dashboard can show them as utilisation.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the dispatcher polls the database 200 times a second. Fetch 32 webhooks per poll instead of 2, and poll every 80 ms.
+
+The marked lines are the whole change. The queries drop from 200 a second to 12.5, the throughput is the same, and the CPU graph stays at 40%. Delivery time at p99 goes from 4 ms to 32 ms, and nothing on the dashboard says why.
+
+<Depth level={2}>
+All 32 threads are ready at the same instant, and 4 can run. The rest take turns, and the last of them wait 28 ms to start 4 ms of work. There is a queue for the first 28 ms of every 80, and none for the rest.
+</Depth>
+
+<Depth level={3}>
+Other processes feel it too. An API thread on the same host that wakes during the burst competes with 28 waiting threads. How long it waits depends on the scheduler's fairness rules, and it can no longer count on an idle CPU.
+</Depth>
+
+## [morph] Put the queue in the picture
+
+Drag the slider. The host stops being one box with a percentage. Threads enter a run queue, the queue feeds the CPUs, and each side has its own number: the CPU graph for busy time, the wait metric for delay.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The new code does two things. It exports the wait, so the next change like this shows up on a graph. And it wakes no more threads than there are CPUs, every 10 ms, which keeps the queue empty at the price of 100 queries a second.
+</Depth>
+
+<Depth level={3}>
+If the database cannot take 100 polls a second, keep the large batch and accept a queue, but choose where it forms. A pool with one thread per CPU holds the other 28 deliveries in the process, so they no longer compete with other services on the host. They still wait. Moving a queue does not remove it.
+</Depth>
+
+## [walk] Follow 32 threads
+
+One poll, from the moment the threads wake to the number that explains the delay. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">Ready goroutines wait in the run queue of a P, or in the global queue. The runtime records how long each spent there and publishes the distribution as `/sched/latencies:seconds`. The kernel sees only the threads that carry the Ps, so tools such as `runqlat` miss this queue.</Lang>
+<Lang only="python">The second field of schedstat is the time a thread spent waiting on a run queue, in nanoseconds. The sum covers threads that still exist, so it suits a pool whose threads stay alive. A thread waiting for the GIL is asleep and adds nothing to it.</Lang>
+<Lang only="typescript">`gzip` hands its work to a libuv pool thread, so 32 of them really are 32 kernel threads when the pool is that large. With the default of 4, the other 28 jobs wait in libuv's own queue, and schedstat would report almost no wait.</Lang>
+<Lang only="rust">`/proc/thread-self` points at the calling thread. A thread that was just spawned has no history, so its run-queue time is the wait of this one delivery, plus any wait after being preempted halfway.</Lang>
+</Depth>
+
+## [again] The same 400 webhooks a second
+
+Four threads every 10 ms. The work and the 40% are unchanged, and delivery p99 is back to 4 ms. The test above runs the deliveries and fails if they wait for a CPU, which the CPU graph could never do.
+
+<Depth level={2}>
+Keep an alert on the wait. Any change that makes work arrive together can bring the queue back: a cron job on the minute, a cache that expires everywhere at once, a retry storm.
+</Depth>
+
+<Depth level={3}>
+Tests of scheduling delay are sensitive to a noisy machine. Leave a wide margin between the limit and the healthy value, and run them on a host with a known number of CPUs.
+</Depth>
+
+## [play] Move the wait without moving the graph
+
+Four simulated CPUs and a fixed amount of work. You choose how many threads wake together, which CPUs they may use, and whether a low-priority batch job shares the host.
+
+## [lens] How each language meets the run queue
+
+A kernel thread waits in the kernel's run queue. Goroutines, async tasks and event-loop callbacks wait in a queue that the runtime owns, and need a different metric.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Find out which queue your work waits in before you pick a tool. When both exist, measure both: a runtime with short queues of its own can still be waiting behind another process.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-cpu-run-queue" />
+
+### Look at it on a real host
+
+```
+vmstat 1                          # r: runnable threads, running ones included
+mpstat -P ALL 1                   # one busy CPU among idle ones
+cat /proc/pressure/cpu            # some: share of time a task waited for a CPU
+runqlat -m 10 1                   # bcc: the wait as a histogram, in ms
+perf sched record -- sleep 5
+perf sched timehist               # sch delay: ready to running, per switch
+```
+
+`runqlat` and `perf sched` need root. The first field of `/proc/PID/schedstat` is time on a CPU and the second is time on a run queue, both in nanoseconds. That file covers one thread; the rest are under `/proc/PID/task/`.
