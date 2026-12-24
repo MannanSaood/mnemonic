@@ -1,0 +1,578 @@
+---
+title: Maps underneath
+track: go-internals
+group: Data structures
+order: 23
+summary: Map entries live in groups of eight slots that move when the map grows. That one fact explains the random order, the missing addresses and the crash on concurrent writes.
+intent: Predict what a Go map will not promise, and guard a shared one before it takes the process down.
+changeRequest: Deliveries are falling behind. Run eight workers instead of one.
+languages: [go, python, typescript, rust]
+glossary: [map-group, map-directory, writing-flag, addressable-value, swiss-table, race-condition]
+
+prerequisites: [algorithms/hash-tables]
+skills: [go-language, go-runtime]
+depths: [overview, engineer, deep]
+
+playground:
+  model: go-internals-maps
+  scenarios:
+    - try: "Make a prediction, then insert three tenants."
+      notice: "Eight entries fill the group. The ninth moves all of them to a new table, and the address you held points at the old one."
+    - try: "Press range over it three times."
+      notice: "Each run starts at a different slot, so the same map gives a different order."
+    - try: "Without a lock, step writer A twice, then writer B once."
+      notice: "B finds the flag set and the process dies. Try alternating A and B from the start too: one entry is lost before the last check notices."
+    - try: "Turn the mutex on and step both writers to the end."
+      notice: "B has to wait until A finishes. Both entries are stored."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: code
+      kind: client
+      before: { x: 12, y: 30, w: 112, h: 48, title: dispatcher, sub: 1 worker }
+      after:  { x: 12, y: 30, w: 112, h: 48, title: dispatcher, sub: 8 workers }
+    - id: map
+      kind: context
+      before: { x: 160, y: 14, w: 250, h: 242, title: stats map, sub: "what you might assume" }
+      after:  { x: 196, y: 30, w: 132, h: 48, title: map header, sub: "seed, writing flag" }
+    - id: group
+      kind: strategy
+      appears: after
+      before: { x: 402, y: 30, w: 146, h: 48, title: "" }
+      after:  { x: 402, y: 30, w: 146, h: 48, title: group, sub: "8 slots + control" }
+    - id: grown
+      kind: concrete
+      before: { x: 180, y: 76, w: 210, h: 34, title: "entries stay put" }
+      after:  { x: 402, y: 190, w: 146, h: 48, title: bigger table, sub: "entries copied" }
+    - id: iter
+      kind: concrete
+      before: { x: 180, y: 126, w: 210, h: 34, title: "range has an order" }
+      after:  { x: 196, y: 190, w: 132, h: 48, title: range, sub: random start slot }
+    - id: lock
+      kind: concrete
+      appears: change
+      before: { x: 180, y: 200, w: 210, h: 34, title: "7 more writers" }
+      after:  { x: 12, y: 190, w: 112, h: 48, title: mutex, sub: one at a time }
+  edges:
+    - { from: code, to: map, label: write }
+    - { from: map, to: group, label: hash }
+    - { from: group, to: grown, label: full }
+    - { from: iter, to: group, label: scans }
+    - { from: lock, to: map }
+
+code:
+  go:
+    before:
+      file: dispatcher.go
+      source: |
+        // dispatcher.go
+        type Stats struct{ Sent, Failed int }
+
+        type Dispatcher struct {
+            send  func(Delivery) bool
+            stats map[string]Stats // by tenant
+        }
+
+        func (d *Dispatcher) record(tenant string, ok bool) {
+            s := d.stats[tenant] // a copy
+            if ok {
+                s.Sent++
+            } else {
+                s.Failed++
+            }
+            d.stats[tenant] = s // d.stats[tenant].Sent++ does not compile
+        }
+
+        func (d *Dispatcher) Run(queue <-chan Delivery) {
+            for dl := range queue {
+                d.record(dl.Tenant, d.send(dl))
+            }
+        }
+      roles: { code: [19, 23], map: [4, 7], grown: [16, 16], iter: [6, 6], lock: [20, 22] }
+      change:
+        - { line: 20, replace: "    var wg sync.WaitGroup" }
+        - { line: 21, replace: "    for range 8 {" }
+        - { line: 22, replace: "        wg.Go(func() {" }
+        - { after: 22, add: ["            for dl := range queue {", "                d.record(dl.Tenant, d.send(dl))", "            }", "        })", "    }", "    wg.Wait()"] }
+    after:
+      file: dispatcher.go
+      source: |
+        type Dispatcher struct {
+            send  func(Delivery) bool
+            mu    sync.Mutex
+            stats map[string]*Stats // by tenant, guarded by mu
+        }
+
+        func (d *Dispatcher) record(tenant string, ok bool) {
+            d.mu.Lock()
+            defer d.mu.Unlock()
+            s := d.stats[tenant]
+            if s == nil {
+                s = &Stats{} // the map may move the pointer, never the Stats
+                d.stats[tenant] = s
+            }
+            if ok {
+                s.Sent++
+            } else {
+                s.Failed++
+            }
+        }
+
+        func (d *Dispatcher) Report(w io.Writer) {
+            d.mu.Lock()
+            defer d.mu.Unlock()
+            for _, tenant := range slices.Sorted(maps.Keys(d.stats)) {
+                s := d.stats[tenant]
+                fmt.Fprintln(w, tenant, s.Sent, s.Failed)
+            }
+        }
+      roles: { code: [7, 7], map: [1, 5], group: [10, 10], grown: [11, 14], iter: [25, 25], lock: [8, 9], flag: [13, 13], find: [10, 10], grow: [11, 14], order: [22, 29], guard: [8, 9] }
+    again:
+      file: main.go
+      source: |
+        // main.go: eight workers, one Dispatcher
+        var wg sync.WaitGroup
+        for range 8 {
+            wg.Go(func() { d.Run(queue) })
+        }
+        wg.Wait()
+        // record holds the lock for the map access, and send runs outside it
+    cost:
+      before: { text: "process killed · all in-flight work lost", value: 0.95 }
+      after: { text: "one short lock per delivery", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Your job
+      note: 'A plain map allows many readers or one writer, and the runtime check is best effort. Put a `sync.Mutex` beside the map and name what it guards. Run tests with `-race`, which finds the bug without needing the unlucky timing.'
+      seenIn: '`sync.Map` suits keys that are written once and read many times, or goroutines that work on separate keys. `fmt` prints maps with sorted keys, and `encoding/json` sorts them too, so both give stable output.'
+
+  python:
+    before:
+      file: dispatcher.py
+      source: |
+        # dispatcher.py
+        class Dispatcher:
+            def __init__(self, send: Callable[[Delivery], bool]) -> None:
+                self.send = send
+                self.stats: dict[str, Stats] = {}  # by tenant
+
+            def record(self, tenant: str, ok: bool) -> None:
+                s = self.stats.setdefault(tenant, Stats())
+                if ok:
+                    s.sent += 1
+                else:
+                    s.failed += 1
+
+            def report(self) -> None:
+                for tenant, s in self.stats.items():
+                    print(tenant, s.sent, s.failed)
+
+            def handle(self, d: Delivery) -> None:
+                self.record(d.tenant, self.send(d))
+                if d.last_in_batch:
+                    self.report()
+
+            def run(self, queue: Iterable[Delivery]) -> None:
+                for d in queue:
+                    self.handle(d)
+      roles: { code: [23, 25], map: [3, 5], grown: [8, 8], iter: [14, 16], lock: [24, 25] }
+      change:
+        - { line: 24, replace: "        with ThreadPoolExecutor(max_workers=8) as pool:" }
+        - { line: 25, replace: "            list(pool.map(self.handle, queue))  # list() surfaces errors" }
+    after:
+      file: dispatcher.py
+      source: |
+        class Dispatcher:
+            def __init__(self, send: Callable[[Delivery], bool]) -> None:
+                self.send = send
+                self.lock = threading.Lock()
+                self.stats: dict[str, Stats] = {}  # by tenant, guarded by lock
+
+            def record(self, tenant: str, ok: bool) -> None:
+                with self.lock:
+                    s = self.stats.setdefault(tenant, Stats())
+                    if ok:
+                        s.sent += 1
+                    else:
+                        s.failed += 1
+
+            def report(self) -> None:
+                with self.lock:  # copy under the lock, print outside it
+                    rows = [(t, s.sent, s.failed) for t, s in self.stats.items()]
+                for tenant, sent, failed in rows:
+                    print(tenant, sent, failed)
+      roles: { code: [7, 7], map: [2, 5], group: [9, 9], grown: [9, 9], iter: [17, 17], lock: [8, 8], flag: [9, 9], find: [9, 9], grow: [9, 9], order: [15, 19], guard: [8, 8] }
+    again:
+      file: main.py
+      source: |
+        # main.py: eight threads, one Dispatcher
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(d.handle, queue))
+        # record and report take the lock, and send runs outside it
+    cost:
+      before: { text: "report raises RuntimeError mid-loop", value: 0.7 }
+      after: { text: "one short lock per delivery", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Still lock
+      note: 'A dict keeps insertion order and stays intact when several threads use it. Your own steps are not covered: `s.sent += 1` reads, adds and writes, and a loop over a dict fails if another thread adds a key. Hold a `threading.Lock` around the whole read-change-write.'
+      seenIn: '`RuntimeError: dictionary changed size during iteration`. `collections.Counter` has the same rules, since it is a dict.'
+
+  typescript:
+    before:
+      file: dispatcher.ts
+      source: |
+        // dispatcher.ts
+        const stats = new Map<string, Stats>(); // by tenant
+
+        async function handle(d: Delivery): Promise<void> {
+          const s = stats.get(d.tenant) ?? { sent: 0, failed: 0 };
+          const ok = await send(d);
+          stats.set(d.tenant, {
+            sent: s.sent + (ok ? 1 : 0),
+            failed: s.failed + (ok ? 0 : 1),
+          });
+        }
+
+        export async function run(queue: AsyncIterable<Delivery>): Promise<void> {
+          for await (const d of queue) await handle(d);
+        }
+      roles: { code: [13, 15], map: [2, 2], grown: [7, 10], iter: [2, 2], lock: [14, 14] }
+      change:
+        - { line: 14, replace: "  const worker = async () => {" }
+        - { after: 14, add: ["    for await (const d of queue) await handle(d);", "  };", "  await Promise.all(Array.from({ length: 8 }, worker));"] }
+    after:
+      file: dispatcher.ts
+      source: |
+        const stats = new Map<string, Stats>(); // by tenant
+
+        async function handle(d: Delivery): Promise<void> {
+          const ok = await send(d);
+          // no await from here on, so no other worker can run in between
+          const s = stats.get(d.tenant) ?? { sent: 0, failed: 0 };
+          stats.set(d.tenant, {
+            sent: s.sent + (ok ? 1 : 0),
+            failed: s.failed + (ok ? 0 : 1),
+          });
+        }
+
+        export function report(): void {
+          for (const [tenant, s] of stats) console.log(tenant, s.sent, s.failed);
+        }
+      roles: { code: [3, 4], map: [1, 1], group: [6, 6], grown: [7, 10], iter: [14, 14], lock: [5, 5], flag: [7, 7], find: [6, 6], grow: [7, 10], order: [13, 15], guard: [4, 6] }
+    again:
+      file: main.ts
+      source: |
+        // main.ts: eight workers on one event loop
+        const worker = async () => {
+          for await (const d of queue) await handle(d);
+        };
+        await Promise.all(Array.from({ length: 8 }, worker));
+        // each count is read and written without an await in between
+    cost:
+      before: { text: "counts too low · updates lost", value: 0.6 }
+      after: { text: "exact counts, no lock", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Watch await
+      note: 'JavaScript runs one callback at a time, so a `Map` can never be caught half written. An `await` between the read and the write lets the other workers in, and their updates are overwritten. Do the read and the write together, after the await.'
+      seenIn: '`Map` iterates in insertion order, by specification. A `Map` cannot be shared with a `worker_threads` worker: `postMessage` sends a copy.'
+
+  rust:
+    before:
+      file: dispatcher.rs
+      source: |
+        // dispatcher.rs
+        struct Dispatcher {
+            stats: HashMap<String, Stats>, // by tenant
+        }
+
+        impl Dispatcher {
+            fn record(&mut self, tenant: &str, ok: bool) {
+                let s = self.stats.entry(tenant.to_owned()).or_default();
+                if ok {
+                    s.sent += 1;
+                } else {
+                    s.failed += 1;
+                }
+            }
+
+            fn run(&mut self, queue: Receiver<Delivery>) {
+                for d in queue {
+                    let ok = send(&d);
+                    self.record(&d.tenant, ok);
+                }
+            }
+        }
+      roles: { code: [16, 21], map: [2, 4], grown: [8, 8], iter: [3, 3], lock: [17, 20] }
+      change:
+        - { line: 17, replace: "        thread::scope(|scope| {" }
+        - { line: 18, replace: "            for _ in 0..8 {" }
+        - { line: 19, replace: "                scope.spawn(|| {" }
+        - { line: 20, replace: "                    for d in &queue {" }
+        - { after: 20, add: ["                        let ok = send(&d);", "                        self.record(&d.tenant, ok);", "                    }", "                });", "            }", "        });"] }
+    after:
+      file: dispatcher.rs
+      source: |
+        struct Dispatcher {
+            stats: Mutex<HashMap<String, Stats>>, // by tenant
+        }
+
+        impl Dispatcher {
+            fn record(&self, tenant: &str, ok: bool) {
+                let mut stats = self.stats.lock().unwrap();
+                let s = stats.entry(tenant.to_owned()).or_default();
+                if ok {
+                    s.sent += 1;
+                } else {
+                    s.failed += 1;
+                }
+            }
+
+            fn report(&self) {
+                let stats = self.stats.lock().unwrap();
+                let mut rows: Vec<_> = stats.iter().collect();
+                rows.sort_by_key(|(tenant, _)| *tenant);
+                for (tenant, s) in rows {
+                    println!("{tenant} {} {}", s.sent, s.failed);
+                }
+            }
+        }
+      roles: { code: [6, 6], map: [1, 3], group: [8, 8], grown: [8, 8], iter: [18, 19], lock: [7, 7], flag: [7, 7], find: [8, 8], grow: [8, 8], order: [16, 23], guard: [7, 7] }
+    again:
+      file: main.rs
+      source: |
+        // main.rs: eight threads, one Dispatcher, one shared queue
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| loop {
+                    let next = queue.lock().unwrap().recv(); // queue: Mutex<Receiver<Delivery>>
+                    let Ok(d) = next else { break };
+                    let ok = send(&d);
+                    dispatcher.record(&d.tenant, ok);
+                });
+            }
+        });
+    cost:
+      before: { text: "does not compile", value: 0.4 }
+      after: { text: "one short lock per delivery", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Ruled out
+      note: 'Changing a `HashMap` needs `&mut`, and two threads cannot hold `&mut` to one value, so the race is a compile error. The same rule covers addresses: while `s` borrows an entry, nothing may insert into the map. The `Mutex` owns the map, so you cannot reach it without the lock.'
+      seenIn: '`HashMap::entry` returns a reference that borrows the map. `HashMap` seeds its hasher randomly, so its iteration order differs between runs, as in Go.'
+
+walk:
+  - text: { go: "A write starts at the map header. It checks that the writing flag is clear and sets it. If another goroutine set it first, the runtime prints fatal error: concurrent map writes and exits.", python: "In Go, a write checks and sets a flag in the map header. A Python dict has no such flag. The interpreter protects the dict itself, and your lock protects the steps around it.", typescript: "In Go, a write checks and sets a flag in the map header. A JavaScript Map needs none, because one piece of code runs at a time.", rust: "In Go, a write checks and sets a flag at run time. Rust checks at compile time that the caller holds the only mutable reference." }
+    nodes: [code, map]
+    edges: [code>map]
+    role: flag
+  - text: { go: "The key's hash picks a group of eight slots. The group's control word shows which slots might hold the key and which are empty.", python: "In Go, the hash picks a group of eight slots. A dict probes one slot of an index table at a time and keeps the entries in insertion order.", typescript: "In Go, the hash picks a group of eight slots. A Map finds its entry by hash too, and must also keep insertion order.", rust: "Rust's HashMap is a Swiss table as well. Its hash picks a group, and one comparison checks the control bytes of the whole group." }
+    nodes: [map, group]
+    edges: [map>group]
+    role: find
+  - text: { go: "If the table is full, the map allocates one with twice the slots and copies every entry to a new place. An address taken before that would point at the old copy, so Go does not let you take one.", python: "Growth moves entries in a dict too. You never see it, because a dict stores references and the Stats object they point to stays where it is.", typescript: "Growth moves entries in a Map too. You never see it, because the Map stores references to objects.", rust: "Growth moves entries here too. The borrow checker keeps it safe: you cannot insert while you hold a reference to an entry." }
+    nodes: [group, grown]
+    edges: [group>grown]
+    role: grow
+  - text: { go: "range picks a random slot and walks the slots from there. Slot order comes from a per-map random seed, so it means nothing, and the random start stops programs from depending on it.", python: "In Go, range starts at a random slot. A dict promises insertion order, so the report lists tenants in the order they first appeared.", typescript: "In Go, range starts at a random slot. A Map promises insertion order, so the report lists tenants in the order they first appeared.", rust: "HashMap iterates in slot order, and its random hash seed changes that order from run to run. The report sorts the tenants." }
+    nodes: [iter, group]
+    edges: [iter>group]
+    role: order
+  - text: { go: "With the mutex, one goroutine at a time runs the check, the search, the store and any growth. The flag is still checked and never finds anything wrong.", python: "With the lock, one thread at a time looks up the entry and changes the count, and the report copies a finished state.", typescript: "Reading and writing in one stretch without an await does the job of a lock on the event loop.", rust: "Locking the Mutex returns the only mutable access to the map, and dropping the guard gives it back." }
+    nodes: [lock, map]
+    edges: [lock>map]
+    role: guard
+
+checks:
+  overview:
+    question: A service writes to one Go map from several goroutines without a lock. What is the worst that the runtime does about it?
+    options:
+      - text: It stops the whole process with a fatal error, and recover does not help.
+        correct: true
+        why: Right. The map may already be damaged, so the runtime does not let the program continue with it.
+      - text: It returns an error from the write that lost the race.
+        why: A map assignment has no error result. The check ends the program.
+      - text: It queues the second write until the first is done.
+        why: That is what a mutex does. A plain map has none, to keep single-goroutine use fast.
+  engineer:
+    question: "stats is a map[string]Stats and stats[t].Sent++ does not compile. Why does Go reject it?"
+    options:
+      - text: Growing the map moves its entries, so the language gives out no address for them. Copy the struct out and store it back, or store pointers.
+        correct: true
+        why: Right. Changing a field in place needs an address. With map[string]*Stats the map moves the pointer, and the struct stays where it is.
+      - text: Map values are constants once they are stored.
+        why: You can assign a whole new value to the key at any time. Only part of a value cannot be changed in place.
+      - text: The key might be missing, and Go refuses to change a zero value.
+        why: "A missing key is no obstacle for a map[string]int, where m[k]++ compiles and works, because it reads and stores the whole value."
+  deep:
+    question: Two goroutines write to a map, and both pass the first flag check before either sets the flag. Why is this often still detected?
+    options:
+      - text: The flag is toggled, so the second toggle clears it, and a writer that finds it clear at the end of its write reports the race.
+        correct: true
+        why: Right. That is why the source uses XOR instead of storing 1. It makes it more likely that both sides notice, with no guarantee.
+      - text: The flag is updated with an atomic compare-and-swap, so only one toggle can succeed.
+        why: It is a plain field. Making it atomic would slow down every write of every map to help programs that are already wrong.
+      - text: The hash seed changes on every write, so the second writer sees the wrong seed.
+        why: The seed belongs to the map and stays the same across writes. It is replaced when the map becomes empty.
+
+reference:
+  roles:
+    - role: Map header
+      example: internal/runtime/maps.Map
+      job: Holds the entry count, the hash seed, the writing flag and a pointer to the storage.
+    - role: Group
+      example: "8 slots + 8 control bytes"
+      job: Stores keys and values side by side. The control word marks used, empty and deleted slots.
+    - role: Table
+      example: "16 to 1,024 slots"
+      job: An array of groups. Doubles when it is 7/8 full, and splits in two past 1,024 slots.
+    - role: Directory
+      example: "[]*table"
+      job: Lets the upper hash bits pick a table, so one insert grows one table and leaves the rest alone.
+    - role: Iterator
+      example: "for k, v := range m"
+      job: Starts at a random table and slot, and copes with growth during the loop.
+  useWhen:
+    - One goroutine owns the map, or a mutex guards every access. This is the default choice.
+    - The map is filled once at start-up and only read afterwards. Concurrent reads need no lock.
+    - You know the size. make(map[K]V, n) allocates for n entries and skips the growth steps.
+  avoidWhen:
+    - The output must have a stable order. Collect the keys and sort them.
+    - Values are large structs that you update in place. Store pointers, or keep a slice and map keys to indexes.
+  tradeoffs:
+    - No addresses and no order leave the runtime free to change the layout, as it did in Go 1.24, without breaking programs.
+    - The write check costs almost nothing and catches many races. It can miss one, so -race and a lock are still needed.
+    - A single mutex is simple and can become a hot spot. Several maps, each with its own lock, spread the load.
+  lookalikes:
+    - name: sync.Map
+      how: Safe for concurrent use and typed as any. Its documentation recommends it for write-once keys and for goroutines that use separate keys, and a plain map with a lock for the rest.
+    - name: Slice
+      how: Elements are addressable, because append makes a new array and leaves the old one in place for whoever holds it. The previous lesson covers what that costs.
+    - name: Python dict
+      how: Promises insertion order. It pays for that with a separate index table that points into an array of entries.
+---
+
+## [concept] Maps underneath
+
+**A Go map keeps its entries in <Term id="map-group">groups</Term> of eight slots, and moves them to new slots when it grows.**
+
+Three rules of the language follow from that. You cannot take the address of an entry, because it may move. You cannot rely on the order of `range`, because slot order means nothing. And you cannot write from two goroutines at once, because a write is several steps that must not be mixed with another write.
+
+<Depth level={2}>
+A map variable is one pointer to a map header, so passing a map to a function shares it. That is convenient, and it is how a map ends up in several goroutines without anyone deciding on it. A nil map can be read and ranged over; writing to it panics.
+</Depth>
+
+<Depth level={3}>
+Since Go 1.24 the map is a <Term id="swiss-table">Swiss table</Term>, in `internal/runtime/maps`. The hash tables lesson explains how control bytes make lookups fast. This lesson looks at what the layout means for code that uses maps. All three rules are older than this layout: the bucket design used up to Go 1.23 moved entries, started iteration at a random place and checked for concurrent writes too.
+</Depth>
+
+## [problem] Counting deliveries per tenant
+
+A dispatcher sends webhooks from a queue and counts successes and failures per tenant. One worker takes a delivery, sends it and records the result in a map.
+
+Read it with a common mental model: a map is a box of variables, one per key, and each stays where it is.
+
+<Depth level={2}>
+<Lang only="go">`record` copies the struct out, changes the copy and stores it back. The author tried `d.stats[tenant].Sent++` first, and the compiler answered `cannot assign to struct field d.stats[tenant].Sent in map`. The copy looks like a formality. It is a hint about how maps work.</Lang>
+<Lang only="python">A dict stores references, so `s.sent += 1` changes the one `Stats` object that the dict refers to.</Lang>
+<Lang only="typescript">`handle` reads the counters, waits for the send and stores new counters. With one worker nothing else runs during the wait.</Lang>
+<Lang only="rust">`entry(…).or_default()` returns a mutable reference into the map. The compiler makes sure it is gone before the next insert.</Lang>
+</Depth>
+
+<Depth level={3}>
+One worker means one writer, so the code is correct. The queue is what makes it slow: a tenant whose endpoint takes two seconds to answer holds up everybody behind it.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** deliveries are falling behind. Run eight workers instead of one.
+
+The marked lines are the whole change. The map is not mentioned in them, and it is what breaks.
+
+<Depth level={2}>
+<Lang only="go">After some time under load the process prints `fatal error: concurrent map writes` and exits. Every delivery in flight is lost, in every goroutine. The HTTP server's panic recovery does not help, since a fatal error is not a panic. After the restart it runs fine until the timing is unlucky again.</Lang>
+<Lang only="python">The report loops over the dict while another thread records a new tenant, and the loop raises `RuntimeError: dictionary changed size during iteration`.</Lang>
+<Lang only="typescript">Nothing crashes. Two workers read the same counters, both wait, and both store "old value plus one". The totals come out too low, and no error says so.</Lang>
+<Lang only="rust">The change does not compile. Eight closures would each need `&mut self`, and there can be one. `Receiver` cannot be shared between threads either.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">A write to an existing key sets the <Term id="writing-flag">flag</Term> too, so the crash does not need new tenants. Readers check it as well: `concurrent map read and map write` and `concurrent map iteration and map write` are the other two messages. The check uses plain memory, so it can miss a race. `go test -race` finds it without the bad timing.</Lang>
+<Lang only="python">`s.sent += 1` can lose an update as well: it is a read, an add and a write, and a thread switch may fall between them.</Lang>
+<Lang only="typescript">This is a <Term id="race-condition">race condition</Term> on a single thread. The interleaving happens at `await`.</Lang>
+<Lang only="rust">The error for the closures is E0499, more than one mutable borrow at a time. The one for the queue says that `Receiver<Delivery>` cannot be shared between threads safely, because it is not `Sync`.</Lang>
+</Depth>
+
+## [morph] From a box of variables to groups of slots
+
+Drag the slider. The box becomes a header with a flag, a group of slots, a bigger table for when it is full, and a range that starts anywhere.
+
+The code adds what the map does not have: a lock around each access, and an explicit sort for the report.
+
+<Depth level={2}>
+Keep the lock short. `send` runs before `record` takes it, so a slow tenant holds up one worker and nobody else. <Lang only="go">The values are pointers now. Growing the map moves the pointers, the `Stats` they lead to stay in place, and `s.Sent++` compiles.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Pointers have a price: a separate allocation per tenant, and one more thing for the garbage collector to follow. With values, the copy-out and store-back version under the same lock is fine. If a caller keeps a `*Stats` after the lock is released, reading it races with `record`, so hand out copies.</Lang>
+<Lang only="python">`rows` holds copies of the numbers. Returning the `Stats` objects would let the caller read them while a worker changes them.</Lang>
+<Lang only="typescript">The order of the two lines is the fix. A comment helps, because the next edit could put an `await` back between them.</Lang>
+<Lang only="rust">The guard lives until the end of `record`. Calling `send` while it is alive would run all deliveries one after the other.</Lang>
+</Depth>
+
+## [walk] Follow one write
+
+One write, from the flag to the slot, then growth and iteration. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">A map with up to 8 entries is a single group with no table around it, and it may fill all 8 slots. The ninth entry creates a table with 16 slots. From then on a table doubles once 7/8 of its slots are used, up to 1,024 slots, and after that it splits in two and the <Term id="map-directory">directory</Term> points to both halves. An iterator keeps walking the old table if the map grows during the loop, and looks each key up in the new one, so it never returns an entry twice.</Lang>
+<Lang only="python">A dict that grows builds a new index and entry array. References to its values stay valid, because the values are separate objects.</Lang>
+<Lang only="typescript">The specification asks for average access time that is sublinear in the number of entries, and for iteration in insertion order. It leaves the data structure to the engine.</Lang>
+<Lang only="rust">hashbrown, the crate behind `HashMap`, uses groups of 16 where SSE2 is available and 8 or fewer elsewhere. It keeps one table and rehashes all of it when it grows.</Lang>
+</Depth>
+
+## [again] Eight workers, the second time
+
+The same eight workers, with the map guarded. Sends run in parallel. The map sees one goroutine at a time.
+
+<Depth level={2}>
+The critical section is a lookup and an increment, which takes far less time than an HTTP request, so eight workers rarely wait for each other. Move to several locked maps or `sync.Map` only when a mutex profile shows that this lock is a problem.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Another design has no lock: one goroutine owns the map and the workers send it results over a channel. It costs a channel operation per delivery and makes the report a message as well. `wg.Go` in the code needs Go 1.25; before that, use `wg.Add(1)` and `defer wg.Done()`.</Lang>
+<Lang only="python">In a free-threaded build of CPython, several threads really do run at once. The lock is needed there for the same reason and does the same job.</Lang>
+<Lang only="typescript">Across processes or machines this no longer works. There, use an atomic increment in the shared store.</Lang>
+<Lang only="rust">`lock().unwrap()` panics if another thread panicked while it held the lock. The mutex is then poisoned, which warns you that the map may be half updated.</Lang>
+</Depth>
+
+## [play] Outlive a growth, then schedule a crash
+
+Hold the address of one entry and insert until the map moves. Range over it a few times. Then step two writers by hand and find an order that ends the process.
+
+## [lens] What each language does about it
+
+Go checks at run time and stops the process. Python and JavaScript keep the map itself intact and leave your read-change-write to you. Rust refuses to compile it.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Your language choice is remembered on every lesson.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-maps" />
+
+### Changing a map while you range over it
+
+One goroutine may change a map during its own `range`. The language specification defines the result. An entry that is deleted before the loop reaches it is not produced. An entry that is added may or may not be produced. So `for k := range m { if old(k) { delete(m, k) } }` is correct code, and a loop that adds entries has no predictable end result.
