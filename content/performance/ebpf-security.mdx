@@ -1,0 +1,706 @@
+---
+title: "eBPF for security: seccomp-bpf and LSM"
+track: performance
+group: eBPF
+order: 29
+summary: Seeing an action and stopping it are two different things. A tool that reads events learns of an action when it is already happening. A program at a security hook is asked first, and it judges the kernel's own copy of the data. That power calls for a trial run.
+intent: Decide where to watch and where to refuse, and bring a rule into force without breaking the services that need the exception.
+changeRequest: "Last week's alert was right, and the credentials were gone anyway. Do not only report it. Stop it."
+languages: [go, python, typescript, rust]
+glossary: [linux-security-module, bpf-audit-mode, toctou, seccomp-filter, bpf-tracepoint, cgroup-id]
+
+prerequisites: [performance/ebpf-hooks]
+skills: [ebpf, security, linux]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-ebpf-security
+  scenarios:
+    - try: "Predict, then let the agent kill the process when it sees the event."
+      notice: "The connection took 0.4 ms and the agent needed 2. The credentials are gone, and now the service is down as well."
+    - try: "Keep the tracepoint and let the attacker change the address after the check."
+      notice: "The agent sees a harmless address. It checked a value that was still in the attacker's hands."
+    - try: "Refuse at the security hook. Then find out why the backup fails, and fix that."
+      notice: "The backup needs the same address. A day in audit mode would have shown it, with nothing broken."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Converter, sub: "taken over" }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: Converter, sub: "taken over" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: Kernel, sub: "carries it out" }
+      after:  { x: 164, y: 109, w: 112, h: 52, title: "connect()", sub: "copies the address" }
+    - id: trace
+      kind: concrete
+      before: { x: 170, y: 66, w: 220, h: 44, title: Tracepoint, sub: "reports the call" }
+      after:  { x: 164, y: 18, w: 112, h: 48, title: Tracepoint, sub: "cannot refuse" }
+    - id: agent
+      kind: concrete
+      before: { x: 170, y: 126, w: 220, h: 44, title: Agent, sub: "alert after 2 ms" }
+      after:  { x: 324, y: 200, w: 112, h: 52, title: Agent, sub: "logs, sets rules" }
+    - id: kill
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 186, w: 220, h: 44, title: "kill -9", sub: "after the answer" }
+      after:  { x: 12, y: 200, w: 104, h: 48, title: "kill", sub: "not needed" }
+    - id: hook
+      kind: strategy
+      appears: after
+      before: { x: 324, y: 109, w: 112, h: 52, title: "" }
+      after:  { x: 324, y: 109, w: 112, h: 52, title: "LSM hook", sub: "yes or no" }
+    - id: target
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Metadata", sub: "credentials" }
+      after:  { x: 472, y: 109, w: 76, h: 52, title: "Metadata", sub: "not reached" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: hook }
+    - { from: agent, to: hook }
+    - { from: hook, to: target }
+
+code:
+  go:
+    before:
+      file: guard.go
+      source: |
+        // guard.go: reports connections to the address that hands out cloud credentials.
+        var metadata = netip.MustParseAddr("169.254.169.254")
+
+        type Connect struct {
+            PID  uint32
+            Comm string
+            To   netip.Addr
+        }
+
+        // Watch gets each connect() call from an eBPF program at the tracepoint sys_enter_connect.
+        func Watch(calls <-chan Connect, log *slog.Logger) {
+            for c := range calls {
+                if c.To == metadata {
+                    log.Warn("connection to the metadata service", "pid", c.PID, "program", c.Comm)
+                }
+            }
+        }
+      roles: { context: [11, 17], agent: [11, 17], trace: [12, 16], client: [13, 15], target: [13, 15] }
+      change:
+        - { after: 14, add: ["            if err := unix.Kill(int(c.PID), unix.SIGKILL); err != nil {", "                log.Error(\"kill\", \"pid\", c.PID, \"error\", err)", "            }"] }
+    after:
+      file: guard.go
+      source: |
+        // guard.go: decides which services may reach which networks. Needs root, Linux with BPF LSM.
+        //go:generate go tool bpf2go -tags linux bpf guard.bpf.c
+
+        // Mode says what happens to a connection to a blocked network.
+        type Mode uint32
+
+        const (
+            Off     Mode = iota
+            Audit        // let it through and log it
+            Enforce      // refuse it
+        )
+
+        type Guard struct {
+            objs bpfObjects
+            hook link.Link
+        }
+
+        func Attach() (*Guard, error) {
+            g := &Guard{}
+            if err := loadBpfObjects(&g.objs, nil); err != nil {
+                return nil, fmt.Errorf("load: %w", err)
+            }
+            hook, err := link.AttachLSM(link.LSMOptions{Program: g.objs.OnConnect}) // lsm/socket_connect
+            if err != nil {
+                g.objs.Close()
+                return nil, fmt.Errorf("attach: %w", err)
+            }
+            g.hook = hook
+            return g, nil
+        }
+
+        // Block adds a network to the list.
+        func (g *Guard) Block(n netip.Prefix) error {
+            key := struct {
+                Bits uint32
+                Addr [4]byte
+            }{uint32(n.Bits()), n.Masked().Addr().As4()}
+            return g.objs.Blocked.Put(key, uint32(1))
+        }
+
+        // Set changes the mode of one service. The key is the id of its cgroup.
+        func (g *Guard) Set(cgroup uint64, m Mode) error {
+            return g.objs.Modes.Put(cgroup, uint32(m))
+        }
+      roles: { mode: [10, 44], hook: [18, 30], context: [18, 30], client: [18, 30], agent: [33, 44] }
+    again:
+      file: guard_test.go
+      source: |
+        // guard_test.go: needs root on Linux with BPF LSM. The test runs in a cgroup of its own.
+        func TestAuditFirstThenRefuse(t *testing.T) {
+            g, err := Attach()
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer g.objs.Close()
+            defer g.hook.Close()
+
+            server, err := net.Listen("tcp", "127.0.0.9:0")
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer server.Close()
+            if err := g.Block(netip.MustParsePrefix("127.0.0.9/32")); err != nil {
+                t.Fatal(err)
+            }
+
+            for mode, want := range map[Mode]error{Audit: nil, Enforce: unix.EPERM} {
+                if err := g.Set(ownCgroup(t), mode); err != nil {
+                    t.Fatal(err)
+                }
+                conn, err := net.Dial("tcp", server.Addr().String())
+                if !errors.Is(err, want) {
+                    t.Errorf("mode %d: got %v, want %v", mode, err, want)
+                }
+                if conn != nil {
+                    conn.Close()
+                }
+            }
+        }
+    cost:
+      before: { text: "alert after 2 ms · credentials gone", value: 0.9 }
+      after: { text: "refused · logged", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Rules from Go
+      note: 'The Go program holds the rules and the log, and the decision is made in the kernel without it. If the program should go on refusing while your agent restarts, pin the link. The runtime itself makes system calls, so never set a new rule on your own agent first.'
+      seenIn: '`cilium/ebpf`: `link.AttachLSM`. Tetragon enforces policies from a Go agent.'
+
+  python:
+    before:
+      file: guard.py
+      source: |
+        # guard.py: reports connections to the address that hands out cloud credentials.
+        METADATA = IPv4Address("169.254.169.254")
+
+        @dataclass
+        class Connect:
+            pid: int
+            comm: str
+            to: IPv4Address
+
+        def watch(calls: Iterable[Connect]) -> None:
+            """Gets each connect() call from an eBPF program at the tracepoint sys_enter_connect."""
+            for c in calls:
+                if c.to == METADATA:
+                    log.warning("connection to the metadata service: pid %d, %s", c.pid, c.comm)
+      roles: { context: [10, 14], agent: [10, 14], trace: [12, 14], client: [13, 14], target: [13, 14] }
+      change:
+        - { after: 14, add: ["            os.kill(c.pid, signal.SIGKILL)"] }
+    after:
+      file: guard.py
+      source: |
+        # guard.py: decides which services may reach which networks. Needs root, BCC, Linux with BPF LSM.
+        PROGRAM = r"""
+        #include <uapi/linux/in.h>
+        #include <linux/net.h>
+        struct net { u32 bits; u32 addr; };
+        BPF_LPM_TRIE(blocked, struct net, u32, 1024);
+        BPF_HASH(modes, u64, u32, 1024);  // cgroup id to mode
+        BPF_RINGBUF_OUTPUT(log, 16);
+
+        LSM_PROBE(socket_connect, struct socket *sock, struct sockaddr *address, int addrlen, int ret) {
+            struct sockaddr_in in = {};
+            struct net to = { .bits = 32 };
+            u64 who = bpf_get_current_cgroup_id();
+
+            if (ret) return ret;  // another program has refused already
+            bpf_probe_read_kernel(&in, sizeof(in), address);  // the kernel's own copy
+            to.addr = in.sin_addr.s_addr;
+            u32 *mode = modes.lookup(&who);
+            if (in.sin_family != AF_INET || !mode || !blocked.lookup(&to)) return 0;
+
+            log.ringbuf_output(&who, sizeof(who), 0);
+            return *mode == 2 ? -EPERM : 0;
+        }
+        """
+
+        class Mode(IntEnum):
+            OFF = 0
+            AUDIT = 1  # let it through and log it
+            ENFORCE = 2  # refuse it
+
+        def block(bpf: BPF, network: IPv4Network) -> None:
+            addr = int.from_bytes(network.network_address.packed, sys.byteorder)
+            bpf["blocked"][bpf["blocked"].Key(network.prefixlen, addr)] = ctypes.c_uint32(1)
+
+        def set_mode(bpf: BPF, cgroup: int, mode: Mode) -> None:
+            bpf["modes"][ctypes.c_uint64(cgroup)] = ctypes.c_uint32(mode)
+      roles: { hook: [10, 23], context: [10, 23], client: [10, 23], mode: [18, 22], agent: [31, 36] }
+    again:
+      file: test_guard.py
+      source: |
+        # test_guard.py: needs root on Linux with BPF LSM. The test runs in a cgroup of its own.
+        def test_audit_first_then_refuse(own_cgroup: int):
+            bpf = BPF(text=PROGRAM)
+            block(bpf, IPv4Network("127.0.0.9/32"))
+
+            with socket.create_server(("127.0.0.9", 0)) as server:
+                set_mode(bpf, own_cgroup, Mode.AUDIT)
+                socket.create_connection(server.getsockname()).close()
+
+                set_mode(bpf, own_cgroup, Mode.ENFORCE)
+                with pytest.raises(PermissionError):
+                    socket.create_connection(server.getsockname())
+    cost:
+      before: { text: "alert after 2 ms · credentials gone", value: 0.9 }
+      after: { text: "refused · logged", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: For a trial
+      note: 'BCC has `LSM_PROBE` and `BPF.support_lsm()`, so you can try a rule in a few lines. When the script ends, the rule ends too. For a rule that has to hold, use a compiled program with a pinned link.'
+      seenIn: '`bcc`: `LSM_PROBE`, `BPF.support_lsm`. A refused call raises `PermissionError`.'
+
+  typescript:
+    before:
+      file: guard.ts
+      source: |
+        // guard.ts: reports connections to the address that hands out cloud credentials.
+        const METADATA = "169.254.169.254";
+
+        interface Connect { pid: number; comm: string; to: string }
+
+        /** Gets each connect() call from an eBPF program at the tracepoint sys_enter_connect. */
+        export async function watch(calls: AsyncIterable<Connect>): Promise<void> {
+          for await (const c of calls) {
+            if (c.to !== METADATA) continue;
+            console.warn(`connection to the metadata service: pid ${c.pid}, ${c.comm}`);
+          }
+        }
+      roles: { context: [7, 12], agent: [7, 12], trace: [8, 11], client: [9, 10], target: [9, 10] }
+      change:
+        - { after: 10, add: ["    process.kill(c.pid, \"SIGKILL\");"] }
+    after:
+      file: guard.ts
+      source: |
+        // guard.ts: decides which services may reach which networks. Needs root, bpftool, Linux with BPF LSM.
+        // guard.bpf.o is the C program for the hook lsm/socket_connect, compiled at build time.
+        const PINS = "/sys/fs/bpf/guard";
+
+        export const Mode = { Off: 0, Audit: 1, Enforce: 2 } as const; // audit: let it through and log it
+        export type Mode = (typeof Mode)[keyof typeof Mode];
+
+        export function attach(): void {
+          mkdirSync(PINS, { recursive: true });
+          execFileSync("bpftool", ["prog", "load", "guard.bpf.o", `${PINS}/hook`, "pinmaps", PINS, "autoattach"]);
+        }
+
+        const bytes = (n: bigint, size: 4 | 8): string[] => {
+          const b = Buffer.alloc(size);
+          if (size === 8) b.writeBigUInt64LE(n);
+          else b.writeUInt32LE(Number(n));
+          return [...b].map(String);
+        };
+
+        /** Adds a network such as 169.254.169.254/32 to the list. */
+        export function block(network: string): void {
+          const [address, bits] = network.split("/");
+          const key = [...bytes(BigInt(bits), 4), ...address.split(".")];
+          execFileSync("bpftool", ["map", "update", "pinned", `${PINS}/blocked`, "key", ...key, "value", ...bytes(1n, 4)]);
+        }
+
+        /** Changes the mode of one service. The key is the id of its cgroup. */
+        export function setMode(cgroup: bigint, mode: Mode): void {
+          execFileSync("bpftool", ["map", "update", "pinned", `${PINS}/modes`, "key", ...bytes(cgroup, 8), "value", ...bytes(BigInt(mode), 4)]);
+        }
+      roles: { mode: [5, 6], hook: [8, 11], context: [8, 11], client: [8, 11], agent: [21, 30] }
+    again:
+      file: guard.test.ts
+      source: |
+        // guard.test.ts: needs root on Linux with BPF LSM. The test runs in a cgroup of its own.
+        test("audit first, then refuse", async () => {
+          attach();
+          block("127.0.0.9/32");
+          const server = net.createServer().listen(0, "127.0.0.9");
+          await once(server, "listening");
+          const { port } = server.address() as net.AddressInfo;
+
+          setMode(ownCgroup(), Mode.Audit);
+          const allowed = net.connect(port, "127.0.0.9");
+          await once(allowed, "connect");
+          allowed.destroy();
+
+          setMode(ownCgroup(), Mode.Enforce);
+          const [error] = await once(net.connect(port, "127.0.0.9"), "error");
+          assert.equal((error as NodeJS.ErrnoException).code, "EPERM");
+          server.close();
+        });
+    cost:
+      before: { text: "alert after 2 ms · credentials gone", value: 0.9 }
+      after: { text: "refused · logged", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Sets rules
+      note: 'Node keeps the list of rules and writes them into pinned maps. The refusal works without Node, also while your service is restarted. The caller gets an ordinary error with the code `EPERM`.'
+      seenIn: '`bpftool prog load ... autoattach`, `bpftool map update`.'
+
+  rust:
+    before:
+      file: guard.rs
+      source: |
+        // guard.rs: reports connections to the address that hands out cloud credentials.
+        const METADATA: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+
+        pub struct Connect {
+            pub pid: i32,
+            pub comm: String,
+            pub to: Ipv4Addr,
+        }
+
+        /// Gets each connect() call from an eBPF program at the tracepoint sys_enter_connect.
+        pub fn watch(calls: impl Iterator<Item = Connect>) {
+            for c in calls {
+                if c.to == METADATA {
+                    eprintln!("connection to the metadata service: pid {}, {}", c.pid, c.comm);
+                }
+            }
+        }
+      roles: { context: [11, 17], agent: [11, 17], trace: [12, 16], client: [13, 15], target: [13, 15] }
+      change:
+        - { after: 14, add: ["            unsafe { libc::kill(c.pid, libc::SIGKILL) };"] }
+    after:
+      file: guard.rs
+      source: |
+        // guard.rs, kernel half (aya-ebpf): decides which services may reach which networks.
+        #[map]
+        static BLOCKED: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(1024, BPF_F_NO_PREALLOC);
+        #[map]
+        static MODES: HashMap<u64, u32> = HashMap::with_max_entries(1024, 0); // cgroup id to mode
+        #[map]
+        static LOG: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
+
+        const EPERM: i32 = 1;
+
+        #[lsm(hook = "socket_connect")]
+        pub fn on_connect(ctx: LsmContext) -> i32 {
+            let earlier: i32 = ctx.arg(3);
+            if earlier != 0 {
+                return earlier; // another program has refused already
+            }
+            // family, port, address, from the kernel's own copy
+            let address: *const [u8; 8] = ctx.arg(1);
+            let Ok(raw) = (unsafe { bpf_probe_read_kernel(address) }) else { return 0 };
+            let to = Key::new(32, [raw[4], raw[5], raw[6], raw[7]]);
+            if u16::from_ne_bytes([raw[0], raw[1]]) != 2 || BLOCKED.get(&to).is_none() {
+                return 0; // not IPv4, or not on the list
+            }
+            let who = unsafe { bpf_get_current_cgroup_id() };
+            match unsafe { MODES.get(&who) }.copied() {
+                Some(mode @ (1 | 2)) => {
+                    let _ = LOG.output(&who, 0);
+                    if mode == 2 { -EPERM } else { 0 }
+                }
+                _ => 0,
+            }
+        }
+
+        // user half (aya). Needs root, Linux with BPF LSM.
+        pub fn attach(ebpf: &mut Ebpf) -> anyhow::Result<()> {
+            let types = Btf::from_sys_fs()?;
+            let program: &mut Lsm = ebpf.program_mut("on_connect").context("no program")?.try_into()?;
+            program.load("socket_connect", &types)?;
+            program.attach()?;
+            Ok(())
+        }
+
+        /// Changes the mode of one service: 0 off, 1 audit, 2 enforce.
+        pub fn set_mode(ebpf: &mut Ebpf, cgroup: u64, mode: u32) -> anyhow::Result<()> {
+            let mut modes = maps::HashMap::<_, u64, u32>::try_from(ebpf.map_mut("MODES").context("no map")?)?;
+            Ok(modes.insert(cgroup, mode, 0)?)
+        }
+      roles: { hook: [11, 32], context: [11, 32], client: [11, 32], mode: [25, 31], agent: [35, 47] }
+    again:
+      file: guard_test.rs
+      source: |
+        // guard_test.rs: needs root on Linux with BPF LSM. The test runs in a cgroup of its own.
+        #[test]
+        fn audit_first_then_refuse() -> anyhow::Result<()> {
+            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/guard")))?;
+            attach(&mut ebpf)?;
+            block(&mut ebpf, "127.0.0.9/32".parse()?)?; // as in the lesson on XDP
+            let server = TcpListener::bind("127.0.0.9:0")?;
+
+            set_mode(&mut ebpf, own_cgroup()?, 1)?;
+            TcpStream::connect(server.local_addr()?)?;
+
+            set_mode(&mut ebpf, own_cgroup()?, 2)?;
+            let refused = TcpStream::connect(server.local_addr()?).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+            Ok(())
+        }
+    cost:
+      before: { text: "alert after 2 ms · credentials gone", value: 0.9 }
+      after: { text: "refused · logged", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Also a filter
+      note: 'With aya the decision itself is written in Rust. For the simpler tool, a seccomp filter on your own process, there is `seccompiler`. It builds the filter in the program and installs it before the dangerous part starts.'
+      seenIn: '`aya-ebpf`: `#[lsm]`. `seccompiler`. `ErrorKind::PermissionDenied` for the caller.'
+
+walk:
+  - text: "The program that was taken over calls connect(). The kernel first copies the address from the program's memory into its own. From now on the program cannot change it."
+    nodes: [client, context]
+    edges: [client>context]
+    role: context
+  - text: "Before it does anything, the kernel asks its security hooks. The eBPF program gets the copied address and looks up the service by its cgroup, and the address in the list."
+    nodes: [context, hook]
+    edges: [context>hook]
+    role: hook
+  - text: "The mode of this service decides. In audit mode the program writes a log entry and allows it. In enforce mode it writes the entry and returns an error."
+    nodes: [hook, agent]
+    edges: [agent>hook]
+    role: mode
+  - text: "connect() fails with a permission error. No packet has left the host. The agent reads the log entry later, at its own pace, and nothing depends on its speed."
+    nodes: [hook, agent]
+    edges: []
+    role: agent
+
+checks:
+  overview:
+    question: An agent sees a forbidden connection through a tracepoint and kills the process two milliseconds later. What has it achieved?
+    options:
+      - text: It has ended the process after the connection was made. What was sent or received in between is gone.
+        correct: true
+        why: Right. Two milliseconds are enough for a request and an answer within a data centre.
+      - text: It has prevented the connection, because the tracepoint fires before the call.
+        why: The tracepoint reports the call and lets it go on at once. Nobody waits for the agent.
+      - text: It has done nothing, since an agent cannot kill processes.
+        why: It can, with the right privileges. It is only too late.
+  engineer:
+    question: You have a new rule for a security hook. How do you bring it to 300 hosts?
+    options:
+      - text: First in audit mode for long enough to see the regular jobs. Then with the exceptions you found, enforced group by group.
+        correct: true
+        why: Right. The log shows who would have been refused, before anyone is.
+      - text: Enforced everywhere at once, because an attacker could use the time.
+        why: A rule that breaks backups and deploys on 300 hosts is an outage of its own, and it will be switched off in a hurry.
+      - text: Enforced on one host. If nothing breaks for an hour, everywhere.
+        why: Monthly jobs and rare error paths do not show up in an hour.
+  deep:
+    question: Why is it unsafe to judge a path or address that you read at the entry of a system call?
+    options:
+      - text: It is still in the memory of the program. Another thread can change it between your check and the moment the kernel reads it.
+        correct: true
+        why: Right. Checks at that point are good for statistics. A decision needs the kernel's own copy, as a security hook sees it.
+      - text: At the entry the arguments are encrypted.
+        why: They are plain values and pointers. The trouble is that the memory behind a pointer still belongs to the program.
+      - text: eBPF programs may not read user memory.
+        why: There is a helper for it, bpf_probe_read_user. The value you read may just not be the one that is used.
+
+reference:
+  roles:
+    - role: Security hook
+      example: { go: "link.AttachLSM", python: "LSM_PROBE", typescript: "lsm/socket_connect", rust: "#[lsm]" }
+      job: Is asked before the action. Returns 0 for yes or an error number for no.
+    - role: Rules
+      example: { go: "objs.Blocked, objs.Modes", python: "blocked, modes", typescript: "pinned maps", rust: "BLOCKED, MODES" }
+      job: Data in maps, so that a rule can change without loading a program.
+    - role: Log
+      example: { go: "ring buffer", python: "log", typescript: "ring buffer", rust: "LOG" }
+      job: Says who was refused, or would have been.
+  useWhen:
+    - "Security hook: something must not happen, and the decision depends on the service, the file or the address."
+    - "Tracepoint: you want to know what programs do, look for patterns, or build a profile."
+    - "seccomp: a program should never need a certain system call. It needs no privileges and no agent."
+  avoidWhen:
+    - An existing control does the job. A network policy or a profile for AppArmor or SELinux is easier to look after.
+    - Nobody will read the log. A rule without someone to handle the exceptions gets switched off.
+  tradeoffs:
+    - A refusal protects and can also cause an outage. The audit mode is what makes it bearable.
+    - The hook runs for each matching action on the host. Look up the service first, and let all others through at once.
+    - Whoever may load eBPF programs may also remove yours. Restrict that right, and raise an alert when the list of programs changes.
+  lookalikes:
+    - name: seccomp filter
+      how: A small program in the older BPF form, attached to one process and its children. It sees the number of the system call and its raw arguments, and cannot follow a pointer.
+    - name: AppArmor and SELinux
+      how: Use the same hooks with rules in their own language. eBPF programs can be added next to them. A refusal by any of them counts.
+    - name: Intrusion detection
+      how: Reads events, compares them with patterns and raises an alarm. It explains what happened and stops little.
+---
+
+## [concept] Watch or refuse
+
+**A program that is told about an action can report it. Only one that is asked before the action can stop it.**
+
+Security tools do two jobs with eBPF. They watch: which programs start, which files are opened, where connections go. And they refuse: this service may not do that.
+
+The two need different hooks. A tracepoint is an announcement. A <Term id="linux-security-module">security hook</Term> is a question, and the kernel waits for the answer.
+
+<Depth level={2}>
+The hooks belong to a layer that has been in Linux for a long time, the Linux Security Modules. SELinux and AppArmor use them. Since Linux 5.7 an eBPF program can sit there too. All of them are asked, and one "no" is enough.
+</Depth>
+
+<Depth level={3}>
+The kernel has to be built with `CONFIG_BPF_LSM`, and `bpf` has to be in the list of active modules. `cat /sys/kernel/security/lsm` shows the list. If it is missing there, add it to the `lsm=` parameter at boot. Otherwise the program can be loaded and attached, and is never asked.
+</Depth>
+
+## [problem] An alert that is always right
+
+An image converter handles files from strangers. It has no reason to talk to the metadata address of the cloud, which hands out credentials to whoever asks from inside the machine. An agent watches all `connect()` calls and raises an alert when it happens.
+
+The rule is good. In a year it has had no false alarm.
+
+<Depth level={2}>
+The agent gets its events from the tracepoint `sys_enter_connect`, through a ring buffer. From the call to the agent it takes about two milliseconds in this example. For an alert that is quick.
+</Depth>
+
+<Depth level={3}>
+At this tracepoint the address is only a pointer into the memory of the process. The eBPF program copies it with `bpf_probe_read_user`. Keep this in mind, it will matter.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** last week's alert was right, and the credentials were gone anyway. Do not only report it. Stop it.
+
+The marked line kills the process as soon as the event arrives. In the next test the credentials are gone again. The request and the answer took less than half a millisecond. Now all customers of the converter get errors, too.
+
+<Depth level={2}>
+Killing after the fact has its place, for processes that go on doing harm. As protection against a single short action it always comes too late, and it hits the whole service.
+</Depth>
+
+<Depth level={3}>
+There is a second hole. A program with two threads can pass a harmless address, wait until the check has read it, and change it before the kernel does. This class of error is called <Term id="toctou">time of check to time of use</Term>. It affects every check of user memory at the entry of a system call.
+</Depth>
+
+## [morph] Ask before, not after
+
+Drag the slider. The decision moves into the kernel, to the hook `socket_connect`. The agent only sets the rules and reads the log. Each service has a mode: off, audit or enforce.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+In <Term id="bpf-audit-mode">audit mode</Term> the program answers yes and writes down what it would have refused. This is how you find out that the nightly backup uses the same address for a good reason. It gets an exception, and then the rule is enforced.
+</Depth>
+
+<Depth level={3}>
+At this hook the kernel has already copied the address. The program sees the same bytes that will be used for the connection. The hook covers `connect()`. A program can also send a UDP packet to an address with `sendto()`, which passes `socket_sendmsg`. Complete rules cover both, and IPv6 as well.
+</Depth>
+
+## [walk] A refused connection
+
+Follow one call of the converter with the numbered buttons.
+
+<Depth level={2}>
+The caller sees an ordinary error. A well-written program logs it and goes on. Search your own logs for "operation not permitted" in the first days after you enforce a rule.
+</Depth>
+
+<Depth level={3}>
+The return value must be 0 or a negative error number, and the verifier checks that. The last argument of the hook is the answer of the eBPF program that was asked before. Pass it on when it is not 0.
+</Depth>
+
+## [again] The same attack again
+
+The converter is taken over again. It asks for the credentials and gets a permission error. The log names the service. The converter goes on serving its customers.
+
+The backup keeps working, because the audit log had shown it before.
+
+<Depth level={2}>
+This rule is one layer. The converter should also run without unneeded rights and behind a network policy. If one of them fails or is misconfigured, the next one still stands.
+</Depth>
+
+<Depth level={3}>
+If the link is held by the agent alone, stopping the agent switches the protection off. Pin the link, and watch from outside that it is still there. [From source to a running eBPF program](/performance/ebpf-program-lifecycle/) explains why.
+</Depth>
+
+## [play] Protect the credentials
+
+A converter has been taken over and asks for credentials. A backup job uses the same address for good reasons. Choose what your tool does.
+
+## [lens] How each language does it
+
+The decision is made in the kernel half, in C or Rust. The other languages set rules and read the log. For a program that wants to limit itself, all of them can install a seccomp filter through a library.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-security" />
+
+### The program at the hook, in C
+
+`guard.bpf.c`, for the Go and TypeScript versions.
+
+```c
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+#define AF_INET 2
+#define EPERM 1
+
+struct net { __u32 bits; __u32 addr; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct net);
+    __type(value, __u32);
+} blocked SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, __u32);
+} modes SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024);
+} events SEC(".maps");
+
+SEC("lsm/socket_connect")
+int BPF_PROG(on_connect, struct socket *sock, struct sockaddr *address, int addrlen, int ret) {
+    struct sockaddr_in in = {};
+    struct net to = { .bits = 32 };
+    __u64 who = bpf_get_current_cgroup_id();
+    __u32 *mode = bpf_map_lookup_elem(&modes, &who);
+
+    if (ret)
+        return ret;
+    if (!mode || !*mode)
+        return 0;
+
+    bpf_probe_read_kernel(&in, sizeof(in), address);
+    to.addr = in.sin_addr.s_addr;
+    if (in.sin_family != AF_INET || !bpf_map_lookup_elem(&blocked, &to))
+        return 0;
+
+    bpf_ringbuf_output(&events, &who, sizeof(who), 0);
+    return *mode == 2 ? -EPERM : 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+### Three tools side by side
+
+| | seccomp filter | Tracepoint | Security hook |
+|---|---|---|---|
+| Can refuse | yes | no | yes |
+| Sees | number and raw arguments of the call | arguments, also behind pointers | the kernel's own objects |
+| Applies to | one process and its children | the whole host | the whole host |
+| Can be changed later | only made stricter | yes | yes, through maps |
+| Needs | no privileges, with `no_new_privs` | rights to load eBPF | rights to load eBPF, a kernel with BPF LSM |
+
+A seccomp filter uses the classic form of BPF, not eBPF, and has no maps. [Permissions, capabilities and seccomp](/linux/permissions-capabilities-and-seccomp/) shows how to use one.
