@@ -1,0 +1,576 @@
+---
+title: "Sockets from code: streams, limits and deadlines"
+track: networking
+group: Transport
+order: 32
+summary: TCP carries a stream of bytes, so one read may return half a message or two. A reader needs a rule for where a message ends, a loop, a size limit and a deadline.
+intent: Write the read loop that turns a byte stream into messages, and that a broken or hostile client cannot hold up.
+changeRequest: The mobile team's new client sends queued payment commands together, over a slow network.
+languages: [go, python, typescript, rust]
+glossary: [tcp-byte-stream, message-framing, length-prefixed-framing, short-read, slow-client-attack, listening-socket, accept-queue-overflow]
+
+prerequisites: [networking/ports-sockets-multiplexing, networking/tcp-states-time-wait]
+skills: [networking, concurrency]
+depths: [overview, engineer, deep]
+
+playground:
+  model: networking-socket-programming
+  scenarios:
+    - try: "Press Split a message."
+      notice: "The client asked for 900 and the server paid 90. That is a valid command, so no error is reported."
+    - try: "Press All at once, then Byte by byte."
+      notice: "The same bytes in the same order now give one unreadable command, or nineteen. TCP kept its promise both times."
+    - try: "Keep the cuts, and choose Newline or Length first. Then move the cuts anywhere."
+      notice: "All three commands are right for every layout. The rule for the end of a message made the reads unimportant."
+    - try: "Under Now the other side misbehaves, choose Drips bytes with a deadline for each read, then for the whole message."
+      notice: "A deadline for each read starts again with every byte, so one client keeps a reader busy for 4,000 seconds. A deadline for the message ends it after 5."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 100, w: 104, h: 56, title: client, sub: 3 commands }
+      after:  { x: 12, y: 36, w: 104, h: 56, title: client, sub: length + body }
+    - id: stream
+      kind: context
+      before: { x: 190, y: 40, w: 196, h: 180, title: TCP, sub: delivers messages }
+      after:  { x: 200, y: 36, w: 116, h: 56, title: byte stream, sub: no borders }
+    - id: rule
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 180, w: 116, h: 56, title: "" }
+      after:  { x: 200, y: 180, w: 116, h: 56, title: limits, sub: size and time }
+    - id: loop
+      kind: concrete
+      before: { x: 212, y: 118, w: 152, h: 56, title: one read, sub: is one command }
+      after:  { x: 396, y: 36, w: 152, h: 56, title: read loop, sub: until complete }
+    - id: ledger
+      kind: concrete
+      before: { x: 460, y: 100, w: 88, h: 56, title: ledger, sub: pays }
+      after:  { x: 396, y: 180, w: 152, h: 56, title: ledger, sub: whole commands }
+  edges:
+    - { from: client, to: stream, label: write }
+    - { from: stream, to: loop, label: read }
+    - { from: loop, to: ledger, label: frame }
+    - { from: rule, to: loop, kind: implements, label: bounds }
+
+code:
+  go:
+    before:
+      file: server.go
+      source: |
+        // server.go
+        func handle(conn net.Conn) {
+            defer conn.Close()
+            buf := make([]byte, 4096)
+            for {
+                n, err := conn.Read(buf)
+                if err != nil {
+                    return
+                }
+                var cmd Command
+                if err := json.Unmarshal(buf[:n], &cmd); err != nil {
+                    log.Printf("bad command: %v", err)
+                    return
+                }
+                apply(cmd)
+            }
+        }
+      roles: { stream: [6, 6], loop: [6, 6], ledger: [10, 15], client: [11, 11] }
+      change:
+        - { line: 6, replace: "        n, err := conn.Read(buf) // three commands together, or half of one" }
+    after:
+      file: server.go
+      source: |
+        // server.go
+        const (
+            maxFrame   = 64 << 10         // the largest command we accept
+            idleLimit  = time.Minute      // may pass between two commands
+            frameLimit = 5 * time.Second  // for one whole command
+        )
+
+        func handle(conn net.Conn) {
+            defer conn.Close()
+            r := bufio.NewReader(conn)
+            for {
+                frame, err := readFrame(conn, r)
+                if err != nil {
+                    return
+                }
+                var cmd Command
+                if err := json.Unmarshal(frame, &cmd); err != nil {
+                    log.Printf("bad command: %v", err)
+                    return
+                }
+                apply(cmd)
+            }
+        }
+
+        // A frame is a 4-byte length, most significant byte first, then the body.
+        func readFrame(conn net.Conn, r *bufio.Reader) ([]byte, error) {
+            conn.SetReadDeadline(time.Now().Add(idleLimit))
+            if _, err := r.Peek(1); err != nil { // wait for a command to begin
+                return nil, err
+            }
+            conn.SetReadDeadline(time.Now().Add(frameLimit))
+            var head [4]byte
+            if _, err := io.ReadFull(r, head[:]); err != nil {
+                return nil, err
+            }
+            n := binary.BigEndian.Uint32(head[:])
+            if n > maxFrame {
+                return nil, fmt.Errorf("frame of %d bytes is too large", n)
+            }
+            body := make([]byte, n)
+            _, err := io.ReadFull(r, body) // loops until all n bytes are there
+            return body, err
+        }
+      roles: { rule: [3, 5], stream: [10, 12], ledger: [16, 21], whole: [16, 21], loop: [26, 42], clock: [31, 31], client: [32, 33], length: [32, 39], collect: [40, 42] }
+    again:
+      file: server_test.go
+      source: |
+        // server_test.go: the worst network, one byte per read
+        func TestReadFrameByteByByte(t *testing.T) {
+            client, server := net.Pipe()
+            go func() {
+                for _, b := range []byte("\x00\x00\x00\x05hello") {
+                    client.Write([]byte{b})
+                }
+            }()
+            got, err := readFrame(server, bufio.NewReader(server))
+            if err != nil || string(got) != "hello" {
+                t.Fatalf("got %q, %v", got, err)
+            }
+        }
+    cost:
+      before: { text: "wrong payments, no error", value: 0.95 }
+      after: { text: "same result at any split", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Always
+      note: "`Read` returns as soon as it has some bytes. `io.ReadFull` is the loop around it. Deadlines are points in time, so one `SetReadDeadline` covers all the reads that follow until you set another. For lines, `bufio.Scanner` has a limit of 64 KB per token, while `bufio.Reader.ReadString` has none."
+      seenIn: "`io.ReadFull`. `bufio.Scanner`. `net/textproto`. `http.Server` has `ReadHeaderTimeout` for clients that send their headers slowly; it is off unless you set it or `ReadTimeout`."
+  python:
+    before:
+      file: server.py
+      source: |
+        # server.py
+        import asyncio, json
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while data := await reader.read(4096):
+                    await apply(json.loads(data))
+            except (ValueError, ConnectionError) as err:
+                print("closing:", err)
+            finally:
+                writer.close()
+      roles: { stream: [6, 6], loop: [6, 6], client: [7, 7], ledger: [7, 7] }
+      change:
+        - { line: 6, replace: "        while data := await reader.read(4096):  # three commands together, or half of one" }
+    after:
+      file: server.py
+      source: |
+        # server.py
+        import asyncio, json
+
+        MAX_FRAME = 64 * 1024  # the largest command we accept
+        IDLE_LIMIT = 60        # seconds that may pass between two commands
+        FRAME_LIMIT = 5        # seconds for one whole command
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    frame = await read_frame(reader)
+                    await apply(json.loads(frame))
+            except (EOFError, TimeoutError, ValueError, ConnectionError) as err:
+                print("closing:", repr(err))
+            finally:
+                writer.close()
+
+        # A frame is a 4-byte length, most significant byte first, then the body.
+        async def read_frame(reader: asyncio.StreamReader) -> bytes:
+            async with asyncio.timeout(IDLE_LIMIT):
+                first = await reader.readexactly(1)  # wait for a command to begin
+            async with asyncio.timeout(FRAME_LIMIT):
+                size = int.from_bytes(first + await reader.readexactly(3), "big")
+                if size > MAX_FRAME:
+                    raise ValueError(f"frame of {size} bytes is too large")
+                return await reader.readexactly(size)  # loops until all are there
+      roles: { rule: [4, 6], stream: [11, 11], ledger: [12, 12], whole: [12, 12], loop: [19, 26], clock: [22, 22], client: [23, 23], length: [23, 25], collect: [26, 26] }
+    again:
+      file: test_server.py
+      source: |
+        # test_server.py: the worst network, one byte per read
+        async def test_byte_by_byte() -> None:
+            reader = asyncio.StreamReader()
+            task = asyncio.create_task(read_frame(reader))
+            for byte in b"\x00\x00\x00\x05hello":
+                reader.feed_data(bytes([byte]))
+                await asyncio.sleep(0)
+            assert await task == b"hello"
+    cost:
+      before: { text: "wrong payments, no error", value: 0.95 }
+      after: { text: "same result at any split", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Always
+      note: "`read(n)` returns up to `n` bytes. `readexactly(n)` waits for all of them and raises `IncompleteReadError` if the client closes early. `readline()` stops at the limit of the reader, 64 KiB by default. asyncio sets no deadline, so wrap reads in `asyncio.timeout`. On a plain socket, `settimeout` starts again with every `recv`."
+      seenIn: "`StreamReader.readexactly` and `readuntil`. The `limit` argument of `asyncio.start_server`. `struct.unpack` for headers with several fields."
+  typescript:
+    before:
+      file: server.ts
+      source: |
+        // server.ts
+        import type { Socket } from "node:net";
+
+        export function handle(socket: Socket): void {
+          socket.on("error", () => socket.destroy());
+          socket.on("data", (chunk) => {
+            try {
+              apply(JSON.parse(chunk.toString("utf8")));
+            } catch (err) {
+              console.error("bad command", err);
+              socket.destroy();
+            }
+          });
+        }
+      roles: { stream: [6, 6], loop: [6, 6], client: [8, 8], ledger: [8, 8] }
+      change:
+        - { line: 6, replace: "  socket.on(\"data\", (chunk) => { // three commands together, or half of one" }
+    after:
+      file: server.ts
+      source: |
+        // server.ts
+        import type { Socket } from "node:net";
+
+        const MAX_FRAME = 64 * 1024; // the largest command we accept
+        const IDLE_MS = 60_000; // may pass between two commands
+        const FRAME_MS = 5_000; // for one whole command
+
+        // A frame is a 4-byte length, most significant byte first, then the body.
+        export function handle(socket: Socket): void {
+          let pending: Buffer = Buffer.alloc(0);
+          let timer = setTimeout(() => socket.destroy(), IDLE_MS);
+          socket.on("error", () => socket.destroy());
+          socket.on("close", () => clearTimeout(timer));
+
+          socket.on("data", (chunk: Buffer) => {
+            let fresh = pending.length === 0; // a command begins with this chunk
+            pending = Buffer.concat([pending, chunk]);
+            try {
+              while (pending.length >= 4) {
+                const size = pending.readUInt32BE(0);
+                if (size > MAX_FRAME) throw new Error(`frame of ${size} bytes is too large`);
+                if (pending.length < 4 + size) break; // wait for the rest
+                apply(JSON.parse(pending.toString("utf8", 4, 4 + size)));
+                pending = pending.subarray(4 + size);
+                fresh = true;
+              }
+            } catch (err) {
+              console.error("closing", err);
+              socket.destroy();
+              return;
+            }
+            if (fresh) { // bytes of a command under way do not reset its clock
+              clearTimeout(timer);
+              timer = setTimeout(() => socket.destroy(), pending.length > 0 ? FRAME_MS : IDLE_MS);
+            }
+          });
+        }
+      roles: { rule: [4, 6], loop: [10, 22], collect: [10, 17], stream: [15, 15], client: [20, 20], length: [20, 21], ledger: [23, 23], whole: [23, 25], clock: [32, 35] }
+    again:
+      file: server.test.ts
+      source: |
+        // server.test.ts: the worst network, one byte per read
+        const body = Buffer.from('{"pay":900}');
+        const head = Buffer.alloc(4);
+        head.writeUInt32BE(body.length);
+        for (const byte of Buffer.concat([head, body])) {
+          socket.emit("data", Buffer.of(byte)); // socket = new Socket()
+        }
+        assert.deepEqual(applied, [{ pay: 900 }]);
+    cost:
+      before: { text: "wrong payments, no error", value: 0.95 }
+      after: { text: "same result at any split", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Always
+      note: "Node hands you whatever arrived, so you keep the rest yourself between events. `socket.setTimeout` measures silence and only emits an event, so a client that drips bytes never triggers it. Use your own timer for a whole message. `Buffer.concat` copies on every chunk, which is fine with a limit of 64 KB."
+      seenIn: "`node:readline` for lines. `http.Server` has `headersTimeout`, 60 s by default, and `requestTimeout`, 300 s by default. HTTP parsers and database drivers contain the same loop."
+  rust:
+    before:
+      file: server.rs
+      source: |
+        // server.rs
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+
+        pub async fn handle(mut conn: TcpStream) -> anyhow::Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(()); // the client closed
+                }
+                let cmd: Command = serde_json::from_slice(&buf[..n])?;
+                apply(cmd).await;
+            }
+        }
+      roles: { stream: [7, 7], loop: [7, 7], client: [11, 11], ledger: [11, 12] }
+      change:
+        - { line: 7, replace: "        let n = conn.read(&mut buf).await?; // three commands together, or half of one" }
+    after:
+      file: server.rs
+      source: |
+        // server.rs
+        use std::{io, time::Duration};
+        use tokio::{io::{AsyncRead, AsyncReadExt, BufReader}, net::TcpStream, time::timeout};
+
+        const MAX_FRAME: usize = 64 * 1024; // the largest command we accept
+        const IDLE_LIMIT: Duration = Duration::from_secs(60); // between two commands
+        const FRAME_LIMIT: Duration = Duration::from_secs(5); // for one whole command
+
+        pub async fn handle(conn: TcpStream) -> anyhow::Result<()> {
+            let mut conn = BufReader::new(conn);
+            loop {
+                let frame = read_frame(&mut conn).await?;
+                let cmd: Command = serde_json::from_slice(&frame)?;
+                apply(cmd).await;
+            }
+        }
+
+        /// A frame is a 4-byte length, most significant byte first, then the body.
+        async fn read_frame<R: AsyncRead + Unpin>(conn: &mut R) -> io::Result<Vec<u8>> {
+            let first = timeout(IDLE_LIMIT, conn.read_u8()).await??; // a command begins
+            timeout(FRAME_LIMIT, async {
+                let mut rest = [0u8; 3];
+                conn.read_exact(&mut rest).await?;
+                let size = u32::from_be_bytes([first, rest[0], rest[1], rest[2]]) as usize;
+                if size > MAX_FRAME {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "frame is too large"));
+                }
+                let mut body = vec![0u8; size];
+                conn.read_exact(&mut body).await?; // loops until all are there
+                Ok(body)
+            })
+            .await?
+        }
+      roles: { rule: [5, 7], stream: [10, 12], ledger: [13, 14], whole: [13, 14], loop: [19, 32], clock: [21, 21], client: [22, 23], length: [22, 27], collect: [28, 30] }
+    again:
+      file: server.rs
+      source: |
+        // server.rs: the worst network, one byte per read
+        #[tokio::test]
+        async fn byte_by_byte() {
+            // A duplex pipe with room for a single byte.
+            let (mut client, mut server) = tokio::io::duplex(1);
+            tokio::spawn(async move { client.write_all(b"\x00\x00\x00\x05hello").await });
+            assert_eq!(read_frame(&mut server).await.unwrap(), b"hello");
+        }
+    cost:
+      before: { text: "wrong payments, no error", value: 0.95 }
+      after: { text: "same result at any split", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: Always
+      note: "`read` returns some bytes and `read_exact` loops until the buffer is full. `read_line` has no limit, so put `take(max)` in front of it. In tokio `timeout` can cover a whole message. In `std`, `set_read_timeout` applies to each read, so a slow client gets a new allowance every time."
+      seenIn: "`AsyncReadExt::read_exact`. `tokio_util::codec::LengthDelimitedCodec`, which has a frame limit of 8 MB by default. `tokio::time::timeout`."
+
+walk:
+  - text: The client writes a 4-byte length and then the command. On the way TCP may cut and join these bytes as it likes. The length tells the reader where the command ends.
+    nodes: [client, stream]
+    edges: [client>stream]
+    role: length
+  - text: The reader checks the length against its limit before it sets memory aside. A number that is too large ends the connection here.
+    nodes: [loop, rule]
+    edges: [stream>loop, rule>loop]
+    role: rule
+  - text: The reader loops until it has as many bytes as the length said. It does not matter whether they come in one read or in fifty.
+    nodes: [stream, loop]
+    edges: [stream>loop]
+    role: collect
+  - text: One deadline covers the whole command. A client that goes silent, or sends one byte at a time, runs into it and loses the connection.
+    nodes: [rule, loop]
+    edges: [rule>loop]
+    role: clock
+  - text: The ledger gets exactly one complete command. Bytes that already belong to the next one stay in the buffer for the next round.
+    nodes: [ledger, loop]
+    edges: [loop>ledger]
+    role: whole
+
+checks:
+  overview:
+    question: A client sends two messages with two write calls. What can the server's first read return?
+    options:
+      - text: Part of the first message, all of it, or bytes of both.
+        correct: true
+        why: Right. TCP keeps the bytes in order and has no idea where your messages begin. The server needs a rule of its own.
+      - text: Always exactly the first message.
+        why: That often happens on one machine, which is why the mistake survives testing. TCP does not promise it.
+      - text: The second message first, if its packet was faster.
+        why: TCP delivers bytes in order. A read can end anywhere, but it never skips ahead.
+  engineer:
+    question: Your server reads a 4-byte length and then that many bytes. What must it do between the two?
+    options:
+      - text: Compare the length with a maximum and close the connection if it is larger.
+        correct: true
+        why: Right. The number comes from the other side. Without a limit, four bytes can make the server set aside up to 4 GB.
+      - text: Send the length back so that the client can confirm it.
+        why: TCP already protects the bytes on the way against damage and loss. A hostile client would confirm any number.
+      - text: Wait until that many bytes have arrived in the kernel's buffer.
+        why: A message can be larger than that buffer, and then the wait never ends. Read and collect.
+  deep:
+    question: Each read has a timeout of 5 seconds, and it is set again before every read. A client sends one byte every 4 seconds. What happens?
+    options:
+      - text: The timeout never fires, and the client holds the connection for as long as it likes.
+        correct: true
+        why: Right. The timeout measures silence. Set one deadline for the whole message and leave it alone until the message is complete.
+      - text: The connection closes after 5 seconds.
+        why: Each byte arrives within its own 5 seconds, so every read succeeds.
+      - text: The kernel closes the connection because the segments are too small.
+        why: Small segments are legal, and the kernel has no opinion on how fast your protocol should move.
+
+reference:
+  roles:
+    - role: Framing rule
+      example: 4-byte length, or a newline
+      job: Says where a message ends. Both sides must agree on it.
+    - role: Read loop
+      example: io.ReadFull, readexactly, read_exact
+      job: Collects bytes until the rule is met, and keeps the bytes that belong to the next message.
+    - role: Size limit
+      example: 64 KB for a command
+      job: Limits the memory one client can claim. Checked before the memory is set aside.
+    - role: Deadline
+      example: 5 s for a message, 60 s between messages
+      job: Limits how long one client can keep a reader waiting.
+  useWhen:
+    - You read from any stream yourself, such as a TCP or TLS connection, a pipe or a Unix stream socket.
+    - A parser fails now and then on data that is correct at the sender, more often for large messages or remote clients.
+    - You review a server. Look for a read without a loop, a length without a limit, and a wait without a deadline.
+  avoidWhen:
+    - Do not design a protocol when HTTP or gRPC will do. They contain this loop, tested against many bad clients.
+    - Do not use a separator that can occur inside the data, unless you also escape it.
+  tradeoffs:
+    - A length makes reading simple and allows any bytes. The sender must know the size before it starts.
+    - A separator can be read by eye and typed by hand. The reader has to look at every byte, and still needs a limit.
+    - A short deadline frees readers early. It also cuts off honest clients on bad networks, so derive it from the message size and the slowest network you support.
+  lookalikes:
+    - name: UDP
+      how: One send is one datagram, and one receive returns one datagram. The borders are kept, but datagrams can be lost, repeated or reordered.
+    - name: Packets
+      how: What travels on the wire. A packet border is no message border either, and a read does not show you where packets began.
+    - name: TCP keepalive
+      how: Notices that the other machine is gone, after a long time by default. It does not notice a client that is there and slow.
+---
+
+## [concept] Sockets from code
+
+**TCP delivers bytes in the order they were sent. It does not say where one message ends and the next begins. That is up to the program that reads.**
+
+Three writes on one side can arrive as one read, as three, or as ten. TCP offers a <Term id="tcp-byte-stream">byte stream</Term>, and a read returns what is there at that moment. The reader therefore needs a rule for where a message ends, such as a length in front or a newline behind. This is called <Term id="message-framing">message framing</Term>.
+
+<Depth level={2}>
+A complete reader has four parts. The rule finds the end of a message. A loop reads until the rule is met. A limit says how large a message may be. A deadline says how long it may take. The first two make it correct, and the last two keep one bad client from holding up the server.
+</Depth>
+
+<Depth level={3}>
+A read call blocks until at least one byte is there, then returns what the receive buffer holds, up to the size you asked for. What it holds depends on segment sizes, on lost segments that arrive later, on when your program was scheduled and on [how the sender's kernel joined the writes](/networking/nagle-and-delayed-ack/). A read that returns fewer bytes than you asked for is a <Term id="short-read">short read</Term>, and it is normal.
+</Depth>
+
+## [problem] One read, one command
+
+A payments ledger takes JSON commands over a TCP connection inside the company. The server reads up to 4,096 bytes and parses them as one command. It has a full set of tests and has run for months.
+
+The clients are on the same network. They send one small command and pause before the next.
+
+<Depth level={2}>
+With one small write and then a pause, nearly every read returns exactly one command. The code depends on that pause, and says so nowhere. The tests have it too: they send a command and wait for its result.
+</Depth>
+
+<Depth level={3}>
+The buffer size is a second hidden limit. The first command over 4,096 bytes can never fit into one read. It fails every time, and the error message is about JSON.
+</Depth>
+
+## [pain] Commands arrive together, or in halves
+
+**Change request:** the mobile team's new client sends queued payment commands together, over a slow network.
+
+The log fills with JSON errors. Some reads hold three commands and some hold half of one. Each error closes the connection, and the commands in it are lost.
+
+<Depth level={2}>
+JSON at least refuses half a command, because its last bracket is missing. A plain text protocol is worse off. If "PAY 900" is cut after "PAY 90", the server pays 90 and reports success. The playground shows that case.
+</Depth>
+
+<Depth level={3}>
+A larger buffer or a short sleep before the read makes the errors rarer, and so harder to find. Neither changes what TCP promises. `TCP_NODELAY` on the client is no fix either: the network and a slow reader can still join and split the data.
+</Depth>
+
+## [morph] From one read to a read loop
+
+Drag the slider. TCP stops being a service that delivers messages and becomes a stream without borders. The loop behind it puts the borders back.
+
+The protocol gets a 4-byte length in front of each command. The reader checks it, collects that many bytes and passes on one whole command.
+
+<Depth level={2}>
+This is <Term id="length-prefixed-framing">length-prefixed framing</Term>. The change affects both sides, so plan the move: listen on a second port, or agree on a version at the start of a connection. If your messages never contain a newline, one JSON document per line is an easier first step.
+</Depth>
+
+<Depth level={3}>
+There are two time limits because two waits have different meanings. A client may be quiet for a minute between commands. Once a command has begun, it has 5 seconds. The clock for the command starts at its first byte and is not touched again until the command is complete.
+</Depth>
+
+## [walk] Follow one command
+
+One payment command from the client's write to the ledger.
+
+<Depth level={3}>
+What if the client closes in the middle of a command? The read reports the end of the stream. `io.ReadFull` returns `io.ErrUnexpectedEOF`, `readexactly` raises `IncompleteReadError`, and `read_exact` fails with `UnexpectedEof`. Treat this as a failed command. An end between two commands is an ordinary goodbye.
+</Depth>
+
+## [again] The worst network, in a test
+
+The mobile client sends three commands in one burst, and the ledger gets three commands. You can prove it without a network: a test that feeds the reader one byte at a time covers every place where a message can be cut.
+
+<Depth level={2}>
+Add two more tests: several messages in one block, and a length above the limit. Together with the byte by byte test they cover the usual mistakes. They run in milliseconds.
+</Depth>
+
+<Depth level={3}>
+Writing has the same trap in the other direction. A single `send` in C or Python may accept only part of your data. `sendall` in Python and `write_all` in Rust loop for you. Go's `Write` returns an error if it wrote less than all. Node queues the rest itself.
+</Depth>
+
+## [play] Cut the stream
+
+Three commands on one connection. You decide where each read ends, and how the server finds its messages. Below that, a client that does not behave.
+
+A real network chooses the cuts for you, and it chooses differently each time.
+
+## [lens] The same loop in four languages
+
+All four have a call that returns some bytes and a call that waits for an exact number. Use the second, and give it a limit and a deadline.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+The languages differ most in what a timeout means. A deadline in Go is a point in time and covers every read until you move it. `asyncio.timeout` and tokio's `timeout` cover the block you wrap. `settimeout` in Python and `set_read_timeout` in Rust start again with each read, and so does Node's `setTimeout` on a socket with any activity.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="networking-socket-programming" />
+
+### Around the read loop
+
+- **Accepting.** A <Term id="listening-socket">listening socket</Term> has a queue of finished handshakes, and your program takes connections from it with accept. The backlog argument of listen sets its length. Linux cuts it to `net.core.somaxconn`, which is 4096 by default since 5.4. If you accept too slowly, you get an <Term id="accept-queue-overflow">accept queue overflow</Term>.
+- **Many connections.** One goroutine or task for each connection keeps the loop simple. Limit how many there are, because each one can hold a message in memory.
+- **Slow clients.** A client that sends just enough to stay connected is a known attack, called a <Term id="slow-client-attack">slow client attack</Term>. The deadline for the whole message is the defence. HTTP servers have it as a header or request timeout.
+- **Stopping.** Stop accepting, let running commands finish, then close. Give this a deadline too.
