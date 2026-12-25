@@ -1,0 +1,627 @@
+---
+title: Skip lists
+track: concurrency
+group: Correctness
+order: 22
+summary: "A sorted linked list with express lanes above it. Searching is about as quick as in a balanced tree, and an insert changes only a few pointers near its key. The bottom list decides what is in it, so others can read while somebody inserts."
+intent: Keep data in order while one thread inserts and many others search and scan, without a lock for the readers.
+changeRequest: The write buffer of our event store gets a dashboard that reads the last ten minutes in order, every few seconds. While it reads, writes stand still.
+languages: [go, python, typescript, rust]
+glossary: [skip-list, express-lane, node-height, lazy-skip-list, marked-pointer, lsm-memtable, self-balancing-tree, linearization-point, lazy-deletion]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/happens-before-and-publication, concurrency/locking-granularity]
+skills: [data-structures, lock-free]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-skiplists
+  scenarios:
+    - try: "Search for 310 with 1 lane, and then with 2, 3 and 5."
+      notice: "31 comparisons with one lane and 9 with five. The upper lanes skip what the lower ones would visit."
+    - try: "Predict. Then link the new key 165 step by step, from the bottom."
+      notice: "It is found after the first step already. The other three steps only make it quicker to pass."
+    - try: "Start again and link from the top."
+      notice: "After one step, six old keys from 170 to 220 cannot be found. A search takes the new lane down and stands on a node that leads nowhere."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: writer
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 52, title: write, sub: a new event }
+      after:  { x: 12, y: 40, w: 124, h: 52, title: write, sub: a new event }
+    - id: reader
+      kind: client
+      before: { x: 12, y: 180, w: 124, h: 52, title: dashboard, sub: reads in order }
+      after:  { x: 12, y: 180, w: 124, h: 52, title: dashboard, sub: reads in order }
+    - id: buffer
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: buffer, sub: one lock for all }
+      after:  { x: 420, y: 180, w: 128, h: 52, title: bottom list, sub: every event }
+    - id: lanes
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 40, w: 128, h: 52, title: "" }
+      after:  { x: 420, y: 40, w: 128, h: 52, title: lanes, sub: short cuts }
+  edges:
+    - { from: writer, to: lanes, label: search }
+    - { from: writer, to: buffer, label: link }
+    - { from: reader, to: buffer, label: scan }
+    - { from: lanes, to: buffer, label: down }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: buffer.go
+      source: |
+        // buffer.go: events in memory, in order of their key, until they are written to a file
+        type Buffer struct {
+            mu     sync.RWMutex
+            events []Event // sorted by key
+        }
+
+        func (b *Buffer) Put(e Event) {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            i, _ := slices.BinarySearchFunc(b.events, e, byKey)
+            b.events = slices.Insert(b.events, i, e)
+        }
+
+        func (b *Buffer) Scan(from Key, visit func(Event) bool) {
+            b.mu.RLock()
+            defer b.mu.RUnlock()
+            i, _ := slices.BinarySearchFunc(b.events, Event{Key: from}, byKey)
+            for ; i < len(b.events) && visit(b.events[i]); i++ {
+            }
+        }
+      roles: { buffer: [3, 18], writer: [7, 12], reader: [14, 20] }
+      change:
+        - { line: 8, replace: '    b.mu.Lock() // waits for every scan to end' }
+        - { line: 15, replace: '    b.mu.RLock() // held until the dashboard has read it all' }
+    after:
+      file: buffer.go
+      source: |
+        // buffer.go: a skip list. One writer at a time, and readers without a lock.
+        const maxHeight = 12
+
+        type node struct {
+            event Event
+            next  []atomic.Pointer[node] // next[0] is the bottom list
+        }
+
+        type Buffer struct {
+            mu   sync.Mutex // for writers only
+            head node // has maxHeight lanes, and no event
+        }
+
+        // find returns the last node before key, for each lane.
+        func (b *Buffer) find(key Key) (before [maxHeight]*node) {
+            at := &b.head
+            for lane := maxHeight - 1; lane >= 0; lane-- {
+                for n := at.next[lane].Load(); n != nil && n.event.Key < key; n = at.next[lane].Load() {
+                    at = n
+                }
+                before[lane] = at // and one lane down
+            }
+            return before
+        }
+
+        func (b *Buffer) Put(e Event) {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            before := b.find(e.Key)
+            n := &node{event: e, next: make([]atomic.Pointer[node], randomHeight())}
+            for lane := range n.next { // from the bottom up
+                n.next[lane].Store(before[lane].next[lane].Load()) // first where it leads
+                before[lane].next[lane].Store(n) // and then the way to it
+            }
+        }
+
+        func (b *Buffer) Scan(from Key, visit func(Event) bool) {
+            n := b.find(from)[0].next[0].Load()
+            for n != nil && visit(n.event) {
+                n = n.next[0].Load()
+            }
+        }
+      roles: { lanes: [6, 38], buffer: [6, 40], search: [15, 24], writer: [26, 35], link: [31, 34], reader: [37, 42], scan: [37, 42] }
+    again:
+      file: flush.go
+      source: |
+        // The bottom list is sorted, so writing it to a file is one walk. Reads go on meanwhile.
+        func (b *Buffer) Flush(w io.Writer) error {
+            for n := b.head.next[0].Load(); n != nil; n = n.next[0].Load() {
+                if err := n.event.WriteTo(w); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+    cost:
+      before: { text: "writes wait for each scan", value: 0.9 }
+      after: { text: "readers never hold a writer up", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Build or import
+      note: 'The standard library has no ordered map, and none that is safe for several goroutines. Storage engines written in Go bring their own skip list. Often it lives in one large byte slice, so that the garbage collector has little to look at.'
+      seenIn: 'The write buffers of Pebble and Badger.'
+
+  python:
+    before:
+      file: buffer.py
+      source: |
+        # buffer.py: events in memory, in order of their key, until they are written to a file
+        class Buffer:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._events: list[Event] = []  # sorted by key
+
+            def put(self, event: Event) -> None:
+                with self._lock:
+                    bisect.insort(self._events, event, key=by_key)
+
+            def scan(self, start: Key) -> Iterator[Event]:
+                with self._lock:
+                    first = bisect.bisect_left(self._events, start, key=by_key)
+                    yield from self._events[first:]
+      roles: { buffer: [4, 14], writer: [7, 9], reader: [11, 14] }
+      change:
+        - { line: 8, replace: '        with self._lock:  # waits for every scan to end' }
+        - { line: 12, replace: '        with self._lock:  # held until the dashboard has read it all' }
+    after:
+      file: buffer.py
+      source: |
+        # buffer.py: a skip list. One writer at a time, and readers without a lock.
+        MAX_HEIGHT = 12
+
+
+        class Node:
+            def __init__(self, event: Event | None, height: int) -> None:
+                self.event = event
+                self.next: list[Node | None] = [None] * height  # next[0] is the bottom list
+
+
+        class Buffer:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()  # for writers only
+                self._head = Node(None, MAX_HEIGHT)
+
+            def _find(self, key: Key) -> list[Node]:
+                """The last node before key, for each lane."""
+                at, before = self._head, [self._head] * MAX_HEIGHT
+                for lane in reversed(range(MAX_HEIGHT)):
+                    while (node := at.next[lane]) and node.event.key < key:
+                        at = node
+                    before[lane] = at  # and one lane down
+                return before
+
+            def put(self, event: Event) -> None:
+                with self._lock:
+                    before = self._find(event.key)
+                    node = Node(event, random_height())
+                    for lane in range(len(node.next)):  # from the bottom up
+                        node.next[lane] = before[lane].next[lane]  # first where it leads
+                        before[lane].next[lane] = node  # and then the way to it
+
+            def scan(self, start: Key) -> Iterator[Event]:
+                node = self._find(start)[0].next[0]
+                while node:
+                    yield node.event
+                    node = node.next[0]
+      roles: { lanes: [8, 34], buffer: [8, 37], search: [16, 23], writer: [25, 31], link: [29, 31], reader: [33, 37], scan: [33, 37] }
+    again:
+      file: flush.py
+      source: |
+        # The bottom list is sorted, so writing it to a file is one walk. Reads go on meanwhile.
+        def flush(buffer: Buffer, file: BinaryIO) -> None:
+            for event in buffer.scan(FIRST_KEY):
+                file.write(event.encode())
+    cost:
+      before: { text: "writes wait for each scan", value: 0.9 }
+      after: { text: "readers never hold a writer up", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: To understand it
+      note: 'In pure Python, a sorted list is faster up to large sizes, because inserting moves memory in one quick C call. `sortedcontainers` is the usual choice. It has no lock, so scan a copy of the part you need.'
+      seenIn: 'Redis keeps its sorted sets in a skip list together with a hash table. That is what `zadd` and `zrange` work on.'
+
+  typescript:
+    before:
+      file: buffer.ts
+      source: |
+        // buffer.ts: events in memory, in order of their key, until they are written to a file
+        export class Buffer {
+          private events: Event[] = []; // sorted by key
+          private lock = new Mutex(); // a scan takes several awaits
+
+          async put(event: Event): Promise<void> {
+            await this.lock.run(async () => {
+              this.events.splice(lowerBound(this.events, event.key), 0, event);
+            });
+          }
+
+          async scan(from: Key, visit: (e: Event) => Promise<void>): Promise<void> {
+            await this.lock.run(async () => {
+              for (let i = lowerBound(this.events, from); i < this.events.length; i++) {
+                await visit(this.events[i]);
+              }
+            });
+          }
+        }
+      roles: { buffer: [3, 15], writer: [6, 10], reader: [12, 18] }
+      change:
+        - { line: 7, replace: '    await this.lock.run(async () => { // waits for every scan to end' }
+        - { line: 13, replace: '    await this.lock.run(async () => { // held until the dashboard has it all' }
+    after:
+      file: buffer.ts
+      source: |
+        // buffer.ts: a skip list. A scan can pause at any node, while others insert.
+        const MAX_HEIGHT = 12;
+
+        class Node {
+          next: (Node | null)[]; // next[0] is the bottom list
+          constructor(readonly event: Event | null, height: number) {
+            this.next = new Array(height).fill(null);
+          }
+        }
+
+        export class Buffer {
+          private head = new Node(null, MAX_HEIGHT);
+
+          /** The last node before key, for each lane. */
+          private find(key: Key): Node[] {
+            const before: Node[] = [];
+            let at = this.head;
+            for (let lane = MAX_HEIGHT - 1; lane >= 0; lane--) {
+              for (let n = at.next[lane]; n && n.event!.key < key; n = at.next[lane]) at = n;
+              before[lane] = at; // and one lane down
+            }
+            return before;
+          }
+
+          put(event: Event): void {
+            const before = this.find(event.key);
+            const node = new Node(event, randomHeight());
+            for (let lane = 0; lane < node.next.length; lane++) { // from the bottom up
+              node.next[lane] = before[lane].next[lane]; // first where it leads
+              before[lane].next[lane] = node; // and then the way to it
+            }
+          }
+
+          async scan(from: Key, visit: (e: Event) => Promise<void>): Promise<void> {
+            for (let n = this.find(from)[0].next[0]; n; n = n.next[0]) {
+              await visit(n.event!); // inserts may come in here, and nothing moves
+            }
+          }
+        }
+      roles: { lanes: [5, 35], buffer: [5, 36], search: [15, 23], writer: [25, 32], link: [28, 31], reader: [34, 38], scan: [34, 38] }
+    again:
+      file: flush.ts
+      source: |
+        // The bottom list is sorted, so writing it to a file is one walk. Reads go on meanwhile.
+        export async function flush(buffer: Buffer, file: FileHandle): Promise<void> {
+          await buffer.scan(FIRST_KEY, async (event) => {
+            await file.write(encode(event));
+          });
+        }
+    cost:
+      before: { text: "writes wait for each scan", value: 0.9 }
+      after: { text: "readers never hold a writer up", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: One thread
+      note: 'There is one thread, and `put` runs without interruption. What you gain is a scan that may wait in the middle. In an array, an insert moves everything behind it, and a waiting scan would then see an event twice. A node stays where it is.'
+      seenIn: 'Redis keeps its sorted sets in a skip list together with a hash table. That is what `zadd` and `zrange` work on.'
+
+  rust:
+    before:
+      file: buffer.rs
+      source: |
+        // buffer.rs: events in memory, in order of their key, until they are written to a file
+        pub struct Buffer {
+            events: RwLock<BTreeMap<Key, Event>>,
+        }
+
+        impl Buffer {
+            pub fn put(&self, key: Key, event: Event) {
+                self.events.write().unwrap().insert(key, event);
+            }
+
+            pub fn scan(&self, from: Key, mut visit: impl FnMut(&Event)) {
+                let events = self.events.read().unwrap();
+                for (_, event) in events.range(from..) {
+                    visit(event);
+                }
+            }
+        }
+      roles: { buffer: [3, 13], writer: [7, 9], reader: [11, 16] }
+      change:
+        - { line: 8, replace: '        self.events.write().unwrap().insert(key, event); // waits for every scan' }
+        - { line: 12, replace: '        let events = self.events.read().unwrap(); // held until all is read' }
+    after:
+      file: buffer.rs
+      source: |
+        // buffer.rs: a skip list. One writer at a time, and readers without a lock.
+        const MAX_HEIGHT: usize = 12;
+
+        struct Node {
+            key: Key,
+            event: Event,
+            next: Vec<AtomicPtr<Node>>, // next[0] is the bottom list
+        }
+
+        pub struct Buffer {
+            head: Vec<AtomicPtr<Node>>, // MAX_HEIGHT of them
+            writer: Mutex<()>,
+        }
+
+        impl Buffer {
+            /// The lanes of the last node before `key`, for each lane.
+            fn find(&self, key: Key) -> [&[AtomicPtr<Node>]; MAX_HEIGHT] {
+                let mut before = [&self.head[..]; MAX_HEIGHT];
+                let mut at = &self.head[..];
+                for lane in (0..MAX_HEIGHT).rev() {
+                    // Safe: nodes are never freed while the buffer lives.
+                    while let Some(n) = unsafe { at[lane].load(Acquire).as_ref() } {
+                        if n.key >= key {
+                            break;
+                        }
+                        at = &n.next;
+                    }
+                    before[lane] = at; // and one lane down
+                }
+                before
+            }
+
+            pub fn put(&self, key: Key, event: Event) {
+                let _one_writer = self.writer.lock().unwrap();
+                let before = self.find(key);
+                let next = (0..random_height()).map(|i| AtomicPtr::new(before[i][i].load(Relaxed))).collect();
+                let node = Box::into_raw(Box::new(Node { key, event, next }));
+                for lane in 0..unsafe { (*node).next.len() } { // from the bottom up
+                    before[lane][lane].store(node, Release);
+                }
+            }
+
+            pub fn scan(&self, from: Key, mut visit: impl FnMut(&Event)) {
+                let mut link = &self.find(from)[0][0];
+                while let Some(n) = unsafe { link.load(Acquire).as_ref() } {
+                    visit(&n.event);
+                    link = &n.next[0];
+                }
+            }
+        }
+      roles: { lanes: [7, 44], buffer: [7, 47], search: [17, 31], writer: [33, 41], link: [36, 40], reader: [43, 49], scan: [43, 49] }
+    again:
+      file: the one to ship
+      source: |
+        // crossbeam-skiplist has a map for many writers, with removal, and without unsafe on your side.
+        pub fn flush(buffer: &SkipMap<Key, Event>, out: &mut impl Write) -> std::io::Result<()> {
+            for entry in buffer.iter() {
+                out.write_all(&entry.value().encode())?; // others may insert meanwhile
+            }
+            Ok(())
+        }
+    cost:
+      before: { text: "writes wait for each scan", value: 0.9 }
+      after: { text: "readers never hold a writer up", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Take the crate
+      note: 'The sample leaves out a `Drop` that frees the nodes. That is where the hard part of this structure begins. `crossbeam-skiplist` uses epochs, so entries may be removed while others read.'
+      seenIn: '`crossbeam_skiplist::SkipMap`, used where a `RwLock<BTreeMap>` makes readers and writers wait for each other.'
+
+# ---------------------------------------------------------------- one insert during a scan, step by step
+walk:
+  - text: A new event has to find its place. The search starts in the top lane, runs along until the next key would be too large, and goes down one lane. After a few hops it is at the bottom.
+    nodes: [writer, lanes]
+    edges: [writer>lanes]
+    role: search
+  - text: The new node first gets its own pointer to the node behind it. Then the node in front is pointed at it. From this moment the event is in the buffer.
+    nodes: [writer, buffer]
+    edges: [writer>buffer]
+    role: link
+  - text: If the coin flips gave it more height, the same happens in the lanes above. A search that comes by in between just does not use the new short cut yet.
+    nodes: [writer, lanes, buffer]
+    edges: [writer>buffer]
+    role: link
+  - text: The dashboard walks along the bottom list all this time. It sees the new event or it does not, depending on whether it has passed that place already. It never meets a broken list.
+    nodes: [reader, buffer]
+    edges: [reader>buffer]
+    role: scan
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: Which list decides whether a key is in a skip list?
+    options:
+      - text: The bottom one. The lanes above only help to get there faster.
+        correct: true
+        why: Right. If a lane misses a key, a search takes a few more steps. If the bottom list misses it, the key is not there.
+      - text: The top one, since every search starts there.
+        why: It holds only a few of the keys. Most of them never get that high.
+      - text: All of them together. A key must be in every lane.
+        why: Then the lanes would be as long as the list itself and would skip nothing.
+  engineer:
+    question: Why is a skip list easier to share between threads than a balanced tree?
+    options:
+      - text: An insert changes only pointers right in front of the new key. A tree may have to rotate nodes all the way up, where everybody passes.
+        correct: true
+        why: Right. Random heights keep the list balanced on average, so nobody ever has to rearrange it.
+      - text: A skip list needs fewer comparisons.
+        why: It needs somewhat more on average. Its advantage is what an insert touches.
+      - text: A skip list needs no order in memory operations.
+        why: It does. A new node must be complete before others can reach it.
+  deep:
+    question: A skip list for several writers also allows removal. Why is it not enough to point the node in front past the removed one?
+    options:
+      - text: Somebody may insert right behind the removed node at the same time. Their node would hang on something that nobody can reach any more.
+        correct: true
+        why: Right. So the removed node's own next pointer is marked first. After that, a compare-and-swap on it fails and the insert has to look again.
+      - text: The lanes above would become too long.
+        why: They would get shorter, since a node leaves them.
+      - text: The node in front may have a different height.
+        why: That is normal. Each lane is unlinked from the node that comes before it in that lane.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Bottom list
+      example: { go: "next[0]", python: "next[0]", typescript: "next[0]", rust: "next[0]" }
+      job: Holds every key in order. It alone decides what is in the set.
+    - role: Lanes
+      example: { go: "next[1:]", python: "next[1:]", typescript: "next[1..]", rust: "next[1..]" }
+      job: Short cuts over the list. Each one holds a part of the keys below it.
+    - role: Search
+      example: { go: find, python: _find, typescript: find, rust: find }
+      job: Finds the last node before a key, in every lane. Both reads and writes start with it.
+  useWhen:
+    - You need keys in order, scans over a range, and many readers next to a writer.
+    - The data lives in memory for a while and then goes to a file in order.
+  avoidWhen:
+    - You never need the order. A hash map is faster.
+    - One thread uses it. An array or a B-tree is kinder to the cache.
+  tradeoffs:
+    - No rebalancing, and in return the lookup time is only good on average.
+    - Each node is a piece of memory of its own, so a walk jumps around in memory.
+  lookalikes:
+    - name: Balanced tree
+      how: Guarantees its height. An insert may touch nodes near the root, which makes sharing hard.
+    - name: B-tree
+      how: Many keys in one node, which suits caches and disks. Sharing it needs careful locking from node to node.
+    - name: Linked list with an index
+      how: The same idea with one fixed lane. The index has to be rebuilt when the list grows.
+---
+
+## [concept] A list with express lanes
+
+**A skip list is a sorted linked list with thinner lists above it that work as short cuts. The bottom list alone decides what is in it. So an insert that has only got as far as the bottom is already complete.**
+
+Think of a train line where every train stops everywhere. To go far, you want an express that stops only at large stations. You ride it as far as it helps, change to a slower one, and take the local train for the last stop.
+
+How do the lanes stay well spread when keys come and go? By chance. Each new key flips a coin. Heads, and it also gets into the lane above, where it flips again. Nobody ever has to rebuild anything.
+
+<Depth level={2}>
+On average, half of the keys reach the second lane, a quarter the third, and so on. A search passes a few nodes in each lane, and there are about log n lanes. So a <Term id="skip-list">skip list</Term> does what a [balanced tree](/algorithms/balanced-search-trees/) does, with less code. William Pugh described it in 1990.
+</Depth>
+
+<Depth level={3}>
+Coins make the expected time good for every set of keys. Even sorted input, which ruins a simple search tree, does no harm. An unlucky run is possible and very unlikely for large lists. Many implementations go up with a chance of 1 in 4. Then each node has fewer pointers and a search makes a few more steps.
+</Depth>
+
+## [problem] A buffer for events
+
+An event store collects new events in memory, sorted by key. When there are enough, it writes them to a file in one go. That is the <Term id="lsm-memtable">memory table</Term> of an [LSM tree](/databases/lsm-trees/). Until then, reads must look into this buffer too.
+
+The buffer is a sorted structure with a lock. Writers take it for a moment, and so do lookups. Each operation takes microseconds, so nobody waits long.
+
+<Depth level={2}>
+<Lang only="go">A sorted slice is fast to search. To insert, everything behind has to move up by one place, which is a quick copy as long as the buffer is small.</Lang>
+<Lang only="python">A sorted list is fast to search. To insert, everything behind has to move up by one place, which is a quick copy as long as the buffer is small.</Lang>
+<Lang only="typescript">A sorted array is fast to search. A scan waits for its receiver now and then, so it needs a lock. Without one, an insert in the meantime would move the events under its feet.</Lang>
+<Lang only="rust">`BTreeMap` is a good ordered map for one thread. The lock around it lets many readers in, or one writer.</Lang>
+</Depth>
+
+<Depth level={3}>
+The keys are unique. In a store like this, a key contains a sequence number, so even two events for the same thing have different keys. An update is a new event, and nothing is ever removed from the buffer. Both facts make life easier below.
+</Depth>
+
+## [pain] The dashboard reads, and writes wait
+
+**What happened:** a dashboard now reads the last ten minutes in order, every few seconds. That is a scan over many thousand events. It holds the lock until the last one has been sent to the browser. In the meantime all writes wait, and the queue in front of the store fills up.
+
+The two marked lines wait for each other. The scan needs the buffer to hold still. The writer needs everybody out.
+
+<Depth level={2}>
+You could copy the ten minutes under the lock and send them afterwards. That is a decent answer, and it doubles the memory for each reader. You could scan in pieces and let go of the lock in between. Then you have to find your place again each time.
+</Depth>
+
+<Depth level={3}>
+Finer locks do not help much either. In a balanced tree, an insert can cause rotations up to the root, and every search passes there. In a sorted array, an insert moves half of the elements. What we need is a structure in which an insert changes little, and only near its own key.
+</Depth>
+
+## [morph] Readers walk, one writer links
+
+Drag the slider. The buffer is now a list of nodes. The writer looks for its place through the lanes and links the new node in. Readers follow the pointers and take no lock.
+
+An insert changes one pointer in the bottom list, and one for each further lane that it reaches. That is about one more on average. Everything else stays where it is, so a scan in progress is not disturbed.
+
+<Depth level={2}>
+Two orders matter, and both are in the code.
+
+**First where it leads, then the way to it.** The new node points to the one behind it before anybody can reach it. Otherwise a reader could step on it and find nothing after it.
+
+**From the bottom up.** Once a key is in the bottom list, it is in the set. If you linked the top lane first, a search could take the new short cut, go down, and stand on a node that is not yet connected below. In the playground, six old keys are lost for that moment.
+</Depth>
+
+<Depth level={3}>
+The store that links a node also [publishes it](/concurrency/happens-before-and-publication/). A reader that sees the pointer must also see the key and the event in the node. So this store needs release order, and the reader's load needs acquire order.
+
+There is still one lock, among the writers. LevelDB's memory table works like this. Writers are kept apart from outside, readers take no lock, and nodes are never removed while the list exists. That last rule also spares us the question of [when a node may be freed](/concurrency/memory-reclamation/).
+</Depth>
+
+## [walk] Follow one insert
+
+An event comes in while the dashboard is in the middle of its scan. Step through it.
+
+<Depth level={3}>
+<Lang only="go">Atomic operations in Go are sequentially consistent, so the store of the pointer publishes the whole node. A plain assignment here would be a data race.</Lang>
+<Lang only="python">Under the GIL, storing one element of a list is a single step, and so it is in the build without the GIL, because lists there have a lock of their own.</Lang>
+<Lang only="typescript">`put` has no `await`, so no other code can see a half-linked node. The order in the loop still matters if you ever share such a list between threads.</Lang>
+<Lang only="rust">`before[i][i].load(Relaxed)` is enough for the writer. Only writers change these pointers, and the lock orders them.</Lang>
+
+The step at which the insert [takes effect](/concurrency/linearizability-in-practice/) is the store in the bottom list. For a lookup, it is the load of the last pointer in the bottom list.
+</Depth>
+
+## [again] The buffer is full
+
+Now all events have to go to a file, in order. The bottom list is in order, so this is one walk from start to end. Searches go on while it runs.
+
+<Lang only="rust">The added code uses the crate, which also allows several writers.</Lang><Lang only="go">The added function is the whole job.</Lang><Lang only="python">The added function is the whole job.</Lang><Lang only="typescript">The added function is the whole job.</Lang> New events go to a fresh buffer in the meantime. When the file is safe on disk, the old buffer is dropped as a whole.
+
+<Depth level={2}>
+What does a scan promise? It sees every event that was there when it began, and some of those that came in later. It is not a picture of one moment. If you need that, give each event a sequence number, note the highest one at the start, and skip whatever is newer. Stores do exactly this for their snapshots.
+</Depth>
+
+<Depth level={3}>
+With several writers there are two well-known designs. The <Term id="lazy-skip-list">lazy</Term> one searches without a lock, then locks only the nodes in front of the new key, checks that nothing has changed, and links. The lock-free one uses a compare-and-swap for each pointer.
+
+Removal is the hard part of both. First the node is marked as deleted, and that is the step that counts. Unlinking comes later, by the same thread or by somebody who passes. In the lock-free form the mark sits in the next pointer itself, as a <Term id="marked-pointer">marked pointer</Term>. So nobody can link something behind a node that is on its way out. Java's `ConcurrentSkipListMap` follows this idea, with small marker nodes in place of a mark in the pointer.
+</Depth>
+
+## [play] Ride the lanes
+
+Search the list with one lane and with more, and count the comparisons.
+
+Then stop an insert after each step and see what others can find. Do it from the bottom and from the top.
+
+## [lens] Where you meet them
+
+Storage engines, Redis and Java's concurrent sorted map use skip lists. In your own service, an ordered map with a lock is usually enough.
+
+<Depth level={2}>
+Take one when scans and writes really get in each other's way, and measure first. A walk through nodes misses the cache at nearly every step. An array or a B-tree with a lock often wins as long as scans are short.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-skiplists" />
+
+### Ordered structures side by side
+
+| Structure | An insert changes | Scan while others write |
+|---|---|---|
+| Sorted array | Everything behind the key | Needs a lock or a copy |
+| Balanced tree | Nodes up to the root, sometimes | Needs a lock |
+| B-tree | One node, and more when it splits | Possible with locks per node |
+| Skip list | About two pointers next to the key | Possible without a lock |
