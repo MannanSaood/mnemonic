@@ -1,0 +1,542 @@
+---
+title: "Copying a live database"
+track: data-engineering
+group: Pipelines
+order: 10
+summary: "Take a snapshot, then follow the log, without a gap or a repeat between them."
+intent: "Keep a copy of a busy table equal to the original, deletes included."
+changeRequest: "Customers may delete their orders. The copy has to forget them too."
+languages: [go, python, typescript, rust]
+glossary: [change-data-capture, initial-snapshot, replication-slot, polling-query, write-ahead-log, log-offset, tombstone]
+
+prerequisites: [data-engineering/incremental-models, distributed-systems/event-logs-and-streams, databases/wal-and-crash-recovery]
+skills: [data-pipelines, databases]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-change-capture-ingestion
+  scenarios:
+    - try: "Predict, then start reading where the copy is done."
+      notice: "Three rows are wrong. The changes made during the copying are in the log, before the point where you began."
+    - try: "Start where the copy begins, and add your own changes while it runs."
+      notice: "The copy equals the source, whatever you do in between. It does not matter how long the copying takes."
+    - try: "Start at the oldest entry, first writing by key and then inserting as they come."
+      notice: "An insert that the copy already had appears twice. Written by key, the same event changes nothing."
+    - try: "Switch to asking for updated_at."
+      notice: "The deleted order is still there, and the change made by hand is missing. No later question will find either of them."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: live
+      kind: client
+      before: { x: 12, y: 104, w: 112, h: 56, title: live table, sub: changes all day }
+      after:  { x: 12, y: 30, w: 112, h: 56, title: live table, sub: changes all day }
+    - id: reader
+      kind: context
+      before: { x: 206, y: 46, w: 176, h: 172, title: job, sub: "updated_at > last" }
+      after:  { x: 212, y: 180, w: 132, h: 56, title: reader, sub: applies by key }
+    - id: log
+      kind: strategy
+      appears: after
+      before: { x: 12, y: 180, w: 112, h: 56, title: "" }
+      after:  { x: 12, y: 180, w: 112, h: 56, title: log, sub: every change }
+    - id: snapshot
+      kind: concrete
+      appears: after
+      before: { x: 212, y: 30, w: 132, h: 56, title: "" }
+      after:  { x: 212, y: 30, w: 132, h: 56, title: snapshot, sub: at position 1042 }
+    - id: copy
+      kind: concrete
+      before: { x: 444, y: 104, w: 104, h: 56, title: copy, sub: keeps deleted }
+      after:  { x: 432, y: 104, w: 116, h: 56, title: copy, sub: "rows + position" }
+  edges:
+    - { from: live, to: log }
+    - { from: live, to: snapshot, label: once }
+    - { from: log, to: reader, label: events }
+    - { from: snapshot, to: copy }
+    - { from: reader, to: copy }
+
+
+code:
+  go:
+    before:
+      file: follow.go
+      source: |
+        // follow.go: every hour, ask for rows that changed since the last visit
+        type Copy struct {
+            Orders map[string]Order
+            Last   int
+        }
+
+        func (c *Copy) Poll(live map[string]Order) {
+            last := c.Last
+            for id, o := range live { // WHERE updated_at > $1
+                if o.UpdatedAt > c.Last {
+                    c.Orders[id] = o
+                    last = max(last, o.UpdatedAt)
+                }
+            }
+            c.Last = last
+        }
+      roles: { reader: [7, 16], live: [7, 7], copy: [11, 11] }
+      change:
+        - {"after": 13, "add": ["        // a deleted order is not in this loop, so nothing removes it from the copy"]}
+    after:
+      file: follow.go
+      source: |
+        // follow.go: one snapshot, then the log
+        type Event struct {
+            Pos   int
+            Op    string // "insert", "change" or "delete"
+            Order Order
+        }
+
+        type Copy struct {
+            Orders map[string]Order
+            Pos    int // everything up to here is in Orders
+        }
+
+        // FromSnapshot takes the rows as they were at position pos of the log.
+        func FromSnapshot(rows []Order, pos int) *Copy {
+            c := &Copy{Orders: map[string]Order{}, Pos: pos}
+            for _, o := range rows {
+                c.Orders[o.ID] = o
+            }
+            return c
+        }
+
+        func (c *Copy) Apply(e Event) {
+            if e.Pos <= c.Pos {
+                return // already in the copy: sent again after a restart
+            }
+            if e.Op == "delete" {
+                delete(c.Orders, e.Order.ID)
+            } else {
+                c.Orders[e.Order.ID] = e.Order // by key, so an insert cannot double
+            }
+            c.Pos = e.Pos // saved in the same transaction as the row
+        }
+      roles: { log: [2, 6], copy: [8, 11], position: [8, 11], snapshot: [14, 20], live: [14, 20], reader: [22, 32], apply: [22, 32], skip: [23, 25] }
+    again:
+      file: resume.go
+      source: |
+        // resume.go: after a restart the copy itself says where to go on
+        func (c *Copy) Follow(read func(after int) []Event) int {
+            events := read(c.Pos)
+            for _, e := range events {
+                c.Apply(e)
+            }
+            return len(events)
+        }
+    cost:
+      before: { text: "deleted orders stay in the copy", value: 0.85 }
+      after: { text: "every change, in order, once", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: "Often a ready tool"
+      note: "`delete` on a map does nothing if the key is missing, so a repeated delete is harmless by itself. For PostgreSQL, `github.com/jackc/pglogrepl` speaks the replication protocol and decodes the messages of `pgoutput`. You have to report the position you have saved back to the server. Until you do, the server keeps the log."
+      seenIn: "`pglogrepl.StartReplication`, `SendStandbyStatusUpdate` and `ParseXLogData`."
+
+  python:
+    before:
+      file: follow.py
+      source: |
+        # follow.py: every hour, ask for rows that changed since the last visit
+        @dataclass
+        class Copy:
+            orders: dict[str, Order] = field(default_factory=dict)
+            last: int = 0
+
+            def poll(self, live: dict[str, Order]) -> None:
+                # WHERE updated_at > :last
+                changed = [o for o in live.values() if o.updated_at > self.last]
+                for o in changed:
+                    self.orders[o.id] = o
+                self.last = max((o.updated_at for o in changed), default=self.last)
+      roles: { reader: [7, 12], live: [7, 7], copy: [11, 11] }
+      change:
+        - {"after": 9, "add": ["        # a deleted order is not in this list, so nothing removes it from the copy"]}
+    after:
+      file: follow.py
+      source: |
+        # follow.py: one snapshot, then the log
+        @dataclass(frozen=True)
+        class Event:
+            pos: int
+            op: Literal["insert", "change", "delete"]
+            order: Order
+
+
+        @dataclass
+        class Copy:
+            orders: dict[str, Order]
+            pos: int  # everything up to here is in orders
+
+            @classmethod
+            def from_snapshot(cls, rows: Iterable[Order], pos: int) -> "Copy":
+                """The rows as they were at position pos of the log."""
+                return cls({o.id: o for o in rows}, pos)
+
+            def apply(self, e: Event) -> None:
+                if e.pos <= self.pos:
+                    return  # already in the copy: sent again after a restart
+                if e.op == "delete":
+                    self.orders.pop(e.order.id, None)
+                else:
+                    self.orders[e.order.id] = e.order  # by key, so an insert cannot double
+                self.pos = e.pos  # saved in the same transaction as the row
+      roles: { log: [2, 6], copy: [9, 12], position: [9, 12], snapshot: [15, 17], live: [15, 17], reader: [19, 26], apply: [19, 26], skip: [20, 21] }
+    again:
+      file: resume.py
+      source: |
+        # resume.py: after a restart the copy itself says where to go on
+        def follow(copy: Copy, read: Callable[[int], list[Event]]) -> int:
+            events = read(copy.pos)
+            for e in events:
+                copy.apply(e)
+            return len(events)
+    cost:
+      before: { text: "deleted orders stay in the copy", value: 0.85 }
+      after: { text: "every change, in order, once", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: "Often a ready tool"
+      note: "`dict.pop(key, None)` removes a row and does not complain if it is gone, while `del` raises `KeyError` on the second try. psycopg2 can read the log through its `LogicalReplicationConnection`, and you confirm what you have saved with `send_feedback(flush_lsn=...)`. Call it only after your own commit, or a crash loses the events in between."
+      seenIn: "`psycopg2.extras.LogicalReplicationConnection`, `cursor.consume_stream`, and a Kafka consumer that reads Debezium's topics."
+
+  typescript:
+    before:
+      file: follow.ts
+      source: |
+        // follow.ts: every hour, ask for rows that changed since the last visit
+        export class Copy {
+          readonly orders = new Map<string, Order>();
+          private last = 0;
+
+          poll(live: Map<string, Order>): void {
+            // WHERE updated_at > $1
+            const changed = [...live.values()].filter((o) => o.updatedAt > this.last);
+            for (const o of changed) {
+              this.orders.set(o.id, o);
+              this.last = Math.max(this.last, o.updatedAt);
+            }
+          }
+        }
+      roles: { reader: [6, 13], live: [6, 6], copy: [10, 10] }
+      change:
+        - {"after": 8, "add": ["    // a deleted order is not in this list, so nothing removes it from the copy"]}
+    after:
+      file: follow.ts
+      source: |
+        // follow.ts: one snapshot, then the log
+        type Event =
+          | { pos: number; op: "insert" | "change"; order: Order }
+          | { pos: number; op: "delete"; id: string };
+
+        export class Copy {
+          readonly orders = new Map<string, Order>();
+          pos: number; // everything up to here is in orders
+
+          /** The rows as they were at position pos of the log. */
+          constructor(rows: Order[], pos: number) {
+            for (const o of rows) this.orders.set(o.id, o);
+            this.pos = pos;
+          }
+
+          apply(e: Event): void {
+            if (e.pos <= this.pos) return; // already in the copy: sent again after a restart
+            if (e.op === "delete") this.orders.delete(e.id);
+            else this.orders.set(e.order.id, e.order); // by key, so an insert cannot double
+            this.pos = e.pos; // saved in the same transaction as the row
+          }
+        }
+      roles: { log: [2, 4], copy: [6, 8], position: [6, 8], snapshot: [11, 14], live: [11, 14], reader: [16, 21], apply: [16, 21], skip: [17, 17] }
+    again:
+      file: resume.ts
+      source: |
+        // resume.ts: after a restart the copy itself says where to go on
+        export async function follow(copy: Copy, read: (after: number) => Promise<Event[]>): Promise<number> {
+          const events = await read(copy.pos);
+          for (const e of events) copy.apply(e);
+          return events.length;
+        }
+    cost:
+      before: { text: "deleted orders stay in the copy", value: 0.85 }
+      after: { text: "every change, in order, once", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: "Often a ready tool"
+      note: "The union type says that a delete has an id and no row, which is what the log gives you by default. The compiler then stops you from reading `e.order` in the delete branch. Real positions in PostgreSQL are 64 bits wide and written like `16/B374D848`. Compare them as `bigint` and never as text or as plain numbers."
+      seenIn: "Discriminated unions, `BigInt`, and `kafkajs` consumers for the topics that Debezium writes."
+
+  rust:
+    before:
+      file: follow.rs
+      source: |
+        // follow.rs: every hour, ask for rows that changed since the last visit
+        #[derive(Default)]
+        pub struct Copy {
+            pub orders: BTreeMap<String, Order>,
+            last: u64,
+        }
+
+        impl Copy {
+            pub fn poll(&mut self, live: &BTreeMap<String, Order>) {
+                let since = self.last; // WHERE updated_at > $1
+                for o in live.values().filter(|o| o.updated_at > since) {
+                    self.orders.insert(o.id.clone(), o.clone());
+                    self.last = self.last.max(o.updated_at);
+                }
+            }
+        }
+      roles: { reader: [9, 15], live: [9, 9], copy: [12, 12] }
+      change:
+        - {"after": 10, "add": ["        // a deleted order is not in this loop, so nothing removes it from the copy"]}
+    after:
+      file: follow.rs
+      source: |
+        // follow.rs: one snapshot, then the log
+        #[derive(Clone)]
+        pub enum Change {
+            Set(Order), // an insert or a change
+            Delete { id: String },
+        }
+
+        pub struct Copy {
+            pub orders: BTreeMap<String, Order>,
+            pub pos: u64, // everything up to here is in orders
+        }
+
+        impl Copy {
+            /// The rows as they were at position `pos` of the log.
+            pub fn from_snapshot(rows: Vec<Order>, pos: u64) -> Self {
+                let orders = rows.into_iter().map(|o| (o.id.clone(), o)).collect();
+                Copy { orders, pos }
+            }
+
+            pub fn apply(&mut self, pos: u64, change: Change) {
+                if pos <= self.pos {
+                    return; // already in the copy: sent again after a restart
+                }
+                match change {
+                    Change::Set(o) => self.orders.insert(o.id.clone(), o), // by key: cannot double
+                    Change::Delete { id } => self.orders.remove(&id),
+                };
+                self.pos = pos; // saved in the same transaction as the row
+            }
+        }
+      roles: { log: [2, 6], copy: [8, 11], position: [8, 11], snapshot: [15, 18], live: [15, 18], reader: [20, 29], apply: [20, 29], skip: [21, 23] }
+    again:
+      file: resume.rs
+      source: |
+        // resume.rs: after a restart the copy itself says where to go on
+        pub fn follow(copy: &mut Copy, read: impl Fn(u64) -> Vec<(u64, Change)>) -> usize {
+            let events = read(copy.pos);
+            let count = events.len();
+            for (pos, change) in events {
+                copy.apply(pos, change);
+            }
+            count
+        }
+    cost:
+      before: { text: "deleted orders stay in the copy", value: 0.85 }
+      after: { text: "every change, in order, once", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: "Often a ready tool"
+      note: "An enum fits the log well: a `Delete` has an id and no order, and `match` makes you handle it. Both `insert` and `remove` on a map return the old row, so the two arms have the same type, and a delete can still tell you what it removed. That helps when a total has to be corrected."
+      seenIn: "`BTreeMap::insert` returning an `Option`, the `Entry` API, and `rdkafka` consumers for Debezium's topics."
+
+walk:
+  - text: "The database hands out the whole table as it was at one position of its log, say 1042. Changes go on during the copying and do not show up in it."
+    nodes: [live, snapshot]
+    edges: [live>snapshot]
+    role: snapshot
+  - text: "The copy stores the rows and the number 1042 together. The number says how much of the log is already in here."
+    nodes: [snapshot, copy]
+    edges: [snapshot>copy]
+    role: position
+  - text: "Now the reader takes events after 1042 from the log. An insert or a change sets the row with that key. A delete removes it."
+    nodes: [log, reader]
+    edges: [log>reader]
+    role: apply
+  - text: "With each event the reader stores the new position. If it stops and gets some events again, their numbers are not higher than the stored one, so it leaves them out."
+    nodes: [reader, copy]
+    edges: [reader>copy]
+    role: skip
+
+checks:
+  overview:
+    question: "A job asks every hour for rows whose updated_at is newer than last time. What does it never find?"
+    options:
+      - text: "Deleted rows, because there is no row left that could answer"
+        correct: true
+        why: "Right. The query sees what is there now. A deletion shows only in the log."
+      - text: "New rows, because they were never updated"
+        why: "New rows usually get the time of their creation, so the query finds them."
+      - text: "Rows that changed twice in the hour"
+        why: "It finds the row and gets the last value. Only the step in between is lost."
+  engineer:
+    question: "The first copy takes six hours. From which position do you read the log afterwards?"
+    options:
+      - text: "From the position the copy shows, which is the one at its beginning"
+        correct: true
+        why: "Right. Six hours of changes are waiting there. The log has to be kept for that long, so check the disk."
+      - text: "From the moment the copy is done"
+        why: "Then six hours of changes are lost, and nothing will ever tell you."
+      - text: "From the oldest entry that the log has"
+        why: "This works if you write by key and apply all events in order. It is more work than needed, and with plain inserts it doubles rows."
+  deep:
+    question: "The program that reads the PostgreSQL log is switched off for a weekend. What happens on the live server?"
+    options:
+      - text: "The server keeps the log for it, and the disk can fill up until the live database stops"
+        correct: true
+        why: "Right. The slot promises that nothing is removed before it was read. Watch how far each slot is behind, and drop the ones that nobody uses."
+      - text: "Nothing, the reader makes a new copy on Monday"
+        why: "It can go on where it stopped, because the log was kept. That is what filled the disk."
+      - text: "The server deletes the old log, and the reader loses the weekend"
+        why: "By default it keeps everything. It gives up on a slot only if you set a limit with max_slot_wal_keep_size."
+
+reference:
+  roles:
+    - role: Snapshot
+      example: "all orders as of position 1042"
+      job: "Gives the copy its first content, at a known position."
+    - role: Log
+      example: "insert, change, delete, in the order of commit"
+      job: "Holds every change after that, deletes included."
+    - role: Position
+      example: "1042, then 1043"
+      job: "Says how much of the log is in the copy. Stored together with the rows."
+  useWhen:
+    - "The copy must follow deletes, or be only seconds old."
+    - "The table is large and little of it changes."
+    - "You cannot trust every program to set a change time."
+  avoidWhen:
+    - "The table is small. Copy all of it each night and replace the old copy."
+    - "Rows are only ever added and have a growing id. Then asking for higher ids is enough, if you allow for transactions that commit late."
+    - "Nobody can watch the reader. A forgotten one can stop the live database."
+  tradeoffs:
+    - "The log shows every change and also every change of the table's columns. Your copy has to cope with both."
+    - "The live server has to be set up for it, and it keeps the log until you have read it."
+    - "You are tied to the inner tables of another team. Agree with them first."
+  lookalikes:
+    - name: "Database replica"
+      how: "Follows the same log and is a full copy that the server maintains itself. Use it when you need the same tables in the same kind of database."
+    - name: "Outbox"
+      how: "The application writes the events it wants to publish into a table. You get meaning such as “order cancelled”, and not only rows that changed."
+    - name: "Triggers"
+      how: "Code in the database notes each change in a second table. It works without access to the log and makes each write slower."
+---
+
+## [concept] One full copy, then every change
+
+**Copy the table as it was at one position in the database's log. Then read the log from exactly that position on and apply each change to the copy.**
+
+A database writes each change into a log before it touches the table. Reading that log is called <Term id="change-data-capture">change data capture</Term>. It has everything: new rows, changed rows and deleted ones, in the order in which they were committed.
+
+The log does not go back to the beginning, so you need a full copy first. The only hard part is the seam between the two.
+
+<Depth level={2}>
+The seam has two ways to fail. Start reading too late, and changes made during the copying are lost. Start too early, and some are applied to a copy that already has them. The first can never be repaired by the reader. The second is harmless if an event sets a row by its key. When in doubt, start early.
+</Depth>
+
+<Depth level={3}>
+The database has to help with the seam. When you create a logical replication slot in PostgreSQL over the replication connection, the server also offers a snapshot that shows the state from which on all changes will be in the stream. Another connection can use this snapshot for the copy. Debezium's connector does the same job in its own way. It notes the position of the log, reads the tables in one transaction, and streams from the noted position.
+</Depth>
+
+## [problem] Ask what has changed
+
+The orders are copied to the warehouse. Each hour a job asks for the rows whose `updated_at` is later than at the last visit, and writes them by key. It is a simple query with an index, and any database can answer it.
+
+New orders arrive and changed ones are corrected. The totals match.
+
+<Depth level={2}>
+This is <Term id="polling-query">polling</Term>, and it is often good enough. It has three blind spots. It sees no deletes. If a row changes twice between two visits, it sees only the last state. And it depends on every program that writes to the table, and every person with a SQL prompt, to set `updated_at`.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** customers may delete their orders. The copy has to forget them too.
+
+The shop removes the row. The job asks for changed rows, and the row that would have to answer is gone. In the warehouse the order lives on. The report counts it, and the customer who asked to be forgotten is still there.
+
+Then someone notices that a price was corrected by hand last month, straight in the database. The copy never got that either.
+
+<Depth level={2}>
+You could mark rows as deleted and not remove them. That works when you own the application, and it is a good design for many tables. It is no help when the rows must really go. You could also compare all keys once a night. That finds deletes a day late and reads the whole table each time.
+</Depth>
+
+<Depth level={3}>
+There is a fourth blind spot, and it is the hardest to see. `updated_at` is set when a statement runs, and the row becomes visible when its transaction commits. A transaction of ten minutes commits a row with a time that lies ten minutes back. If the job has passed that time, the row is never found. Overlapping the visits by the longest transaction you expect is the usual repair.
+</Depth>
+
+## [morph] Read the log
+
+Drag the slider. The job no longer asks the table. It takes one <Term id="initial-snapshot">snapshot</Term> with the position it belongs to. Then it reads events from the log after that position, and applies them by key. A delete is an event like the others.
+
+The position is stored with the rows. Whoever reads the copy can see how far it is.
+
+<Depth level={2}>
+Why store the position in the same place as the rows? If they are saved separately, a crash between the two leaves them apart. With the position ahead, events are lost. With the rows ahead, events come again, which writing by key can handle. Saved in one transaction, they cannot come apart at all.
+</Depth>
+
+<Depth level={3}>
+Expect repeats in any case. PostgreSQL stores how far a <Term id="replication-slot">slot</Term> has come only now and then, at a checkpoint. After a crash it may send recent changes again, and its documentation asks clients to be ready for that. Debezium gives the same warning about a crash of its own process. Comparing positions, as the code below does, turns a repeat into nothing.
+</Depth>
+
+## [walk] Follow one change across the seam
+
+Snapshot, position, event, and what happens after a restart. Use the numbered buttons.
+
+<Depth level={2}>
+A delete event carries little. In PostgreSQL's default setting you get the primary key and not the other columns of the old row. If a later step needs to know the amount of the deleted order, it has to look in the copy before it removes the row, or the table needs `REPLICA IDENTITY FULL`. Debezium marks events with a letter: `c` for a new row, `u` for a change, `d` for a delete and `r` for a row that was read in the snapshot.
+</Depth>
+
+## [again] The reader was away
+
+On Friday evening the reader stops. On Monday someone starts it again. It asks the copy for the position, gets 2,310, and goes on from 2,311. After some minutes the copy is up to date. Nothing was lost, and no new snapshot was needed.
+
+Now look at the live server. It kept the log for the whole weekend, because the slot said that somebody still needed it.
+
+<Depth level={2}>
+This is how a reporting tool can stop a shop. The log grows, the disk fills, and the live database can no longer write. Set an alert on how far each slot is behind, in bytes. PostgreSQL can also limit it with `max_slot_wal_keep_size`. Past the limit the slot is given up, and you need a new snapshot. For most teams that is the better failure.
+</Depth>
+
+## [play] Choose the seam
+
+A table, a log and a copy that takes a while. Choose where to begin in the log, and add changes of your own while the copy runs.
+
+Predict first. Then compare it with asking for `updated_at`.
+
+## [lens] How each language does it
+
+The heart of a reader is a small function: take an event, compare its position, set or remove a row, and store the position. Everything around it, such as decoding the log, is the work of a library or a tool.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-change-capture-ingestion" />
+
+### How long may the reader be away?
+
+Do this sum before you switch the reader on. Free disk space on the live server, divided by the log written per hour in the busiest time, gives the hours until it is full. With 200 GB free and 10 GB of log an hour, that is 20 hours. A weekend has more than 60.
+
+In PostgreSQL you can see what each slot holds back:
+
+```sql
+SELECT slot_name, active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS kept
+FROM pg_replication_slots;
+```
+
+A slot with `active` false and a growing number is the one to ask about.
