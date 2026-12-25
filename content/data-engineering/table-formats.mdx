@@ -1,0 +1,535 @@
+---
+title: "Tables made of files"
+track: data-engineering
+group: Large tables
+order: 14
+summary: "A small tree of metadata gives plain files transactions, history and safe schema change."
+intent: "Let several jobs change a table of files while people read it, without locks and without half-finished states."
+changeRequest: "A second job now corrects old months, while the hourly load goes on and analysts query all day."
+languages: [go, python, typescript, rust]
+glossary: [open-table-format, table-snapshot, snapshot-expiry, compare-and-swap, table-partition]
+
+prerequisites: [data-engineering/columnar-files, data-engineering/partitions-and-small-files, databases/mvcc-and-snapshot-isolation]
+skills: [data-engineering, transactions]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-table-formats
+  scenarios:
+    - try: "Predict. Then take the first step of both jobs, finish the load, and finish the correction."
+      notice: "The correction is refused, because the table has moved on since it looked. It looks again, and then both changes are in."
+    - try: "Do the same with a list in which the last one wins."
+      notice: "The correction puts back the list it knew. €120 that were loaded are gone from the table, and no job has failed."
+    - try: "Do it with a plain folder, and read the total after every single step."
+      notice: "There are moments when a month is missing or half a file is there. A query at that time reports a total that was never true."
+    - try: "Go back to snapshot 1. Then expire old snapshots, or delete an old file by hand."
+      notice: "Expiry knows which files are still needed. A person with a delete command does not."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: writer
+      kind: client
+      before: { x: 12, y: 20, w: 120, h: 56, title: two jobs, sub: change files }
+      after:  { x: 12, y: 20, w: 120, h: 56, title: two jobs, sub: "write, then swap" }
+    - id: reader
+      kind: client
+      before: { x: 12, y: 190, w: 120, h: 56, title: query, sub: lists the folder }
+      after:  { x: 12, y: 190, w: 120, h: 56, title: query, sub: asks once }
+    - id: pointer
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 104, w: 124, h: 56, title: "" }
+      after:  { x: 214, y: 104, w: 124, h: 56, title: current, sub: one pointer }
+    - id: old
+      kind: concrete
+      appears: after
+      before: { x: 420, y: 190, w: 128, h: 56, title: "" }
+      after:  { x: 420, y: 190, w: 128, h: 56, title: snapshot 1, sub: "files a, b, c" }
+    - id: files
+      kind: concrete
+      before: { x: 420, y: 20, w: 128, h: 56, title: folder, sub: "a, half of d" }
+      after:  { x: 420, y: 20, w: 128, h: 56, title: snapshot 2, sub: "files a, b, c, d" }
+  edges:
+    - { from: writer, to: files, label: files }
+    - { from: writer, to: pointer, label: swap }
+    - { from: reader, to: pointer }
+    - { from: pointer, to: files }
+    - { from: pointer, to: old }
+
+code:
+  go:
+    before:
+      file: table.go
+      source: |
+        // table.go: the table is whatever lies in the folder
+        type Folder map[string][]byte
+
+        func Replace(table Folder, remove, add map[string][]byte) {
+            for name := range remove {
+                delete(table, name)
+            }
+            for name, data := range add {
+                table[name] = data
+            }
+        }
+
+        func Files(table Folder) []string {
+            return slices.Sorted(maps.Keys(table))
+        }
+      roles: { files: [2, 9], writer: [4, 9], reader: [13, 15] }
+      change:
+        - {"after": 6, "add": ["        // a query that runs now does not see this month at all"]}
+    after:
+      file: table.go
+      source: |
+        // table.go: the table is a list of files, and one pointer says which list is current
+        type Snapshot struct {
+            ID    int
+            Files []string // never changed after the commit
+        }
+
+        type Table struct{ current atomic.Pointer[Snapshot] }
+
+        // Read gives a query its list. The query keeps it until it is done.
+        func (t *Table) Read() []string { return t.current.Load().Files }
+
+        // Commit replaces files. The new ones are already written, under names nobody used before.
+        func (t *Table) Commit(remove, add []string) error {
+            for {
+                base := t.current.Load()
+                files := slices.Clone(base.Files)
+                for _, name := range remove {
+                    i := slices.Index(files, name)
+                    if i < 0 {
+                        return fmt.Errorf("%s was replaced by another job", name)
+                    }
+                    files = slices.Delete(files, i, i+1)
+                }
+                next := &Snapshot{ID: base.ID + 1, Files: append(files, add...)}
+                if t.current.CompareAndSwap(base, next) {
+                    return nil
+                }
+                // another job was first: look again and build on its list
+            }
+        }
+      roles: { files: [2, 5], old: [2, 5], pointer: [7, 25], reader: [10, 10], read: [10, 10], writer: [13, 13], base: [15, 16], again: [17, 21], swap: [24, 27] }
+    again:
+      file: expire.go
+      source: |
+        // expire.go: which files may be deleted when only these snapshots are kept?
+        func Unused(onDisk []string, kept []Snapshot) []string {
+            needed := map[string]bool{}
+            for _, s := range kept {
+                for _, name := range s.Files {
+                    needed[name] = true
+                }
+            }
+            return slices.DeleteFunc(slices.Clone(onDisk), func(name string) bool { return needed[name] })
+        }
+    cost:
+      before: { text: "lost files, totals that were never true", value: 0.9 }
+      after: { text: "a retry of a small step", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "The idea, often"
+      note: "`atomic.Pointer` with `CompareAndSwap` is the whole trick in one process: build a new value, swap it in if nobody was faster, and try again otherwise. It suits configuration that many goroutines read and few change. For a table in object storage, the pointer lives in a catalog, and the swap is a request to it."
+      seenIn: "`sync/atomic.Pointer`, `apache/iceberg-go`, and `os.Rename` for swapping in a finished file."
+
+  python:
+    before:
+      file: table.py
+      source: |
+        # table.py: the table is whatever lies in the folder
+        def replace(folder: Path, remove: list[str], add: dict[str, bytes]) -> None:
+            for name in remove:
+                (folder / name).unlink()
+            for name, data in add.items():
+                (folder / name).write_bytes(data)
+
+
+        def files(folder: Path) -> list[str]:
+            return sorted(path.name for path in folder.iterdir())
+      roles: { writer: [2, 6], files: [6, 6], reader: [9, 10] }
+      change:
+        - {"after": 4, "add": ["        # a query that runs now does not see this month at all"]}
+    after:
+      file: table.py
+      source: |
+        # table.py: the table is a list of files, and one pointer says which list is current
+        @dataclass(frozen=True)
+        class Snapshot:
+            id: int
+            files: frozenset[str]
+
+
+        class Table:
+            def __init__(self, files: frozenset[str]) -> None:
+                self.current = Snapshot(1, files)  # a query reads this once and keeps it
+                self._lock = Lock()
+
+            def _swap(self, base: Snapshot, new: Snapshot) -> bool:
+                with self._lock:  # a catalog does this part
+                    if self.current is not base:
+                        return False
+                    self.current = new
+                    return True
+
+            def commit(self, remove: frozenset[str], add: frozenset[str]) -> None:
+                """Replaces files. The new ones are already written, under names nobody used before."""
+                while True:
+                    base = self.current
+                    if gone := remove - base.files:
+                        raise RuntimeError(f"{sorted(gone)} replaced by another job")
+                    if self._swap(base, Snapshot(base.id + 1, base.files - remove | add)):
+                        return
+                    # another job was first: look again and build on its list
+      roles: { files: [3, 5], old: [3, 5], pointer: [10, 17], read: [10, 10], swap: [13, 27], writer: [20, 20], base: [23, 23], again: [24, 25] }
+    again:
+      file: expire.py
+      source: |
+        # expire.py: which files may be deleted when only these snapshots are kept?
+        def unused(on_disk: set[str], kept: list[Snapshot]) -> set[str]:
+            needed = set().union(*(snapshot.files for snapshot in kept))
+            return on_disk - needed
+    cost:
+      before: { text: "lost files, totals that were never true", value: 0.9 }
+      after: { text: "a retry of a small step", value: 0.15 }
+    lens:
+      need: 4
+      needLabel: "The usual language here"
+      note: "Sets make the commit short: take away what is replaced and add what is new. In practice a library does it. With PyIceberg, `table.append(df)` and `table.overwrite(df, ...)` write the files and commit, and `table.scan(snapshot_id=...)` reads an older state. Do not write into the folder of such a table yourself. Files that no snapshot names are invisible."
+      seenIn: "`pyiceberg`, the `deltalake` package, and DuckDB's Iceberg and Delta extensions."
+
+  typescript:
+    before:
+      file: table.ts
+      source: |
+        // table.ts: the table is whatever lies in the folder
+        type Folder = Map<string, Uint8Array>;
+
+        export async function replace(table: Folder, remove: string[], add: Folder): Promise<void> {
+          for (const name of remove) table.delete(name);
+          for (const [name, data] of add) {
+            await upload(data);
+            table.set(name, data);
+          }
+        }
+
+        export const files = (table: Folder): string[] => [...table.keys()].sort();
+      roles: { files: [2, 8], writer: [4, 9], reader: [12, 12] }
+      change:
+        - {"after": 5, "add": ["  // a query that runs now does not see this month at all"]}
+    after:
+      file: table.ts
+      source: |
+        // table.ts: the table is a list of files, and one pointer says which list is current
+        interface Snapshot { readonly id: number; readonly files: readonly string[] }
+
+        interface Catalog {
+          current(): Promise<Snapshot>; // a query asks once and keeps the answer
+          /** Puts `next` in place if `base` is still current. Says whether it did. */
+          swap(base: Snapshot, next: Snapshot): Promise<boolean>;
+        }
+
+        /** Replaces files. The new ones are already written, under names nobody used before. */
+        export async function commit(catalog: Catalog, remove: string[], add: string[]): Promise<void> {
+          for (;;) {
+            const base = await catalog.current();
+            const gone = remove.filter((name) => !base.files.includes(name));
+            if (gone.length) throw new Error(`${gone.join(", ")} replaced by another job`);
+            const files = [...base.files.filter((name) => !remove.includes(name)), ...add];
+            if (await catalog.swap(base, { id: base.id + 1, files })) return;
+            // another job was first: look again and build on its list
+          }
+        }
+      roles: { files: [2, 2], old: [2, 2], pointer: [4, 8], read: [5, 5], writer: [11, 11], base: [13, 13], again: [14, 15], swap: [16, 17] }
+    again:
+      file: expire.ts
+      source: |
+        // expire.ts: which files may be deleted when only these snapshots are kept?
+        export function unused(onDisk: string[], kept: Snapshot[]): string[] {
+          const needed = new Set(kept.flatMap((snapshot) => snapshot.files));
+          return onDisk.filter((name) => !needed.has(name));
+        }
+    cost:
+      before: { text: "lost files, totals that were never true", value: 0.9 }
+      after: { text: "a retry of a small step", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "The idea, often"
+      note: "The same pattern protects a document in a store: read it with its version, change it, and write it back only if the version is still the same. Over HTTP this is `If-Match` with an ETag. `readonly` stops your own code from changing a snapshot by accident, and it is gone at run time."
+      seenIn: "`If-Match` in `fetch` calls, conditional writes in object stores, and immutable updates in state libraries."
+
+  rust:
+    before:
+      file: table.rs
+      source: |
+        // table.rs: the table is whatever lies in the folder
+        type Folder = BTreeMap<String, Vec<u8>>;
+
+        pub fn replace(table: &Mutex<Folder>, remove: &[String], add: Folder) {
+            for name in remove {
+                table.lock().unwrap().remove(name);
+            }
+            for (name, data) in add {
+                table.lock().unwrap().insert(name, data);
+            }
+        }
+
+        pub fn files(table: &Mutex<Folder>) -> Vec<String> {
+            table.lock().unwrap().keys().cloned().collect()
+        }
+      roles: { files: [2, 9], writer: [4, 10], reader: [13, 15] }
+      change:
+        - {"after": 6, "add": ["        // a query that runs now does not see this month at all"]}
+    after:
+      file: table.rs
+      source: |
+        // table.rs: the table is a list of files, and one pointer says which list is current
+        pub struct Snapshot { pub id: u64, pub files: BTreeSet<String> }
+
+        pub struct Table { current: Mutex<Arc<Snapshot>> }
+
+        impl Table {
+            /// Gives a query its list. The query keeps it until it is done.
+            pub fn read(&self) -> Arc<Snapshot> { self.current.lock().unwrap().clone() }
+
+            /// Puts `next` in place if `base` is still current. Says whether it did.
+            fn swap(&self, base: &Arc<Snapshot>, next: Snapshot) -> bool {
+                let mut current = self.current.lock().unwrap();
+                let same = Arc::ptr_eq(&current, base);
+                if same { *current = Arc::new(next); }
+                same
+            }
+
+            /// Replaces files. The new ones are already written, under names nobody used before.
+            pub fn commit(&self, remove: &[String], add: &[String]) -> Result<(), String> {
+                loop {
+                    let base = self.read();
+                    let mut files = base.files.clone();
+                    for name in remove {
+                        if !files.remove(name) {
+                            return Err(format!("{name} was replaced by another job"));
+                        }
+                    }
+                    files.extend(add.iter().cloned());
+                    if self.swap(&base, Snapshot { id: base.id + 1, files }) { return Ok(()); }
+                    // another job was first: look again and build on its list
+                }
+            }
+        }
+      roles: { files: [2, 2], old: [2, 2], pointer: [4, 14], reader: [8, 8], read: [8, 8], swap: [11, 16], writer: [19, 19], base: [21, 22], again: [23, 27] }
+    again:
+      file: expire.rs
+      source: |
+        // expire.rs: which files may be deleted when only these snapshots are kept?
+        pub fn unused(on_disk: &BTreeSet<String>, kept: &[Arc<Snapshot>]) -> BTreeSet<String> {
+            let needed: BTreeSet<&String> = kept.iter().flat_map(|s| &s.files).collect();
+            on_disk.iter().filter(|name| !needed.contains(name)).cloned().collect()
+        }
+    cost:
+      before: { text: "lost files, totals that were never true", value: 0.9 }
+      after: { text: "a retry of a small step", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "Inside the libraries"
+      note: "`Arc` counts who still uses a snapshot, so in one process the old list is freed when its last reader is done. Files in object storage have no such count. That is why expiry goes by age, and why the age must be longer than your longest query. `Arc::ptr_eq` compares the snapshot itself and not its contents."
+      seenIn: "The `iceberg` and `deltalake` crates, and `arc-swap` for a pointer that many threads read."
+
+walk:
+  - text: "A query asks for the current snapshot once and gets a fixed list of files. Whatever happens later, it reads these files and no others."
+    nodes: [reader, pointer, old]
+    edges: [reader>pointer, pointer>old]
+    role: read
+  - text: "A job looks at the current snapshot too. It writes its new files under new names. Nobody sees them yet, since no list names them."
+    nodes: [writer, files]
+    edges: [writer>files]
+    role: base
+  - text: "It makes a new list and asks for one swap: replace the pointer, if it still points to the snapshot I started from."
+    nodes: [writer, pointer, files]
+    edges: [writer>pointer, pointer>files]
+    role: swap
+  - text: "If another job was faster, the swap is refused. The job looks again. If its change still makes sense on the new list, it tries once more. If not, it stops."
+    nodes: [writer, pointer]
+    edges: [writer>pointer]
+    role: again
+
+checks:
+  overview:
+    question: "A query runs for ten minutes. After five, a job commits a new version of the table. What does the query return?"
+    options:
+      - text: "The table as it was when the query began"
+        correct: true
+        why: "Right. It has its list of files, and those files are never changed. The next query sees the new version."
+      - text: "A mix of old and new files"
+        why: "That happens with a plain folder, where files come and go under a running query."
+      - text: "An error, because the table has changed"
+        why: "Nothing it needs has changed. It would fail only if someone deleted its old files."
+  engineer:
+    question: "Storage has grown, and most files belong to no current data. How do you get the space back?"
+    options:
+      - text: "Expire snapshots older than your longest query and time you may need to go back"
+        correct: true
+        why: "Right. That removes the old lists, and then exactly those files that no kept list names."
+      - text: "Delete all files that are older than a month"
+        why: "A file from last year may be part of today's table. Age says nothing about use."
+      - text: "Rewrite the table into one large file each night"
+        why: "That adds files. The old ones stay as long as an old snapshot names them."
+  deep:
+    question: "Someone drops the column `status` and later adds a new column with the same name. What do old files show in the new column?"
+    options:
+      - text: "Nothing, because the new column has another id"
+        correct: true
+        why: "Right. Files are read by the id of a column and not by its name. The old values stay hidden."
+      - text: "The old values, since the name is the same"
+        why: "That is what happens in formats that match columns by name."
+      - text: "An error until all files are rewritten"
+        why: "Changing the schema is a change of metadata. The old files stay as they are and can be read."
+
+reference:
+  roles:
+    - role: Data file
+      example: "a Parquet file with a name nobody used before"
+      job: "Holds rows. It is written once and never changed."
+    - role: Snapshot
+      example: "number 42, a list of files"
+      job: "Says what the table is at one time."
+    - role: Pointer in the catalog
+      example: "orders is now 42"
+      job: "Is the only thing that changes, in one step."
+  useWhen:
+    - "Several jobs change the same table of files."
+    - "Old rows are corrected or deleted, and people query at the same time."
+    - "You want to read the table as it was last week."
+  avoidWhen:
+    - "All of it fits in a normal database. You have transactions there already."
+    - "Files are only ever added by one job, in one folder for each day. Then a plain layout is enough."
+  tradeoffs:
+    - "Someone has to run the upkeep: merge small files, expire old snapshots, remove files that nobody names."
+    - "Every program that writes must do it through the format."
+    - "Many jobs that commit every few seconds to one table refuse each other all the time."
+  lookalikes:
+    - name: "File format, such as Parquet"
+      how: "Describes what is inside one file. A table format says which files are the table."
+    - name: "Row versions in a database"
+      how: "Also gives each query a fixed view, for each row. Here whole files are the unit."
+    - name: "Version control"
+      how: "Also keeps snapshots and moves a pointer. A table has no merge of two histories in daily use."
+---
+
+## [concept] A list of files, and one pointer
+
+**A table format keeps a list of the files that make up the table. A change writes new files and a new list, and then moves one pointer.**
+
+A folder with files is not a table. Nobody can say which files belong together, and a job that changes several of them passes through states that make no sense.
+
+An <Term id="open-table-format">open table format</Term>, such as Iceberg or Delta Lake, adds the missing part. Each version of the list is a <Term id="table-snapshot">snapshot</Term>. Readers use the one that is current when they begin.
+
+<Depth level={2}>
+The idea is the one that databases use for [row versions](/databases/mvcc-and-snapshot-isolation/): never change what someone may be reading. Write next to it and switch. Everything else in this lesson follows from that, including the bill for the old files.
+</Depth>
+
+<Depth level={3}>
+In Iceberg the list is a small tree. A metadata file names the snapshots. Each snapshot has a list of manifests, and each manifest names data files, with the smallest and largest value of their columns. A query can leave out whole branches before it opens any data. That makes a table with a million files usable without listing a single folder.
+</Depth>
+
+## [problem] The table is the folder
+
+The orders lie in a folder, one file for each month. The hourly load adds files. A query lists the folder and reads what it finds.
+
+This is simple, and it works as long as one job adds files and nobody ever changes one.
+
+<Depth level={2}>
+Even then there is a gap. A load that writes three files has moments with one and with two. If it crashes there, the folder stays that way. Nothing marks the files that belong to an unfinished load.
+</Depth>
+
+## [pain] Two jobs and many readers
+
+**Change request:** a second job now corrects old months, while the hourly load goes on and analysts query all day.
+
+The correction deletes the file for June and writes a better one. In between there is no June. A query at that moment returns a total without it, and no error.
+
+To repair this, someone writes a list of files next to the folder. Now the two jobs overwrite each other's list. The load adds its file, the correction writes the list it read earlier, and the loaded file is no longer in the table.
+
+<Depth level={2}>
+This is a lost update, as in any program where two people read, change and save the same record. A lock would help. But a job that holds a lock and crashes blocks everyone, and a lock for the whole table makes the load wait for a correction that runs for an hour.
+</Depth>
+
+<Depth level={3}>
+Object stores make it a little harder than a disk. Many of them have no rename for a whole folder, so the old trick of writing to a temporary folder and renaming it does not work in one step. What they do offer today is a write with a condition on a single object. One small object with a condition is all that the pointer needs.
+</Depth>
+
+## [morph] Never change, only switch
+
+Drag the slider. Files are now written once, under new names. A snapshot lists the files that count. One pointer says which snapshot is current.
+
+A job may take an hour to write its files. Its change becomes visible in the instant when the pointer moves. The pointer moves only if it still points to where the job started. This is a <Term id="compare-and-swap">compare-and-swap</Term>.
+
+<Depth level={2}>
+Refused does not mean lost. The files are written already. The job reads the new snapshot, applies its change to that list and asks again, which takes little time. This works when the two changes touch different files. If the load added a file and the correction replaced June, both can stand. If two jobs replaced June, the second must stop, because its result was made from data that is no longer there.
+</Depth>
+
+<Depth level={3}>
+Not every format has the same pointer. Iceberg asks a catalog to swap the location of the metadata file. Delta Lake keeps a numbered log next to the data, and a commit is the creation of the next number, which must fail if that number exists. Both need one thing from the system below: an action that only one of two writers can win.
+
+Row changes do not need whole files to be rewritten. Newer Iceberg versions store the positions of deleted rows for a data file in a small bitmap, and readers leave these rows out. That makes a small delete cheap and each read a little dearer, until the files are merged.
+</Depth>
+
+## [walk] Follow one commit
+
+The reader's list, the new files, the swap and the second try. Use the numbered buttons.
+
+<Depth level={2}>
+Columns get the same treatment as files. Each column has a number, and files are read by that number. A rename changes only the name in the metadata. An added column gets a new number, so it cannot show the values of a dropped column with the same name. No data file is touched.
+</Depth>
+
+## [again] The disk fills up
+
+Old snapshots are useful. You can read last week's table, compare it with today's, and go back after a bad load. But the files they name cannot be deleted, and storage grows.
+
+So old snapshots have to <Term id="snapshot-expiry">expire</Term>. You say which ones to keep. A file may go if no kept snapshot names it. The function on the right is that rule.
+
+<Depth level={2}>
+The usual accident is a person or a storage rule that deletes "old" files. A file from two years ago may be part of the current table. Another is to expire too much: a query that has run for three hours still reads its old list. Keep at least as much time as your longest job needs, and as far back as you want to be able to go.
+</Depth>
+
+<Depth level={3}>
+There is a third kind of file: written by a job that crashed before its commit. No snapshot ever named it, so expiry does not find it. A clean-up compares the storage with all lists. It has to leave young files alone, since they may belong to a job that is still writing and has not committed.
+</Depth>
+
+## [play] Two jobs at once
+
+You move the load and the correction, one step at a time, in any order. After each step you see what a query would report at that moment.
+
+Predict first. Then do the same steps with the other two ways of keeping a table.
+
+## [lens] How each language does it
+
+The commit is a loop with a conditional swap. In one process it is an atomic pointer or a lock. Between machines, a catalog or an object store has to do the swap.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-table-formats" />
+
+### What the format does and what you still do
+
+| Task | Who |
+|---|---|
+| Readers see complete versions only | The format |
+| Two writers do not overwrite each other | The format, which refuses the slower one |
+| Rename, add or drop a column | The format, in the metadata |
+| Merge small files | You, by a regular job |
+| Expire old snapshots | You, by a rule about age |
+| Remove files of crashed jobs | You, and only files older than any running job |
+
+When you delete a person's data, remember that old snapshots still name the old files. The rows are gone from the table and not from the disk until those snapshots have expired.
