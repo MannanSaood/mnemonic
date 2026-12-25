@@ -1,0 +1,602 @@
+---
+title: "Distributed cron, idempotency and at-most-once"
+track: reliability
+group: Critical state
+order: 20
+summary: A scheduler that dies between starting a job and recording it leaves the next one guessing. Give each run a name made from the time it was due, so that starting it a second time does nothing.
+intent: Keep scheduled jobs running when a machine dies, without missing a run or doing it twice.
+changeRequest: The scheduler failed over during the monthly billing run and 1,800 customers were charged twice. Make sure a failover never charges anybody twice.
+languages: [go, python, typescript, rust]
+glossary: [launch-ambiguity, scheduled-run-name, idempotent-operation, at-most-once-delivery, at-least-once-delivery, exactly-once-effect, catch-up-run]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [reliability/consensus-for-critical-state]
+skills: [distributed-systems, automation]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: reliability-distributed-cron-and-idempotency
+  scenarios:
+    - try: "Predict, then press Let leader B take over. Then let leader A die before the launch and do it again."
+      notice: "The log is the same both times. Starting the job again was wrong once and right once."
+    - try: "Choose Skip it and try the same two crashes."
+      notice: "Now the results swap. The first gap loses the run, the second is fine."
+    - try: "Choose Start it again, same name, and press all three cells of that row."
+      notice: "Once, once, once. The runner refuses the second start."
+    - try: "Set Name made from to Time of starting."
+      notice: "The two leaders make two different names, and customers are charged twice again."
+    - try: "Change the job to Delete old files."
+      notice: "Every result turns green. For a job that can repeat safely, none of this matters."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: opener
+      kind: client
+      before: { x: 12, y: 107, w: 100, h: 56, title: Leader, sub: starts jobs }
+      after:  { x: 12, y: 40, w: 114, h: 56, title: Leader, sub: starts the run }
+    - id: context
+      kind: context
+      before: { x: 154, y: 14, w: 394, h: 242, title: Cron service, sub: start and record }
+      after:  { x: 332, y: 107, w: 104, h: 56, title: Runner, sub: one per name }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 170, y: 107, w: 120, h: 56, title: "" }
+      after:  { x: 170, y: 107, w: 120, h: 56, title: Run name, sub: job + due time }
+    - id: log
+      kind: concrete
+      before: { x: 180, y: 176, w: 160, h: 50, title: Run log, sub: written after }
+      after:  { x: 170, y: 14, w: 120, h: 52, title: Run log, sub: last run done }
+    - id: drill
+      kind: concrete
+      before: { x: 180, y: 84, w: 160, h: 50, title: Billing run, sub: random name }
+      after:  { x: 474, y: 107, w: 74, h: 56, title: Billing, sub: runs once }
+    - id: report
+      kind: concrete
+      appears: change
+      before: { x: 370, y: 84, w: 160, h: 50, title: Second run, sub: another name }
+      after:  { x: 12, y: 174, w: 114, h: 56, title: New leader, sub: starts it again }
+  edges:
+    - { from: opener, to: log }
+    - { from: opener, to: strategy }
+    - { from: report, to: strategy }
+    - { from: strategy, to: context }
+    - { from: context, to: drill }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: scheduler.go
+      source: |
+        // scheduler.go: two replicas run, and the elected leader calls Tick every minute
+        func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
+            for _, job := range s.jobs {
+                last, err := s.store.LastRun(ctx, job.Name)
+                if err != nil {
+                    return err
+                }
+                due := job.Schedule.Next(last)
+                if due.After(now) {
+                    continue
+                }
+                name := job.Name + "-" + uuid.NewString()
+                if err := s.runner.Start(ctx, name, job.Image); err != nil {
+                    return err
+                }
+                if err := s.store.SetLastRun(ctx, job.Name, due); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+      roles: { opener: [2, 3], context: [2, 21], strategy: [12, 12], log: [16, 18], drill: [12, 15], report: [13, 15] }
+      change:
+        - { line: 13, replace: '        if err := s.store.SetLastRun(ctx, job.Name, due); err != nil {' }
+        - { line: 16, replace: '        if err := s.runner.Start(ctx, name, job.Image); err != nil {' }
+    after:
+      file: scheduler.go
+      source: |
+        // scheduler.go: the name says which run this is, so any replica can start it
+        func RunName(job Job, due time.Time) string {
+            return job.Name + "-" + due.UTC().Format("20060102-1504")
+        }
+
+        func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
+            for _, job := range s.jobs {
+                last, err := s.store.LastRun(ctx, job.Name)
+                if err != nil {
+                    return err
+                }
+                due := job.Schedule.Next(last)
+                if due.After(now) {
+                    continue
+                }
+                err = s.runner.Start(ctx, RunName(job, due), job.Image)
+                if err != nil && !errors.Is(err, ErrRunExists) { // an earlier leader started it
+                    return err
+                }
+                if err := s.store.SetLastRun(ctx, job.Name, due); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+      roles: { opener: [6, 7], context: [16, 19], strategy: [2, 4], log: [20, 22], drill: [16, 16], report: [17, 19] }
+    again:
+      file: scheduler_test.go
+      source: |
+        // scheduler_test.go: the leader dies between starting the run and recording it
+        func TestFailoverStartsTheRunOnce(t *testing.T) {
+            store := &memStore{last: at("2026-03-01 01:00")}
+            runner := &memRunner{started: map[string]bool{}}
+            jobs := []Job{{Name: "billing", Schedule: monthly{}, Image: "billing:14"}}
+
+            store.fail = errors.New("connection lost")
+            leader := &Scheduler{jobs: jobs, store: store, runner: runner}
+            if err := leader.Tick(context.Background(), at("2026-04-01 01:00")); err == nil {
+                t.Fatal("the first leader should fail before it records the run")
+            }
+
+            store.fail = nil
+            next := &Scheduler{jobs: jobs, store: store, runner: runner}
+            if err := next.Tick(context.Background(), at("2026-04-01 01:04")); err != nil {
+                t.Fatal(err)
+            }
+            if len(runner.started) != 1 || !runner.started["billing-20260401-0100"] {
+                t.Errorf("started %v, want the 01:00 run once", runner.started)
+            }
+        }
+    cost:
+      before: { text: '1,800 customers charged twice', value: 0.95 }
+      after: { text: 'second start refused · charged once', value: 0.1 }
+    lens:
+      need: 2
+      needLabel: 'A name and one check'
+      note: 'Return a sentinel error such as `ErrRunExists` from the runner and test it with `errors.Is`, so that it survives wrapping. `Format` takes the layout `20060102-1504`; call `UTC()` first, or two replicas in different zones build different names.'
+      seenIn: 'The CronJob controller in Kubernetes. It names each Job after the CronJob and the scheduled time in minutes, and treats `AlreadyExists` as a run it started before.'
+
+  python:
+    before:
+      file: scheduler.py
+      source: |
+        # scheduler.py: two replicas run, and the elected leader calls tick every minute
+        class Scheduler:
+            def __init__(self, jobs: list[Job], store: Store, runner: Runner) -> None:
+                self.jobs, self.store, self.runner = jobs, store, runner
+
+            def tick(self, now: datetime) -> None:
+                for job in self.jobs:
+                    due = job.schedule.next(self.store.last_run(job.name))
+                    if due > now:
+                        continue
+                    name = f"{job.name}-{uuid4()}"
+                    self.runner.start(name, job.image)
+                    self.store.set_last_run(job.name, due)
+      roles: { opener: [6, 7], context: [6, 13], strategy: [11, 11], log: [13, 13], drill: [11, 12], report: [12, 12] }
+      change:
+        - { line: 12, replace: '            self.store.set_last_run(job.name, due)' }
+        - { line: 13, replace: '            self.runner.start(name, job.image)' }
+    after:
+      file: scheduler.py
+      source: |
+        # scheduler.py: the name says which run this is, so any replica can start it
+        def run_name(job: Job, due: datetime) -> str:
+            return f"{job.name}-{due.astimezone(UTC):%Y%m%d-%H%M}"
+
+
+        class Scheduler:
+            def __init__(self, jobs: list[Job], store: Store, runner: Runner) -> None:
+                self.jobs, self.store, self.runner = jobs, store, runner
+
+            def tick(self, now: datetime) -> None:
+                for job in self.jobs:
+                    due = job.schedule.next(self.store.last_run(job.name))
+                    if due > now:
+                        continue
+                    try:
+                        self.runner.start(run_name(job, due), job.image)
+                    except RunExists:
+                        pass  # an earlier leader started it
+                    self.store.set_last_run(job.name, due)
+      roles: { opener: [10, 11], context: [15, 18], strategy: [2, 3], log: [19, 19], drill: [16, 16], report: [17, 18] }
+    again:
+      file: test_scheduler.py
+      source: |
+        # test_scheduler.py: the leader dies between starting the run and recording it
+        def test_failover_starts_the_run_once():
+            store, runner = MemStore(last=at("2026-03-01 01:00")), MemRunner()
+            jobs = [Job("billing", Monthly(), "billing:14")]
+
+            store.fail = ConnectionError("connection lost")
+            with pytest.raises(ConnectionError):
+                Scheduler(jobs, store, runner).tick(at("2026-04-01 01:00"))
+
+            store.fail = None
+            Scheduler(jobs, store, runner).tick(at("2026-04-01 01:04"))
+            assert runner.started == {"billing-20260401-0100"}
+    cost:
+      before: { text: '1,800 customers charged twice', value: 0.95 }
+      after: { text: 'second start refused · charged once', value: 0.1 }
+    lens:
+      need: 2
+      needLabel: 'A name and one check'
+      note: 'Catch only the one exception that means the run exists. A bare `except Exception` would also swallow a refused connection and record a run that never started. Use aware datetimes throughout: `astimezone` on a naive value assumes the local zone of the machine.'
+      seenIn: 'The official `kubernetes` client. Creating a Job whose name is taken raises `ApiException` with status 409.'
+
+  typescript:
+    before:
+      file: scheduler.ts
+      source: |
+        // scheduler.ts: two replicas run, and the elected leader calls tick every minute
+        export class Scheduler {
+          constructor(private jobs: Job[], private store: Store, private runner: Runner) {}
+
+          async tick(now: Date): Promise<void> {
+            for (const job of this.jobs) {
+              const due = job.schedule.next(await this.store.lastRun(job.name));
+              if (due > now) continue;
+              const name = `${job.name}-${randomUUID()}`;
+              await this.runner.start(name, job.image);
+              await this.store.setLastRun(job.name, due);
+            }
+          }
+        }
+      roles: { opener: [5, 6], context: [5, 13], strategy: [9, 9], log: [11, 11], drill: [9, 10], report: [10, 10] }
+      change:
+        - { line: 10, replace: '      await this.store.setLastRun(job.name, due);' }
+        - { line: 11, replace: '      await this.runner.start(name, job.image);' }
+    after:
+      file: scheduler.ts
+      source: |
+        // scheduler.ts: the name says which run this is, so any replica can start it
+        export const runName = (job: Job, due: Date): string =>
+          `${job.name}-${due.toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-")}`;
+
+        export class Scheduler {
+          constructor(private jobs: Job[], private store: Store, private runner: Runner) {}
+
+          async tick(now: Date): Promise<void> {
+            for (const job of this.jobs) {
+              const due = job.schedule.next(await this.store.lastRun(job.name));
+              if (due > now) continue;
+              try {
+                await this.runner.start(runName(job, due), job.image);
+              } catch (err) {
+                if (!(err instanceof RunExists)) throw err; // an earlier leader started it
+              }
+              await this.store.setLastRun(job.name, due);
+            }
+          }
+        }
+      roles: { opener: [8, 9], context: [12, 14], strategy: [2, 3], log: [17, 17], drill: [13, 13], report: [14, 15] }
+    again:
+      file: scheduler.test.ts
+      source: |
+        // scheduler.test.ts: the leader dies between starting the run and recording it
+        test("a failover starts the run once", async () => {
+          const store = new MemStore(new Date("2026-03-01T01:00Z"));
+          const runner = new MemRunner();
+          const jobs = [{ name: "billing", schedule: monthly, image: "billing:14" }];
+
+          store.fail = new Error("connection lost");
+          await assert.rejects(new Scheduler(jobs, store, runner).tick(new Date("2026-04-01T01:00Z")), /connection lost/);
+
+          store.fail = null;
+          await new Scheduler(jobs, store, runner).tick(new Date("2026-04-01T01:04Z"));
+          assert.deepEqual([...runner.started], ["billing-20260401-0100"]);
+        });
+    cost:
+      before: { text: '1,800 customers charged twice', value: 0.95 }
+      after: { text: 'second start refused · charged once', value: 0.1 }
+    lens:
+      need: 2
+      needLabel: 'A name and one check'
+      note: '`toISOString` is always in UTC, which is what the name needs. In a `catch`, throw everything on that is not the one expected error. A timer such as `setInterval` starts the next call even if the last one is still running, so guard `tick` against overlapping with itself.'
+      seenIn: 'BullMQ ignores a job whose `jobId` is already in the queue. Once the old job has been removed, the same id is accepted again.'
+
+  rust:
+    before:
+      file: scheduler.rs
+      source: |
+        // scheduler.rs: two replicas run, and the elected leader calls tick every minute
+        impl Scheduler<'_> {
+            pub fn tick(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
+                for job in self.jobs {
+                    let due = job.schedule.next(self.store.last_run(&job.name)?);
+                    if due > now {
+                        continue;
+                    }
+                    let name = format!("{}-{}", job.name, Uuid::new_v4());
+                    self.runner.start(&name, &job.image)?;
+                    self.store.set_last_run(&job.name, due)?;
+                }
+                Ok(())
+            }
+        }
+      roles: { opener: [3, 4], context: [3, 14], strategy: [9, 9], log: [11, 11], drill: [9, 10], report: [10, 10] }
+      change:
+        - { line: 10, replace: '            self.store.set_last_run(&job.name, due)?;' }
+        - { line: 11, replace: '            self.runner.start(&name, &job.image)?;' }
+    after:
+      file: scheduler.rs
+      source: |
+        // scheduler.rs: the name says which run this is, so any replica can start it
+        pub fn run_name(job: &Job, due: DateTime<Utc>) -> String {
+            format!("{}-{}", job.name, due.format("%Y%m%d-%H%M"))
+        }
+
+        impl Scheduler<'_> {
+            pub fn tick(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
+                for job in self.jobs {
+                    let due = job.schedule.next(self.store.last_run(&job.name)?);
+                    if due > now {
+                        continue;
+                    }
+                    match self.runner.start(&run_name(job, due), &job.image) {
+                        Ok(()) | Err(StartError::RunExists) => {} // an earlier leader started it
+                        Err(err) => return Err(err.into()),
+                    }
+                    self.store.set_last_run(&job.name, due)?;
+                }
+                Ok(())
+            }
+        }
+      roles: { opener: [7, 8], context: [13, 16], strategy: [2, 4], log: [17, 17], drill: [13, 13], report: [14, 14] }
+    again:
+      file: scheduler.rs
+      source: |
+        // scheduler.rs: the leader dies between starting the run and recording it
+        #[test]
+        fn failover_starts_the_run_once() -> anyhow::Result<()> {
+            let mut store = MemStore::new("2026-03-01T01:00:00Z".parse()?);
+            let mut runner = MemRunner::default();
+            let jobs = [Job::monthly("billing", "billing:14")];
+
+            store.fail = true;
+            let mut leader = Scheduler { jobs: &jobs, store: &mut store, runner: &mut runner };
+            assert!(leader.tick("2026-04-01T01:00:00Z".parse()?).is_err());
+
+            store.fail = false;
+            let mut next = Scheduler { jobs: &jobs, store: &mut store, runner: &mut runner };
+            next.tick("2026-04-01T01:04:00Z".parse()?)?;
+            assert_eq!(runner.started, ["billing-20260401-0100"]);
+            Ok(())
+        }
+    cost:
+      before: { text: '1,800 customers charged twice', value: 0.95 }
+      after: { text: 'second start refused · charged once', value: 0.1 }
+    lens:
+      need: 2
+      needLabel: 'A name and one check'
+      note: 'Give the runner its own error enum, so that `RunExists` is a case the caller has to look at. With a plain `anyhow::Error` you would have to downcast to find it. `DateTime<Utc>` keeps the zone in the type, and a local time cannot slip into the name.'
+      seenIn: 'The `kube` crate. Creating a Job whose name is taken returns `kube::Error::Api` with code 409.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The leader sees that the last recorded billing run was 1 March, so the run of 1 April 01:00 is due.
+    nodes: [opener, log]
+    edges: [opener>log]
+    role: opener
+  - text: It builds the run's name from the job and the due time, `billing-20260401-0100`, and asks the runner to start it. The runner has no such run and starts one.
+    nodes: [opener, strategy, context, drill]
+    edges: [opener>strategy, strategy>context, context>drill]
+    role: strategy
+  - text: The leader's machine dies before it can record the run. The log still says that the last run was 1 March.
+    nodes: [opener, log]
+    edges: [opener>log]
+    role: log
+  - text: Four minutes later a new leader reads that log. For it the run is still due. It arrives at the same name and asks the runner again.
+    nodes: [report, strategy, context]
+    edges: [report>strategy, strategy>context]
+    role: report
+  - text: The runner already has that name and refuses. The new leader takes this as success and records the run. Billing ran once.
+    nodes: [report, context, drill]
+    edges: [context>drill]
+    role: context
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: What does it mean that a job is idempotent?
+    options:
+      - text: Running it twice leaves the same result as running it once.
+        correct: true
+        why: Right. Deleting files older than 30 days is an example. Charging a card is not, unless something recognises the repeat.
+      - text: The scheduler guarantees that it runs exactly once.
+        why: Idempotent describes the job itself. It is what lets you live with a scheduler that sometimes starts it twice.
+      - text: It can run at the same time on several machines.
+        why: That is a separate question. A job may be safe to repeat afterwards and still go wrong when two copies overlap.
+  engineer:
+    question: To stop double billing, the team records the run first and starts it afterwards. What have they gained?
+    options:
+      - text: They traded double runs for missed ones. A crash between the two steps now loses the run.
+        correct: true
+        why: Right. The gap is still there and only the damage has changed. A run name the runner checks closes it for both cases.
+      - text: The problem is solved, because the record is written in time.
+        why: The record now claims a run that may never have started. The next leader reads it and leaves that month out.
+      - text: Nothing, billing can still run twice after a crash.
+        why: After a crash the next leader sees the record and does not start the run. Double runs from this gap are gone, and missed runs have taken their place.
+  deep:
+    question: The runner deletes finished runs after one hour. A leader dies right after starting a run that takes ten minutes, and the new leader takes over two hours later. What happens?
+    options:
+      - text: The name is free again, so the run starts a second time.
+        correct: true
+        why: Right. A name protects you only for as long as somebody remembers it. Keep finished runs longer than your longest failover, or keep the record in the job's own database.
+      - text: The runner refuses, because names are unique.
+        why: They are unique among the runs it still has. The finished run was deleted an hour before the new leader asked.
+      - text: The new leader skips it, because more than an hour has passed.
+        why: Only if you gave the job a start deadline. In this code a run stays due until it is recorded.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Leader
+      example: one of two or three scheduler replicas
+      job: Works out which runs are due and asks for them to be started. The other replicas wait to take over.
+    - role: Run log
+      example: last run per job, in a consensus store or a database
+      job: Tells the next leader where to continue. It can be one step behind the truth.
+    - role: Run name
+      example: billing-20260401-0100
+      job: Identifies one run, so that every replica means the same thing when it asks for it.
+    - role: Runner
+      example: the Kubernetes API, a queue that rejects known ids
+      job: Refuses a name it already has. This check has to happen in one place.
+    - role: The job
+      example: creates one invoice per customer and month
+      job: Is safe to run again, because the runner may restart it halfway through.
+  useWhen:
+    - A scheduled job matters enough that one dead machine must not stop it.
+    - A second run would cost money or reach customers.
+    - More than one process may start the same job, for example after a failover or by hand.
+  avoidWhen:
+    - A missed or repeated run does no harm. Then one crontab on one machine may be enough, with an alert when the job has not run.
+    - Work arrives as events and not at fixed times. A queue with idempotent consumers fits better.
+  tradeoffs:
+    - Two or more scheduler replicas need an election and a store that survives a machine. Managed schedulers already have both.
+    - Names protect only as long as the runner remembers them. Longer memory costs storage.
+    - After a long outage many runs are due at once. Decide per job whether to run them all, only the latest, or none.
+  lookalikes:
+    - name: Fencing token
+      how: Stops an old leader from writing after a new one took over. A run name makes it harmless when both ask for the same run.
+    - name: Idempotency key
+      how: The same idea for one request between a client and a server. The run name is the key of a scheduled run.
+    - name: Lock around the job
+      how: Keeps two copies from running at the same moment. It does nothing against a second run ten minutes later.
+---
+
+## [concept] Distributed cron, idempotency and at-most-once
+
+**When a scheduler dies between starting a job and writing that down, its successor cannot know whether the job ran. Give every run a name made from the time it was due, and starting it again does no harm.**
+
+A crontab on one machine stops when that machine does. So you run two schedulers and let one take over from the other. The hard part of the takeover is the job that was being started at that moment. Start it again and it may run twice. Leave it and it may not run at all.
+
+<Depth level={2}>
+Starting again when in doubt is called <Term id="at-least-once-delivery">at least once</Term>, and leaving it is <Term id="at-most-once-delivery">at most once</Term>. No order of the two steps gives you exactly once. What you can get is an <Term id="exactly-once-effect">exactly-once effect</Term>: the start may be repeated, and something recognises the repeat.
+</Depth>
+
+<Depth level={3}>
+The doubt has a simple cause. The runner and the log are two systems, and a crash can always fall between two writes to two systems. If the job were a row in the same database as the log, one transaction would cover both. That is a good design for small jobs. For work that runs elsewhere, the name takes the place of the transaction.
+</Depth>
+
+## [problem] A scheduler with a spare
+
+The billing job creates invoices and charges cards on the first of each month. It used to run from a crontab. When that machine failed one night, billing was a day late. Now two replicas of a small scheduler run, a leader is elected, and the last run of each job is kept in a database.
+
+<Depth level={2}>
+The code looks careful. It records a run only after the start succeeded, so a failed start is tried again a minute later. Each start gets a random name, so names never clash. Both choices are fine until the leader dies between the two lines.
+</Depth>
+
+<Depth level={3}>
+A crash is only one way into this gap. The start may also time out after the runner has accepted it. The leader then sees an error, records nothing, and starts the job again at the next tick. No machine has to fail for that. See [reliable links and idempotency](/distributed-systems/reliable-links-and-idempotency/) for the same doubt between any client and server.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the scheduler failed over during the monthly billing run and 1,800 customers were charged twice. Make sure a failover never charges anybody twice.
+
+The marked lines swap the two steps. The run is recorded first and started afterwards. No failover can bill twice now. But a crash between the lines leaves a record of a run that never started. The next leader reads it, moves on, and nobody is billed in April.
+
+<Depth level={2}>
+If you have to choose, ask which mistake is easier to repair. The SRE book prefers a skipped run for that reason. You can start a missed billing run by hand. You cannot easily take back a second charge or an e-mail to every customer. But a skipped run is silent, so you need an alert that says when a job last succeeded.
+</Depth>
+
+<Depth level={3}>
+Google's cron, as that chapter describes it, writes to the log twice: before the launch and after it. An entry without its partner marks a launch in doubt. This tells the next leader exactly which runs to look at, and it does not say what happened to them. For that it must either be safe to repeat the launch, or be possible to look it up by name.
+</Depth>
+
+## [morph] Name the run after the time it was due
+
+Drag the slider. The random name is gone. The new one is made from the job and its due time, and every replica that looks at the same run arrives at the same name. If the runner says that the name exists, an earlier leader got that far, and the scheduler treats it as success.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Look at what goes into the <Term id="scheduled-run-name">run name</Term>. The due time comes from the schedule and the last recorded run, which the new leader reads as well. The current time would be different after four minutes, and so would the name. Use UTC, because the hour that clocks repeat in autumn would otherwise give two runs one name.
+</Depth>
+
+<Depth level={3}>
+The runner must check and create in one step. Looking first and starting afterwards leaves room for a second leader in between. In Kubernetes the API server does this for you: creating an object whose name exists in the namespace fails with a conflict. The CronJob controller relies on it. It names a Job after the CronJob and the scheduled time in minutes, and when that Job already exists it counts it as the run it meant to create.
+</Depth>
+
+## [walk] Follow a failover
+
+One billing run and two leaders. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Suppose the first leader did not die and was only paused, and wakes up while the second one is working. Both ask for the same name and the runner accepts one of them, so this step is safe. Other things a leader does may not be. [Leader election and fencing](/distributed-systems/leader-election-and-fencing/) shows how to stop an old leader in general.
+</Depth>
+
+## [again] The same failover again
+
+The next time the leader dies during billing, the new one asks for a run that exists, gets refused, and records it. Nobody is charged twice and no month is left out. The test plays this failover, so it stays that way.
+
+<Depth level={2}>
+The job itself still needs care. The runner may restart it on another machine after half the customers have been charged. So billing creates each invoice under a key of customer and month, which the database keeps unique, and sends that key along to the payment provider. Then a restart continues where the first try stopped.
+</Depth>
+
+<Depth level={3}>
+Payment providers forget keys too. Stripe's version 1 API, for example, may remove an idempotency key once it is 24 hours old. A repair run three days later is a new charge to them. The invoice row in your own database has no such limit, so check it before you call.
+</Depth>
+
+## [play] Let the leader die
+
+One run, due at 01:00. Choose the moment at which the leader dies and what the next one does when it is unsure. Then compare what it can read with what really happened.
+
+## [lens] How each language does it
+
+The idea is one line in every language. The differences lie in how you recognise the one error that means the run exists, and in how easily a local time slips into the name.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Record the run only after a start that succeeded or was refused for this one reason. Every other error means that you do not know yet, and the next tick should try again.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-distributed-cron-and-idempotency" />
+
+### Settings of a Kubernetes CronJob
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: billing
+spec:
+  schedule: "17 1 1 * *"          # 01:17, away from everybody else's 01:00
+  timeZone: "Etc/UTC"             # no hour is skipped or repeated
+  concurrencyPolicy: Forbid       # do not start while the last run is still going
+  startingDeadlineSeconds: 21600  # up to six hours late is fine, later is not
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: billing
+              image: registry.example.com/billing:14
+```
+
+The Kubernetes documentation says that a Job is created about once per scheduled time, that two or none are possible, and that your jobs should therefore be idempotent.
+
+| Question for each job | Billing | Clean-up |
+|---|---|---|
+| What does a second run do? | Charges again, unless it finds the invoice | Nothing |
+| What does a missed run do? | Money comes late | The disk fills a little |
+| How late may it start? | Hours | Skip it and wait for the next |
+| Who notices when it did not run? | An alert on the last success | The disk alert |
+
+Two more things go wrong in large installations. Many jobs set to midnight all start at midnight, so spread them over the hour. And jobs set to a local time between 01:00 and 03:00 can be skipped or repeated when the clocks change. Schedulers differ in what they do then, so use UTC or check yours.
