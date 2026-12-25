@@ -1,0 +1,612 @@
+---
+title: Counters under contention
+track: concurrency
+group: Synchronisation
+order: 21
+summary: A counter that every core adds to is one cache line that travels from core to core, so more cores can make it slower. Give each core or thread its own slot and add the slots up when somebody asks. The total is then a little out of date.
+intent: Recognise a counter that holds back every core, replace it with a slot per core or thread, and know which uses can live with a total that is slightly late.
+changeRequest: The price service moves from an 8-core to a 64-core machine. The cache now answers fewer lookups per second than before.
+languages: [go, python, typescript, rust]
+glossary: [sharded-counter, true-sharing, cache-line, false-sharing, atomic-operation, lock-contention]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/amdahl-and-scaling, computer-architecture/multicore-coherence-and-memory-models]
+skills: [performance, concurrency, lock-free]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-contention-and-counters
+  scenarios:
+    - try: "Predict, then run one core, and eight cores on one counter."
+      notice: "Eight cores count 20 million a second together, and one core alone counted 40 million. Nearly all of their time is spent waiting for the counter's line."
+    - try: "Give each core a slot of its own and run 8 and 32 cores."
+      notice: "The count grows with the cores. No core ever waits, because its line stays with it."
+    - try: "With 32 cores and a slot per core, press Ask for the total."
+      notice: "The reader visits 32 slots while the cores go on counting. The answer lies between the count when you asked and the count when it arrived."
+    - try: "Go back to one counter and set the work between two counts to 2 µs."
+      notice: "32 cores count as much as they do with own slots. A shared counter hurts only when it is touched very often."
+
+# ---------------------------------------------------------------- diagram
+# before: every core adds to one number. after: a slot per core, and a total that is added up on request.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: c1
+      kind: client
+      before: { x: 12, y: 36, w: 120, h: 52, title: core 1, sub: answers lookups }
+      after:  { x: 12, y: 36, w: 120, h: 52, title: core 1, sub: answers lookups }
+    - id: c2
+      kind: client
+      before: { x: 12, y: 182, w: 120, h: 52, title: core 2, sub: answers lookups }
+      after:  { x: 12, y: 182, w: 120, h: 52, title: core 2, sub: answers lookups }
+    - id: counter
+      kind: context
+      before: { x: 226, y: 26, w: 322, h: 218, title: hits, sub: "one number, one cache line" }
+      after:  { x: 204, y: 18, w: 160, h: 234, title: slots, sub: one line each }
+    - id: s1
+      kind: concrete
+      appears: after
+      before: { x: 220, y: 36, w: 128, h: 56, title: "" }
+      after:  { x: 220, y: 60, w: 128, h: 56, title: slot 1, sub: stays with core 1 }
+    - id: s2
+      kind: concrete
+      appears: after
+      before: { x: 220, y: 182, w: 128, h: 56, title: "" }
+      after:  { x: 220, y: 180, w: 128, h: 56, title: slot 2, sub: stays with core 2 }
+    - id: total
+      kind: strategy
+      appears: after
+      before: { x: 428, y: 109, w: 120, h: 52, title: "" }
+      after:  { x: 432, y: 122, w: 116, h: 52, title: total, sub: added on request }
+  edges:
+    - { from: c1, to: s1 }
+    - { from: c2, to: s2 }
+    - { from: s1, to: total }
+    - { from: s2, to: total }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: cache.go
+      source: |
+        // cache.go
+        type Cache struct {
+            prices atomic.Pointer[map[string]int64] // replaced as a whole, never changed
+            hits   atomic.Int64                     // for the metrics page
+        }
+
+        // Get is called several times for every request.
+        func (c *Cache) Get(sku string) (int64, bool) {
+            cents, ok := (*c.prices.Load())[sku]
+            if ok {
+                c.hits.Add(1)
+            }
+            return cents, ok
+        }
+
+        func (c *Cache) Hits() int64 { return c.hits.Load() }
+      roles: { c1: [7, 14], c2: [7, 14], counter: [4, 4] }
+      change:
+        - { line: 4, replace: "    hits   atomic.Int64                     // one line, wanted by 64 cores" }
+        - { line: 11, replace: "        c.hits.Add(1) // fetches the line from whichever core had it last" }
+    after:
+      file: counter.go
+      source: |
+        // counter.go
+        type slot struct {
+            n atomic.Int64
+            _ [120]byte // fills 128 bytes, so no other slot is in this line
+        }
+
+        // Counter spreads its count over slots. Add is cheap, Sum visits all of them.
+        type Counter struct {
+            slots [64]slot
+            next  atomic.Uint32
+            pool  sync.Pool // of *uint32; hands a core the slot number it used last
+        }
+
+        func (c *Counter) Add(n int64) {
+            i, ok := c.pool.Get().(*uint32)
+            if !ok { // nothing here yet: take the next slot number
+                i = new(uint32)
+                *i = c.next.Add(1) % uint32(len(c.slots))
+            }
+            c.slots[*i].n.Add(n)
+            c.pool.Put(i)
+        }
+
+        // Sum may miss adds that happen while it runs.
+        func (c *Counter) Sum() int64 {
+            var total int64
+            for i := range c.slots {
+                total += c.slots[i].n.Load()
+            }
+            return total
+        }
+      roles: { c1: [14, 22], c2: [14, 22], counter: [7, 12], s1: [2, 5], s2: [2, 5], total: [24, 31], pick: [15, 19], add: [20, 21], sum: [25, 31] }
+    again:
+      file: count in batches
+      source: |
+        // GetAll prices a whole basket. It counts in a local variable and adds once.
+        func (c *Cache) GetAll(skus []string) []int64 {
+            prices, out, hits := *c.prices.Load(), make([]int64, len(skus)), int64(0)
+            for i, sku := range skus {
+                if cents, ok := prices[sku]; ok {
+                    out[i] = cents
+                    hits++
+                }
+            }
+            c.hits.Add(hits) // one add for the basket
+            return out
+        }
+    cost:
+      before: { text: "64 cores, one of them adds at a time", value: 0.92 }
+      after: { text: "each core adds in its own line", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'Go does not tell you which core you are on. `sync.Pool` keeps a list per processor, so it tends to give a slot number back to the core that used it. If your work runs in a fixed set of workers, a slot per worker is simpler. For most counters one `atomic.Int64` is fine.'
+      seenIn: 'The `xsync` package has a `Counter` built this way. The Go runtime keeps some of its own memory statistics per processor and adds them up when they are read.'
+
+  python:
+    before:
+      file: cache.py
+      source: |
+        # cache.py
+        class Cache:
+            def __init__(self, prices: dict[str, int]) -> None:
+                self._prices = prices  # replaced as a whole, never changed
+                self._lock = threading.Lock()
+                self._hits = 0  # for the metrics page
+
+            def get(self, sku: str) -> int | None:
+                """Called several times for every request."""
+                cents = self._prices.get(sku)
+                if cents is not None:
+                    with self._lock:
+                        self._hits += 1
+                return cents
+
+            def hits(self) -> int:
+                with self._lock:
+                    return self._hits
+      roles: { c1: [8, 14], c2: [8, 14], counter: [5, 6] }
+      change:
+        - { line: 5, replace: "        self._lock = threading.Lock()  # one lock, wanted by every thread" }
+        - { line: 12, replace: "                with self._lock:  # stand in line to add 1" }
+    after:
+      file: counter.py
+      source: |
+        # counter.py
+        class Slot:
+            def __init__(self) -> None:
+                self.n = 0
+
+        class Counter:
+            """Each thread adds to a slot of its own. sum() visits all of them."""
+            def __init__(self) -> None:
+                self._mine = threading.local()
+                self._slots: list[Slot] = []
+                self._lock = threading.Lock()  # only for a thread's first add, and for sum()
+
+            def add(self, n: int = 1) -> None:
+                try:
+                    slot = self._mine.slot
+                except AttributeError:  # this thread's first add
+                    slot = self._mine.slot = Slot()
+                    with self._lock:
+                        self._slots.append(slot)
+                slot.n += n  # no other thread writes here, so no lock
+
+            def sum(self) -> int:
+                """May miss adds that happen while it runs."""
+                with self._lock:
+                    return sum(s.n for s in self._slots)
+      roles: { c1: [13, 20], c2: [13, 20], counter: [6, 11], s1: [2, 4], s2: [2, 4], total: [22, 25], pick: [14, 19], add: [20, 20], sum: [22, 25] }
+    again:
+      file: count in batches
+      source: |
+        # Prices a whole basket. It counts in a local variable and adds once.
+        def get_all(self, skus: list[str]) -> list[int | None]:
+            cents = [self._prices.get(sku) for sku in skus]
+            self._hits.add(sum(c is not None for c in cents))  # one add for the basket
+            return cents
+    cost:
+      before: { text: "every thread stands in line to add 1", value: 0.92 }
+      after: { text: "each thread adds in its own slot", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'On the default build only one thread runs Python code at a time, so the cache line is not your problem. What you save is the lock. `self._hits += 1` without one is a read, an add and a write, and can lose counts. On the free-threaded build a slot per thread also helps the cores. Slots of finished threads stay in the list, which is right for a total and wrong if you start threads without end.'
+      seenIn: 'With several worker processes, each process counts alone and the numbers are added when metrics are read. The Prometheus client for Python has such a multiprocess mode.'
+
+  typescript:
+    before:
+      file: hits.ts
+      source: |
+        // hits.ts: worker_threads answer lookups, the main thread shows the count
+        export class Hits {
+          private readonly n: BigInt64Array;
+
+          /** The main thread creates `shared`, 8 bytes, and passes it to every worker. */
+          constructor(shared: SharedArrayBuffer) {
+            this.n = new BigInt64Array(shared);
+          }
+
+          add(n: number): void {
+            Atomics.add(this.n, 0, BigInt(n));
+          }
+
+          total(): bigint {
+            return Atomics.load(this.n, 0);
+          }
+        }
+
+        /** Called several times for every request. */
+        export function get(prices: ReadonlyMap<string, number>, sku: string, hits: Hits) {
+          const cents = prices.get(sku);
+          if (cents !== undefined) hits.add(1);
+          return cents;
+        }
+      roles: { c1: [19, 24], c2: [19, 24], counter: [2, 8] }
+      change:
+        - { line: 7, replace: "    this.n = new BigInt64Array(shared); // one line, wanted by every worker" }
+        - { line: 11, replace: "    Atomics.add(this.n, 0, BigInt(n)); // fetches the line from another core" }
+    after:
+      file: hits.ts
+      source: |
+        // hits.ts: worker_threads answer lookups, the main thread shows the count
+        const STRIDE = 16; // 16 numbers of 8 bytes, so the slots are 128 bytes apart
+
+        export class Hits {
+          private readonly n: BigInt64Array;
+
+          static bytes(workers: number): number {
+            return workers * STRIDE * 8;
+          }
+
+          /** Each worker passes its own index, from 0 up. The main thread only reads. */
+          constructor(shared: SharedArrayBuffer, private readonly index = 0) {
+            this.n = new BigInt64Array(shared);
+          }
+
+          add(n: number): void {
+            Atomics.add(this.n, this.index * STRIDE, BigInt(n));
+          }
+
+          /** May miss adds that happen while it runs. */
+          total(): bigint {
+            let sum = 0n;
+            for (let i = 0; i < this.n.length; i += STRIDE) sum += Atomics.load(this.n, i);
+            return sum;
+          }
+        }
+      roles: { c1: [16, 18], c2: [16, 18], counter: [4, 14], s1: [2, 2], s2: [2, 2], total: [20, 25], pick: [11, 14], add: [16, 18], sum: [20, 25] }
+    again:
+      file: count in batches
+      source: |
+        // Prices a whole basket. It counts in a local variable and adds once.
+        export function getAll(prices: ReadonlyMap<string, number>, skus: string[], hits: Hits) {
+          const cents = skus.map((sku) => prices.get(sku));
+          hits.add(cents.filter((c) => c !== undefined).length); // one add for the basket
+          return cents;
+        }
+    cost:
+      before: { text: "every worker fetches the same line to add 1", value: 0.92 }
+      after: { text: "each worker adds in its own line", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'One Node.js process with one thread counts in a plain variable. The question comes up with `worker_threads` and shared memory. Even there, it is often simpler to let each worker count in a variable and send the number to the main thread once a second.'
+      seenIn: '`Atomics.add` on a `SharedArrayBuffer`. With the `cluster` module, each process counts alone, and somebody has to add the numbers up.'
+
+  rust:
+    before:
+      file: cache.rs
+      source: |
+        // cache.rs
+        pub struct Cache {
+            prices: HashMap<String, i64>, // never changed after it is built
+            hits: AtomicU64,              // for the metrics page
+        }
+
+        impl Cache {
+            /// Called several times for every request.
+            pub fn get(&self, sku: &str) -> Option<i64> {
+                let cents = self.prices.get(sku).copied();
+                if cents.is_some() {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                cents
+            }
+
+            pub fn hits(&self) -> u64 {
+                self.hits.load(Ordering::Relaxed)
+            }
+        }
+      roles: { c1: [8, 15], c2: [8, 15], counter: [4, 4] }
+      change:
+        - { line: 4, replace: "    hits: AtomicU64,              // one line, wanted by 64 cores" }
+        - { line: 12, replace: "            self.hits.fetch_add(1, Ordering::Relaxed); // fetches the line from another core" }
+    after:
+      file: counter.rs
+      source: |
+        // counter.rs
+        #[derive(Default)]
+        #[repr(align(128))] // no other slot is in this line
+        struct Slot(AtomicU64);
+
+        /// Spreads its count over slots. `add` is cheap, `sum` visits all of them.
+        pub struct Counter {
+            slots: [Slot; 64],
+        }
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed); // a number per thread
+        }
+
+        impl Counter {
+            pub fn new() -> Self {
+                Self { slots: std::array::from_fn(|_| Slot::default()) }
+            }
+
+            pub fn add(&self, n: u64) {
+                let i = MINE.with(|mine| *mine) % self.slots.len();
+                self.slots[i].0.fetch_add(n, Ordering::Relaxed);
+            }
+
+            /// May miss adds that happen while it runs.
+            pub fn sum(&self) -> u64 {
+                self.slots.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+            }
+        }
+      roles: { c1: [21, 24], c2: [21, 24], counter: [6, 9], s1: [2, 4], s2: [2, 4], total: [26, 29], pick: [11, 14], add: [22, 23], sum: [26, 29] }
+    again:
+      file: count in batches
+      source: |
+        /// Prices a whole basket. It counts in a local variable and adds once.
+        pub fn get_all(&self, skus: &[&str]) -> Vec<Option<i64>> {
+            let cents: Vec<_> = skus.iter().map(|sku| self.prices.get(*sku).copied()).collect();
+            let found = cents.iter().flatten().count();
+            self.hits.add(found as u64); // one add for the basket
+            cents
+        }
+    cost:
+      before: { text: "64 cores, one of them adds at a time", value: 0.92 }
+      after: { text: "each thread adds in its own line", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: '`Ordering::Relaxed` is right for a plain count, and it does not make the shared line cheaper on x86, where the add is the same instruction. A thread-local number picks the slot. Two threads may share one when there are more than 64, which costs time and never a count.'
+      seenIn: '`crossbeam_utils::CachePadded` pads a value to a line of its own. With scoped threads you can return each count from its thread and add them at `join`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text:
+      go: Core 1 answers a lookup and wants to count it. The pool gives it the slot number that it used last time.
+      python: Thread 1 answers a lookup and wants to count it. It finds its slot in its thread-local storage. Only its first add has to create one.
+      typescript: Worker 1 answers a lookup and wants to count it. Its place was fixed when it started.
+      rust: Thread 1 answers a lookup and wants to count it. Its slot number is in thread-local storage.
+    nodes: [c1, s1]
+    edges: [c1>s1]
+    role: pick
+  - text:
+      go: It adds to slot 1. Nobody else has touched that line, so it is still in the core's own cache.
+      python: It adds to its slot. No other thread writes there, so it needs no lock.
+      typescript: It adds to its slot. Nobody else has touched that line, so it is still in the core's own cache.
+      rust: It adds to its slot. Nobody else has touched that line, so it is still in the core's own cache.
+    nodes: [c1, s1]
+    edges: [c1>s1]
+    role: add
+  - text: Core 2 does the same with slot 2 at the same time. Neither waits for the other, and the two adds together take as long as one.
+    nodes: [c2, s2]
+    edges: [c2>s2]
+    role: add
+  - text: The metrics page asks for the total. The reader visits the slots one after the other and adds them up.
+    nodes: [s1, s2, total]
+    edges: [s1>total, s2>total]
+    role: sum
+  - text: While the reader is at slot 2, core 1 counts again in slot 1. The total misses that one. The next total has it, so nothing is lost.
+    nodes: [c1, s1, total]
+    edges: [c1>s1, s2>total]
+    role: sum
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: 64 cores add to one atomic counter millions of times a second. Why does it not get faster with more cores?
+    options:
+      - text: Only one core at a time can have the counter's cache line to write to it, so the adds happen one after the other.
+        correct: true
+        why: Right. Each core first has to get the line from the one that had it last, and that takes longer than the add itself.
+      - text: An atomic add makes the operating system switch threads.
+        why: It is one instruction and involves no system call. The time goes into moving the line.
+      - text: The counter overflows and has to be corrected.
+        why: A 64-bit counter does not overflow in practice, and an atomic add loses nothing.
+  engineer:
+    question: Which of these should not use a counter that is spread over slots?
+    options:
+      - text: A check that stops a customer after exactly 1,000 calls.
+        correct: true
+        why: Right. The total can be late, so several calls can pass the check at once. It needs one place that counts and decides in a single step.
+      - text: The number of cache hits on a dashboard.
+        why: This is the best use. It is written very often, read rarely, and a late number does no harm.
+      - text: The number of bytes sent, for a graph drawn every 15 seconds.
+        why: That works well. What one total misses is in the next one.
+  deep:
+    question: "Open connections are counted in slots: +1 when one opens, −1 when it closes, on whichever core that happens. The total sometimes shows −1. How?"
+    options:
+      - text: "The reader passed a slot before the +1 arrived there, and then read the slot that already had the −1."
+        correct: true
+        why: Right. The reader sees each slot at another moment, so it can see the closing without the opening. With counts that only go up, the total stays between two true values.
+      - text: Two cores subtracted at once and one update was lost.
+        why: The adds are atomic, so none is lost. Once everything is quiet, the total is right.
+      - text: The slots are in one cache line.
+        why: That makes the adds slow and leaves the numbers right.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Slot
+      example: { go: "slot, padded to 128 bytes", python: "Slot, one per thread", typescript: "every 16th number", rust: "Slot, align(128)" }
+      job: Holds the part of the count that one core or thread has added.
+    - role: Picker
+      example: { go: "a number from sync.Pool", python: "threading.local", typescript: "the worker's index", rust: "thread_local!" }
+      job: Leads a core or thread to the same slot each time.
+    - role: Total
+      example: { go: Sum, python: sum, typescript: total, rust: sum }
+      job: Visits all slots and adds them up, while the counting goes on.
+  useWhen:
+    - Many cores add very often, and a profile shows time at that add.
+    - The total is read rarely, for a graph, a log line or an alert.
+  avoidWhen:
+    - The counter is touched a few thousand times a second. One atomic is simpler and just as fast.
+    - Each add needs the new value, for example to hand out numbers. Give each thread a range of numbers instead.
+    - A limit depends on the exact count.
+  tradeoffs:
+    - Adds no longer wait and reads get expensive, since a read visits every slot. Finding the slot has a cost, so with few cores one atomic can be faster.
+    - Each counter takes 128 bytes per slot. With 64 slots that is 8 KB, which adds up over thousands of counters.
+    - The total is late by what was added during the read. It is exact when nobody adds.
+  lookalikes:
+    - name: False sharing
+      how: Cores use different variables that happen to be in one line. Padding cures that. Here they use the same variable, and padding alone does nothing.
+    - name: Sampling
+      how: Counts one event in a hundred and multiplies. Cheaper still, and the number is an estimate.
+    - name: CRDT counter
+      how: The same idea between machines. Each replica adds to its own number, and the sum is the value.
+---
+
+## [concept] One number, one line
+
+**A counter that every core adds to lives in one cache line, and only one core at a time may write to a line. So the line travels from core to core, and the adds happen one after the other. More cores make the queue longer and the work no faster.**
+
+The way out is to stop sharing. Give each core or thread a slot of its own, and add the slots up when somebody asks for the total. This is a <Term id="sharded-counter">sharded counter</Term>.
+
+<Depth level={2}>
+You pay for it at the read. The total takes a visit to every slot, and while the reader walks, the cores go on counting. So the answer is a little out of date. For a graph that is fine. For a limit it is not.
+</Depth>
+
+<Depth level={3}>
+The lesson on [multicore and coherence](/computer-architecture/multicore-coherence-and-memory-models/) explains how a line moves and what happens when two different counters sit in one line. That case is <Term id="false-sharing">false sharing</Term>, and padding cures it. Here all cores want the same number, which is <Term id="true-sharing">true sharing</Term>. No layout helps. The cores have to need it less often.
+</Depth>
+
+## [problem] Counting cache hits
+
+A price service keeps its prices in memory. A lookup takes some tens of nanoseconds, and a request makes many of them. Somebody added a hit counter for the metrics page.
+
+<Lang only="go">The counter is an `atomic.Int64`. It loses nothing and needs no lock.</Lang>
+<Lang only="python">The counter has a lock, because `+=` on an attribute is not one step.</Lang>
+<Lang only="typescript">The counter is in shared memory, and `Atomics.add` keeps it right when several workers count.</Lang>
+<Lang only="rust">The counter is an `AtomicU64` with relaxed ordering, the cheapest kind there is.</Lang>
+In a test with one thread it costs next to nothing.
+
+<Depth level={2}>
+The author checked two things, that no count is lost and that the add is fast. Both are true. The second was measured with one core, and there the line never has to move.
+</Depth>
+
+<Depth level={3}>
+The prices themselves are no problem. All cores only read them, so every core can keep a copy of those lines. The counter is the only thing in this code that all cores write.
+</Depth>
+
+## [pain] A bigger machine that does less
+
+**What happened:** the service moved to a machine with 64 cores. The cache answers fewer lookups per second than before, although every core is busy.
+
+The marked lines are the reason. Each lookup ends with an add to the same line. To write to it, a core has to get the line from the core that had it last, and that takes longer than the lookup did.
+
+<Depth level={2}>
+Work it out with round numbers. A lookup takes 20 ns, an add on a line you already have takes 5 ns, and fetching the line from another core takes 50 ns. One core counts one lookup every 25 ns, which is 40 million a second. With two cores or more, the line serves one add every 50 ns. That is 20 million a second, for all cores together.
+
+The CPU looks fully busy the whole time. A core that waits for a cache line counts as running, so only a profile shows it, as a lot of time on one cheap-looking line.
+</Depth>
+
+<Depth level={3}>
+We measured a bare add in Go on one 4-core laptop with 8 hardware threads. One thread did about 63 million adds a second, four threads 48 million together, and eight threads 40 million together. These are one laptop's numbers, taken while other programs ran. In larger machines the cores are further apart, above all when they sit on different sockets, so fetching takes longer.
+
+A lock would not help. It is itself a line that all cores write, and then there is the counter as well.
+</Depth>
+
+## [morph] A slot for each core
+
+Drag the slider. The one number becomes a row of slots, each in a line of its own. A core adds to its slot. The total exists only when somebody asks.
+
+<Lang only="go">Go hides which core a goroutine runs on. `sync.Pool` keeps its items per processor, so a goroutine usually gets the slot number that was last used on the same core. If it gets another one, the count is still right. The pool costs something too. On our laptop, one thread added four times slower this way than on a plain atomic. With eight threads the slots were ahead, 68 million adds a second against 40.</Lang>
+<Lang only="python">Each thread has a slot in its thread-local storage. It is the only one that writes there, so `+=` is safe without a lock.</Lang>
+<Lang only="typescript">The main thread gives each worker a number, and the worker's slot follows from it. The slots are 128 bytes apart.</Lang>
+<Lang only="rust">Each thread takes a number on its first add and keeps it. The number picks the slot. The slots are 128 bytes apart.</Lang>
+
+<Depth level={2}>
+How late is the total? For a count that only goes up, there is a simple bound: it lies between the true count when the reader started and the true count when it finished. Nothing is lost, because what this total misses is in the next one.
+
+That bound needs a count that only goes up. If you also subtract, the reader can see the −1 in one slot and miss the +1 in another, and report a value that was never true. Keep two counters then, one for opened and one for closed, and subtract the totals.
+</Depth>
+
+<Depth level={3}>
+Must the slot be fixed? If each add picks a slot at random, two cores rarely want the same line at the same moment, so there is no queue. But the line was probably last used by another core, so most adds still fetch it. That caps the cost and does not remove it. A slot that stays with its core removes it.
+
+You can also start with one counter and split only when an add runs into another one. Java's `LongAdder` does that. Its documentation recommends it for statistics that many threads update, and says that its sum is no atomic snapshot.
+</Depth>
+
+## [walk] Follow three counts and a total
+
+Two cores count and the metrics page asks. Step through what each of them touches.
+
+<Depth level={3}>
+The read disturbs the cores a little. To read a slot, the reader takes a copy of its line, and the owner's next add has to claim the line again. Once every few seconds that does not matter. Reading the total on every request would bring the old problem back.
+</Depth>
+
+## [again] The big machine, again
+
+The same lookups on 64 cores. Each core keeps its line, so an add costs the same however many cores there are.
+
+The added code goes one step further. A loop counts in a local variable and adds once at the end. That needs no slots at all when the batches are large enough.
+
+<Depth level={2}>
+Try the batch first. Fifty lookups with one add touch the shared line fifty times less often. It is the smaller change, and often it is all you need.
+
+And look at where else all cores write the same thing: a reference count on a shared object, a "last used" time on a popular cache entry, the head of a queue, a random number generator behind a lock. The cure is the same each time. Give each core its own, or write less often.
+</Depth>
+
+<Depth level={3}>
+The two ideas combine well. Let each core count in its slot, and move the slot's content to one central number whenever it reaches some size. A read of the central number is then one load, and it is late by at most the slot size times the number of cores. The Linux kernel's `percpu_counter` works like this. You choose how exact the cheap read has to be.
+</Depth>
+
+## [play] Add cores, lose speed
+
+A cache answers lookups and counts them. Predict what eight cores do to one counter, then run it.
+
+Then find the setup that keeps 32 cores busy, and ask it for the total while it counts.
+
+## [lens] How a thread finds its slot
+
+Rust and Python have thread-local storage. Go does not, and its pool is the usual stand-in. Node.js workers get a number when they start.
+
+<Depth level={3}>
+Some counters cannot be split, because each caller needs a number of its own: a ticket, a sequence number, a position in a file. Adding up slots gives no such number. Two things help. Hand out ranges, so that a thread takes 100 numbers at once and uses them alone. Or let waiting threads join their requests on the way, so that one of them adds for all. The second is called combining, and it needs a lot of traffic before it pays.
+
+Both have a price. With ranges, the numbers are unique but no longer in order of time, and some are never used.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-contention-and-counters" />
+
+### Which counter?
+
+| You need | Use |
+|---|---|
+| A count that is touched now and then | One atomic, or a variable under a lock you hold anyway |
+| A count inside a loop | A local variable, added once at the end |
+| A very busy count, read for graphs | A slot per core or thread |
+| A limit that must hold | One place that counts and decides in one step |
+| Unique numbers | A range of numbers per thread |
