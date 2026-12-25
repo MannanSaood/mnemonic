@@ -1,0 +1,566 @@
+---
+title: "Consensus for critical state"
+track: reliability
+group: Critical state
+order: 19
+summary: A few small facts, such as who owns a customer's data, must have one answer even while machines fail. Keep them in a consensus store, and place its members so that losing any one place leaves a majority. The placement also sets how long a write takes.
+intent: Lose a whole region and still have one answer to the question everything else depends on.
+changeRequest: Frankfurt was down for an hour and nobody could look up or move a customer. Keep the shard map working when any one region is lost.
+languages: [go, python, typescript, rust]
+glossary: [critical-state, consensus-store, failure-domain, member-placement, compare-and-set-write, majority-quorum, split-brain, fencing-token]
+
+prerequisites: []
+skills: [distributed-systems]
+depths: [overview, engineer, deep]
+
+playground:
+  model: reliability-consensus-for-critical-state
+  scenarios:
+    - try: "Predict, then press Lose Frankfurt with 3 members there and 2 in Dublin."
+      notice: "Writes stop. Two of five is no majority, although two healthy members are left."
+    - try: "Bring Frankfurt back. Move members around between Frankfurt and Dublin only."
+      notice: "No split survives the loss of either region. One of the two always holds what a majority needs."
+    - try: "Place 2 in Frankfurt, 2 in Dublin and 1 in Virginia."
+      notice: "All three rows say that writes go on. The one member in Virginia decides, and it hardly costs anything on a normal day."
+    - try: "Lose Dublin in this layout."
+      notice: "Writes go on and now take 90 ms, since every one needs an answer from Virginia."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Services, sub: ask for owner }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: Services, sub: ask for owner }
+    - id: context
+      kind: context
+      before: { x: 176, y: 90, w: 160, h: 90, title: Shard map, sub: one SQL table }
+      after:  { x: 186, y: 109, w: 136, h: 52, title: Shard map, sub: needs a majority }
+    - id: fra
+      kind: concrete
+      before: { x: 420, y: 24, w: 128, h: 52, title: Frankfurt, sub: the database }
+      after:  { x: 420, y: 24, w: 128, h: 52, title: Frankfurt, sub: 2 members }
+    - id: dub
+      kind: concrete
+      before: { x: 420, y: 109, w: 128, h: 52, title: Dublin, sub: a late copy }
+      after:  { x: 420, y: 109, w: 128, h: 52, title: Dublin, sub: 2 members }
+    - id: vir
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 194, w: 128, h: 52, title: "" }
+      after:  { x: 420, y: 194, w: 128, h: 52, title: Virginia, sub: 1 member }
+  edges:
+    - { from: client, to: context, label: asks }
+    - { from: context, to: fra }
+    - { from: context, to: dub }
+    - { from: context, to: vir }
+
+code:
+  go:
+    before:
+      file: shardmap.go
+      source: |
+        // shardmap.go: which shard owns a customer. Every service asks this before it writes.
+        type ShardMap struct {
+            db, copy *sql.DB // the database in Frankfurt, and its delayed copy in Dublin
+        }
+
+        func (m *ShardMap) Owner(ctx context.Context, customer string) (shard string, err error) {
+            const q = `SELECT shard FROM owners WHERE customer = $1`
+            err = m.db.QueryRowContext(ctx, q, customer).Scan(&shard)
+            return shard, err
+        }
+
+        func (m *ShardMap) Move(ctx context.Context, customer, to string) error {
+            _, err := m.db.ExecContext(ctx, `UPDATE owners SET shard = $2 WHERE customer = $1`, customer, to)
+            return err
+        }
+      roles: { client: [6, 6], context: [2, 15], fra: [8, 8], dub: [3, 3] }
+      change:
+        - { after: 8, add: ["    if err != nil { // Frankfurt is down: ask the copy", "        err = m.copy.QueryRowContext(ctx, q, customer).Scan(&shard)", "    }"] }
+    after:
+      file: shardmap.go
+      source: |
+        // shardmap.go: which shard owns a customer. Every service asks this before it writes.
+        type ShardMap struct {
+            etcd *clientv3.Client // five members: 2 in Frankfurt, 2 in Dublin, 1 in Virginia
+        }
+
+        type Owner struct {
+            Shard    string
+            Revision int64 // grows with every change
+        }
+
+        // Owner is always the latest answer. Without a majority it is an error and never an old answer.
+        func (m *ShardMap) Owner(ctx context.Context, customer string) (Owner, error) {
+            r, err := m.etcd.Get(ctx, "owners/"+customer)
+            if err != nil {
+                return Owner{}, err
+            }
+            if len(r.Kvs) == 0 {
+                return Owner{}, ErrUnknownCustomer
+            }
+            return Owner{string(r.Kvs[0].Value), r.Kvs[0].ModRevision}, nil
+        }
+
+        // Move succeeds only if nobody has changed the owner since we read it.
+        func (m *ShardMap) Move(ctx context.Context, customer string, from Owner, to string) error {
+            key := "owners/" + customer
+            r, err := m.etcd.Txn(ctx).
+                If(clientv3.Compare(clientv3.ModRevision(key), "=", from.Revision)).
+                Then(clientv3.OpPut(key, to)).
+                Commit()
+            if err != nil {
+                return err // it may have happened: read before trying again
+            }
+            if !r.Succeeded {
+                return ErrMovedMeanwhile
+            }
+            return nil
+        }
+      roles: { client: [12, 12], context: [2, 37], fra: [26, 29], dub: [26, 29], vir: [3, 3], read: [11, 21], compare: [27, 27], commit: [26, 31], lost: [33, 34] }
+    again:
+      file: shardmap_test.go
+      source: |
+        // shardmap_test.go: two operators move the same customer at once, and one of them is told
+        func TestOnlyOneMoveWins(t *testing.T) {
+            m := newTestShardMap(t) // a real etcd, started for this test
+            ctx := t.Context()
+            seen, err := m.Owner(ctx, "acme")
+            if err != nil {
+                t.Fatal(err)
+            }
+            if err := m.Move(ctx, "acme", seen, "shard-7"); err != nil {
+                t.Fatal(err)
+            }
+            if err := m.Move(ctx, "acme", seen, "shard-9"); !errors.Is(err, ErrMovedMeanwhile) {
+                t.Errorf("second move: %v", err)
+            }
+        }
+    cost:
+      before: { text: "one region down · two owners possible", value: 0.9 }
+      after: { text: "one region down · one owner, 75 ms", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "A `Get` from `clientv3` is linearizable unless you pass `WithSerializable()`, so it returns the latest committed value or an error. Always give the context a deadline. Without one, a call during a loss of quorum can wait for a long time."
+      seenIn: "`go.etcd.io/etcd/client/v3`. The Consul API package, whose `KV().CAS` does the same check with a `ModifyIndex`."
+  python:
+    before:
+      file: shardmap.py
+      source: |
+        # shardmap.py: which shard owns a customer. Every service asks this before it writes.
+        class ShardMap:
+            def __init__(self, db: Connection, copy: Connection) -> None:
+                self.db = db  # the database in Frankfurt
+                self.copy = copy  # its delayed copy in Dublin
+
+            def owner(self, customer: str) -> str:
+                q = "SELECT shard FROM owners WHERE customer = %s"
+                return self.db.execute(q, [customer]).fetchone()[0]
+
+            def move(self, customer: str, to: str) -> None:
+                self.db.execute("UPDATE owners SET shard = %s WHERE customer = %s", [to, customer])
+      roles: { client: [7, 7], context: [2, 12], fra: [9, 9], dub: [5, 5] }
+      change:
+        - { line: 9, replace: "        try:" }
+        - { after: 9, add: ["            return self.db.execute(q, [customer]).fetchone()[0]", "        except OperationalError:  # Frankfurt is down: ask the copy", "            return self.copy.execute(q, [customer]).fetchone()[0]"] }
+    after:
+      file: shardmap.py
+      source: |
+        # shardmap.py: which shard owns a customer. Every service asks this before it writes.
+        @dataclass(frozen=True)
+        class Owner:
+            shard: str
+            version: int  # grows with every change
+
+
+        class ShardMap:
+            def __init__(self, zk: KazooClient) -> None:
+                self.zk = zk  # ZooKeeper, five members: 2 in Frankfurt, 2 in Dublin, 1 in Virginia
+
+            def owner(self, customer: str) -> Owner:
+                """The latest answer. Without a majority it is an error and never an old answer."""
+                path = f"/owners/{customer}"
+                self.zk.sync(path)  # a plain read may come from a member that is behind
+                value, stat = self.zk.get(path)
+                return Owner(value.decode(), stat.version)
+
+            def move(self, customer: str, seen: Owner, to: str) -> None:
+                """Succeeds only if nobody has changed the owner since we read it."""
+                try:
+                    self.zk.set(f"/owners/{customer}", to.encode(), version=seen.version)
+                except BadVersionError as err:
+                    raise MovedMeanwhile(customer) from err
+      roles: { client: [12, 12], context: [8, 24], fra: [22, 22], dub: [22, 22], vir: [10, 10], read: [12, 17], compare: [22, 22], commit: [22, 22], lost: [23, 24] }
+    again:
+      file: test_shardmap.py
+      source: |
+        # test_shardmap.py: two operators move the same customer at once, and one of them is told
+        def test_only_one_move_wins(shard_map):  # a real ZooKeeper, started for this test
+            seen = shard_map.owner("acme")
+            shard_map.move("acme", seen, "shard-7")
+            with pytest.raises(MovedMeanwhile):
+                shard_map.move("acme", seen, "shard-9")
+            assert shard_map.owner("acme").shard == "shard-7"
+    cost:
+      before: { text: "one region down · two owners possible", value: 0.9 }
+      after: { text: "one region down · one owner, 75 ms", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "ZooKeeper answers a read from the member you are connected to, which may be a little behind. `sync` before the read brings that member up to date. etcd does this for you on every normal read. Such differences are the reason to read what a store promises before you trust it."
+      seenIn: "`kazoo`, the usual ZooKeeper client. `python-consul` style clients, where a write takes a `cas` index."
+  typescript:
+    before:
+      file: shardmap.ts
+      source: |
+        // shardmap.ts: which shard owns a customer. Every service asks this before it writes.
+        export class ShardMap {
+          /** db is in Frankfurt, copy is its delayed copy in Dublin. */
+          constructor(private db: Pool, private copy: Pool) {}
+
+          async owner(customer: string): Promise<string> {
+            const q = { text: "SELECT shard FROM owners WHERE customer = $1", values: [customer] };
+            const { rows } = await this.db.query(q);
+            return rows[0].shard;
+          }
+
+          async move(customer: string, to: string): Promise<void> {
+            await this.db.query("UPDATE owners SET shard = $2 WHERE customer = $1", [customer, to]);
+          }
+        }
+      roles: { client: [6, 6], context: [2, 15], fra: [8, 8], dub: [4, 4] }
+      change:
+        - { line: 8, replace: "    const { rows } = await this.db.query(q).catch(() => this.copy.query(q)); // Frankfurt is down: ask the copy" }
+    after:
+      file: shardmap.ts
+      source: |
+        // shardmap.ts: which shard owns a customer. Every service asks this before it writes.
+        export interface Owner {
+          shard: string;
+          revision: string; // grows with every change
+        }
+
+        export class ShardMap {
+          /** Five members: 2 in Frankfurt, 2 in Dublin, 1 in Virginia. */
+          constructor(private etcd: Etcd3) {}
+
+          /** The latest answer. Without a majority it is an error and never an old answer. */
+          async owner(customer: string): Promise<Owner> {
+            const { kvs } = await this.etcd.get(`owners/${customer}`).exec();
+            if (kvs.length === 0) throw new UnknownCustomer(customer);
+            return { shard: kvs[0].value.toString(), revision: kvs[0].mod_revision };
+          }
+
+          /** Succeeds only if nobody has changed the owner since we read it. */
+          async move(customer: string, seen: Owner, to: string): Promise<void> {
+            const key = `owners/${customer}`;
+            const { succeeded } = await this.etcd
+              .if(key, "Mod", "==", seen.revision)
+              .then(this.etcd.put(key).value(to))
+              .commit();
+            if (!succeeded) throw new MovedMeanwhile(customer);
+          }
+        }
+      roles: { client: [12, 12], context: [7, 27], fra: [13, 24], dub: [22, 24], vir: [8, 9], read: [11, 15], compare: [22, 22], commit: [23, 24], lost: [25, 25] }
+    again:
+      file: shardmap.test.ts
+      source: |
+        // shardmap.test.ts: two operators move the same customer at once, and one of them is told
+        test("only one move wins", async () => {
+          const map = await startTestShardMap(); // a real etcd, started for this test
+          const seen = await map.owner("acme");
+          await map.move("acme", seen, "shard-7");
+          await assert.rejects(map.move("acme", seen, "shard-9"), MovedMeanwhile);
+          assert.equal((await map.owner("acme")).shard, "shard-7");
+        });
+    cost:
+      before: { text: "one region down · two owners possible", value: 0.9 }
+      after: { text: "one region down · one owner, 75 ms", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "`mod_revision` is a string, because a 64-bit number does not fit into a JavaScript number. Pass it back as it came. The transaction builder of `etcd3` has its own `then` method, which adds the operations and is unrelated to promises when you give it operations."
+      seenIn: "The `etcd3` npm package. Consul's HTTP API, where a write with `?cas=` fails if the index has moved on."
+  rust:
+    before:
+      file: shardmap.rs
+      source: |
+        // shardmap.rs: which shard owns a customer. Every service asks this before it writes.
+        pub struct ShardMap {
+            db: PgPool,   // the database in Frankfurt
+            copy: PgPool, // its delayed copy in Dublin
+        }
+
+        impl ShardMap {
+            pub async fn owner(&self, customer: &str) -> sqlx::Result<String> {
+                let q = "SELECT shard FROM owners WHERE customer = $1";
+                sqlx::query_scalar(q).bind(customer).fetch_one(&self.db).await
+            }
+
+            pub async fn move_to(&self, customer: &str, shard: &str) -> sqlx::Result<()> {
+                let q = "UPDATE owners SET shard = $2 WHERE customer = $1";
+                sqlx::query(q).bind(customer).bind(shard).execute(&self.db).await?;
+                Ok(())
+            }
+        }
+      roles: { client: [8, 8], context: [2, 18], fra: [10, 10], dub: [4, 4] }
+      change:
+        - { line: 10, replace: "        match sqlx::query_scalar(q).bind(customer).fetch_one(&self.db).await {" }
+        - { after: 10, add: ["            // Frankfurt is down: ask the copy", "            Err(_) => sqlx::query_scalar(q).bind(customer).fetch_one(&self.copy).await,", "            found => found,", "        }"] }
+    after:
+      file: shardmap.rs
+      source: |
+        // shardmap.rs: which shard owns a customer. Every service asks this before it writes.
+        pub struct ShardMap {
+            etcd: Client, // five members: 2 in Frankfurt, 2 in Dublin, 1 in Virginia
+        }
+
+        pub struct Owner {
+            pub shard: String,
+            pub revision: i64, // grows with every change
+        }
+
+        impl ShardMap {
+            /// The latest answer. Without a majority it is an error and never an old answer.
+            pub async fn owner(&self, customer: &str) -> Result<Owner, MapError> {
+                let mut kv = self.etcd.kv_client();
+                let found = kv.get(format!("owners/{customer}"), None).await?;
+                let entry = found.kvs().first().ok_or(MapError::UnknownCustomer)?;
+                Ok(Owner { shard: entry.value_str()?.to_owned(), revision: entry.mod_revision() })
+            }
+
+            /// Succeeds only if nobody has changed the owner since we read it.
+            pub async fn move_to(&self, customer: &str, seen: &Owner, shard: &str) -> Result<(), MapError> {
+                let key = format!("owners/{customer}");
+                let txn = Txn::new()
+                    .when([Compare::mod_revision(key.as_str(), CompareOp::Equal, seen.revision)])
+                    .and_then([TxnOp::put(key.as_str(), shard, None)]);
+                let answer = self.etcd.kv_client().txn(txn).await?;
+                if !answer.succeeded() {
+                    return Err(MapError::MovedMeanwhile);
+                }
+                Ok(())
+            }
+        }
+      roles: { client: [13, 13], context: [2, 32], fra: [26, 26], dub: [26, 26], vir: [3, 3], read: [12, 17], compare: [23, 24], commit: [25, 26], lost: [27, 28] }
+    again:
+      file: tests/shardmap.rs
+      source: |
+        // two operators move the same customer at once, and one of them is told
+        #[tokio::test]
+        async fn only_one_move_wins() {
+            let map = start_test_map().await; // a real etcd, started for this test
+            let seen = map.owner("acme").await.unwrap();
+            map.move_to("acme", &seen, "shard-7").await.unwrap();
+            let second = map.move_to("acme", &seen, "shard-9").await;
+            assert!(matches!(second, Err(MapError::MovedMeanwhile)));
+        }
+    cost:
+      before: { text: "one region down · two owners possible", value: 0.9 }
+      after: { text: "one region down · one owner, 75 ms", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "The method is called `move_to` because `move` is a keyword. The type system helps with a typical mistake: `move_to` asks for an `Owner`, so nobody can change the map without having read it first."
+      seenIn: "The `etcd-client` crate, with `Txn`, leases and watches. `openraft`, if the agreed state has to live inside your own program."
+
+walk:
+  - text: A service asks who owns a customer. The store answers only after a majority of its members confirmed that the answer is current. Three of five are enough, wherever they are.
+    nodes: [client, context, fra, dub]
+    edges: [client>context, context>fra, context>dub]
+    role: read
+  - text: An operator moves the customer. The request names the version that the operator saw. If somebody else was faster, the version has changed, and the comparison fails.
+    nodes: [context, fra]
+    edges: [context>fra]
+    role: compare
+  - text: The new owner counts once three members have written it down. The leader in Frankfurt has a second member next door and waits about 25 ms for the third answer, from Dublin.
+    nodes: [context, fra, dub, vir]
+    edges: [context>fra, context>dub, context>vir]
+    role: commit
+  - text: The slower operator gets an error and has to read again. Nobody's change disappears without a trace.
+    nodes: [client, context]
+    edges: [client>context]
+    role: lost
+
+checks:
+  overview:
+    question: Which of these belongs in a consensus store?
+    options:
+      - text: Which shard owns each customer
+        correct: true
+        why: Right. It is small, changes rarely, and two different answers at once would damage data.
+      - text: The customers' orders
+        why: That is a lot of data with many writes. It belongs in a database, one shard of which the map points to.
+      - text: Metrics from all servers
+        why: They are large, and an old or missing value does no harm. A store that waits for a majority is the wrong place.
+  engineer:
+    question: Five members run in two regions, three in the first and two in the second. The first region goes down. What happens?
+    options:
+      - text: Writes stop, since two members are not a majority of five.
+        correct: true
+        why: Right. The two that are left cannot tell a dead region from a broken network link, so they must not decide alone. A third region is needed.
+      - text: The two members elect a new leader and continue.
+        why: An election needs three votes of five, the same majority as a write.
+      - text: The store reduces itself to two members and continues.
+        why: Changing the members is a write too and needs a majority of the old ones.
+  deep:
+    question: Five members are placed 2 in Frankfurt, 2 in Dublin (25 ms away) and 1 in Virginia (90 ms away). The leader is in Frankfurt. How long does a write wait for the other members on a normal day?
+    options:
+      - text: About 25 ms, the third fastest member including the leader
+        correct: true
+        why: Right. The leader counts itself, its neighbour answers in about 1 ms, and one answer from Dublin completes the majority.
+      - text: About 90 ms, the slowest member
+        why: That would be so if all members had to answer. Only three have to.
+      - text: About 1 ms, the nearest member
+        why: The leader and its neighbour are only two of five.
+
+reference:
+  roles:
+    - role: Critical state
+      example: customer to shard, 40 bytes each
+      job: The small facts that everything else depends on.
+    - role: Members
+      example: 5, in three regions
+      job: Each keeps a copy. A majority decides.
+    - role: Leader
+      example: one of the two in Frankfurt
+      job: Puts all changes in order. Its place decides how long writes take.
+    - role: Version check
+      example: ModRevision, stat.version
+      job: Makes sure that a change is based on what is true now.
+  useWhen:
+    - Two different answers at the same time would cause damage, for example for a leader, a lock, a shard map or the list of members.
+    - The data is small and changes seldom compared with how often it is read.
+  avoidWhen:
+    - The data is large or is written thousands of times a second. Let the store decide who owns the data, and keep the data elsewhere.
+    - An old answer is fine. A cache or a normal replica is cheaper and stays up more often.
+    - You are about to write your own protocol. Use a proven store.
+  tradeoffs:
+    - Without a majority the store refuses to answer. That is the price of never giving two answers.
+    - More places survive more, and writes take longer because the majority is farther away.
+    - Everything depends on the store, so its outage is everyone's outage. Let clients keep their last answer for work that does not need the newest.
+  lookalikes:
+    - name: Database with a replica
+      how: The replica follows after a delay. Failing over to it can lose changes, or leave two primaries.
+    - name: Shared cache
+      how: Fast and without a promise. A lock in it can be held by two clients.
+    - name: Raft library
+      how: The same protocol inside your own program. You then operate the consensus yourself.
+---
+
+## [concept] One answer, even while machines fail
+
+**Some facts must never have two answers at the same time. Which shard owns this customer? Which region takes payments? A <Term id="consensus-store">consensus store</Term> keeps such facts on several machines and lets a majority decide, so a failure can make it silent but not contradictory.**
+
+This is your <Term id="critical-state">critical state</Term>. It is small, often just a few kilobytes, and everything else depends on it. If two services disagree about who owns a customer, both write that customer's data.
+
+<Depth level={2}>
+You do not have to build the protocol. etcd, ZooKeeper and Consul offer it as a service with keys, versions and leases. Your part is to decide what goes in, where the members run, and what your services do when there is no answer.
+</Depth>
+
+<Depth level={3}>
+How a majority comes to a decision is the subject of [Paxos and the consensus family](/distributed-systems/paxos-and-consensus-landscape/) and [Raft: leader election](/distributed-systems/raft-leader-election/). Here the store is a finished part, and the question is how to run it well.
+</Depth>
+
+## [problem] An important little table
+
+The shard map is one table in a database in Frankfurt. Every service asks it before it writes. An operator tool changes it when a customer moves. A copy in Dublin follows a few seconds behind and is used for reports.
+
+<Depth level={2}>
+Nobody drew this table on the architecture diagram, because it is so small. It is still the one thing without which no customer can be served.
+</Depth>
+
+<Depth level={3}>
+Look for such facts in your own system. The name of the primary, a feature switch for a region, the list of workers in a cluster and a row called `lock` in some table are common hiding places.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** Frankfurt was down for an hour and nobody could look up or move a customer. Keep the shard map working when any one region is lost.
+
+The marked lines ask the copy when Frankfurt does not answer. The outage becomes shorter and something worse becomes possible. A customer was moved two seconds before the failure, and the copy does not know it yet. Services that can still reach Frankfurt write to the new shard, and all others write to the old one.
+
+<Depth level={2}>
+This is a small <Term id="split-brain">split brain</Term>. No error is logged. Weeks later a customer asks why half of the invoices are missing.
+</Depth>
+
+<Depth level={3}>
+The fallback also runs when Frankfurt is healthy and only the network between two regions is broken. From Dublin the two cases look the same. No timeout, however long, can tell them apart.
+</Depth>
+
+## [morph] Five members in three regions
+
+Drag the slider. The table becomes a key per customer in a consensus store. Two members run in Frankfurt, two in Dublin and one in Virginia. An answer needs three of them.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Look at the <Term id="member-placement">placement</Term>. Count the members that are left when you lose one <Term id="failure-domain">failure domain</Term>, here a region. If a majority is left each time, you survive any single loss. With two regions that is impossible, because one of them always holds at least half.
+</Depth>
+
+<Depth level={3}>
+A move compares before it writes, a <Term id="compare-and-set-write">compare-and-set</Term>. The store guarantees one order of changes, but it cannot know whether your change was based on old information. The version check adds that.
+</Depth>
+
+## [walk] A lookup and a move
+
+Step through the walkthrough.
+
+<Depth level={2}>
+An error from a move does not mean that it did not happen. The answer may have been lost on the way back. Read the key again, and then decide.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`Txn.If(...).Then(...).Commit()` runs as one step in etcd. `r.Succeeded` says whether the comparison held.</Lang>
+<Lang only="python">In ZooKeeper `version` counts the changes of one node. Passing `version=-1`, the default of `set`, switches the check off.</Lang>
+<Lang only="typescript">`"Mod"` compares the revision of the last change of the key. The result of `commit()` has a field `succeeded`.</Lang>
+<Lang only="rust">`kv_client()` returns a cheap handle that shares the connection, so `&self` is enough here.</Lang>
+</Depth>
+
+## [again] Frankfurt goes down again
+
+Frankfurt goes down with its two members. Three are left, elect a new leader in Dublin, and continue after a few seconds. Lookups and moves work. Each write now waits for Virginia, about 75 ms from Dublin. Customers do not notice, since moves are rare.
+
+<Depth level={2}>
+Plan for the day when the store itself has no majority. Services can go on with the last owner they saw, as long as nobody can move a customer in the meantime. A <Term id="fencing-token">fencing token</Term> on the shard protects against a service that wakes up with an old answer. [Leader election, leases and fencing](/distributed-systems/leader-election-and-fencing/) covers it.
+</Depth>
+
+<Depth level={3}>
+Watch three numbers on the store: changes of the leader, the time a write takes, and the size of the data. Take a snapshot every day, keep it somewhere else, and practise the restore. A bug that deletes keys is copied to all five members at once, and no majority protects you from it.
+</Depth>
+
+## [play] Place five members
+
+Put members into three regions, then take a region away. See whether the map still answers, and how long a change takes.
+
+## [lens] How each language does it
+
+You are a client of the store in every language. The differences lie in what a plain read promises, and in how the version is passed back.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Keep the store behind one small class like this one. Nobody else in the code should know its keys.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-consensus-for-critical-state" />
+
+### Common placements
+
+| Members | Survives | A write waits for |
+|---|---|---|
+| 3 in one zone | one machine | the machine next to it |
+| 3 in three zones of a region | one zone | another zone, about 1 ms |
+| 5 as 3 + 2 in two regions | the smaller region only | the same region |
+| 5 as 2 + 2 + 1 in three regions | any one region, or any two members | the nearest other region |
