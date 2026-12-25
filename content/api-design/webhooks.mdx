@@ -1,0 +1,537 @@
+---
+title: "Calling your customers back"
+track: api-design
+group: Server to client
+order: 16
+summary: "You become the client: sign, retry, and expect repeats and wrong order."
+intent: "Send events to other people's servers, and receive them, so that repeats, forgeries and wrong order do no harm."
+changeRequest: "Refunds are now sent as events too. Do not ship an order that was refunded."
+languages: [go, python, typescript, rust]
+glossary: [webhook, webhook-signature, webhook-tolerance, thin-event, replay-attack, idempotent-consumer]
+
+prerequisites: [api-design/idempotency-keys, security/hash-mac-signature-compared, distributed-systems/sagas-and-outbox]
+skills: [api-design, messaging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-webhooks
+  scenarios:
+    - try: "Deliver all messages without any check."
+      notice: "Four parcels go to people who should not get one. Every message looked fine."
+    - try: "Turn on signature, time and id, and leave the last switch off."
+      notice: "The forged, the old and the repeated message are gone. The refund that came before its payment still ends with a parcel."
+    - try: "Turn on only the last one, asking the API for the current state."
+      notice: "No wrong parcel. The message says that something happened, and the API says what is true now."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: sender
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: payments, sub: sends events }
+      after:  { x: 12, y: 36, w: 118, h: 56, title: payments, sub: signs and retries }
+    - id: hook
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: shop, sub: believes the body }
+      after:  { x: 206, y: 36, w: 136, h: 56, title: receiver, sub: "checks, says 204" }
+    - id: queue
+      kind: strategy
+      appears: after
+      before: { x: 206, y: 180, w: 136, h: 56, title: "" }
+      after:  { x: 418, y: 36, w: 130, h: 56, title: event list, sub: each id once }
+    - id: worker
+      kind: strategy
+      appears: after
+      before: { x: 418, y: 180, w: 130, h: 56, title: "" }
+      after:  { x: 418, y: 180, w: 130, h: 56, title: worker, sub: asks what is true }
+    - id: parcel
+      kind: concrete
+      before: { x: 436, y: 100, w: 112, h: 56, title: parcel, sub: one per message }
+      after:  { x: 206, y: 180, w: 136, h: 56, title: parcel, sub: one per order }
+  edges:
+    - { from: sender, to: hook, label: event }
+    - { from: hook, to: queue, label: save }
+    - { from: queue, to: worker }
+    - { from: worker, to: parcel, label: ship }
+
+code:
+  go:
+    before:
+      file: hook.go
+      source: |
+        // hook.go: the payment provider calls this when something happens
+        func (s *Shop) hook(w http.ResponseWriter, r *http.Request) {
+            var ev Event // {"type": "payment.succeeded", "order_id": "ord_81"}
+            if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+                http.Error(w, "bad body", http.StatusBadRequest)
+                return
+            }
+            if ev.Type == "payment.succeeded" {
+                s.ship(r.Context(), ev.OrderID) // takes some seconds
+            }
+            w.WriteHeader(http.StatusNoContent)
+        }
+      roles: { hook: [2, 12], sender: [3, 4], parcel: [8, 10] }
+      change:
+        - { after: 10, add: ['    if ev.Type == "payment.refunded" {', '        s.stop(r.Context(), ev.OrderID) // and if the payment event comes after this one?', '    }'] }
+    after:
+      file: hook.go
+      source: |
+        // verify.go: made by someone who knows the secret, and made just now
+        func verify(secret []byte, h http.Header, body []byte) bool {
+            id, ts := h.Get("webhook-id"), h.Get("webhook-timestamp")
+            sec, err := strconv.ParseInt(ts, 10, 64)
+            if err != nil || time.Since(time.Unix(sec, 0)).Abs() > 5*time.Minute {
+                return false
+            }
+            mac := hmac.New(sha256.New, secret)
+            fmt.Fprintf(mac, "%s.%s.%s", id, ts, body)
+            want := mac.Sum(nil)
+            for _, part := range strings.Fields(h.Get("webhook-signature")) {
+                version, sig, _ := strings.Cut(part, ",")
+                got, err := base64.StdEncoding.DecodeString(sig)
+                if version == "v1" && err == nil && hmac.Equal(got, want) { // constant time
+                    return true
+                }
+            }
+            return false
+        }
+
+        // hook.go: check, save, answer. No work here.
+        func (s *Shop) hook(w http.ResponseWriter, r *http.Request) {
+            body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // the bytes, before parsing
+            if err != nil || !verify(s.secret, r.Header, body) {
+                w.WriteHeader(http.StatusBadRequest)
+                return
+            }
+            // INSERT ... ON CONFLICT (event_id) DO NOTHING: a repeat changes nothing
+            if err := s.events.Save(r.Context(), r.Header.Get("webhook-id"), body); err != nil {
+                w.WriteHeader(http.StatusServiceUnavailable) // not saved: please send it again
+                return
+            }
+            w.WriteHeader(http.StatusNoContent)
+        }
+
+        // worker.go: runs for each saved event, in any order
+        func (s *Shop) handle(ctx context.Context, ev Event) error {
+            p, err := s.payments.Get(ctx, ev.PaymentID) // what is true now?
+            if err != nil {
+                return err // stays in the list, tried again later
+            }
+            return s.orders.Apply(ctx, p) // ships if paid and not shipped, stops if refunded
+        }
+      roles: { sign: [2, 19], hook: [22, 34], sender: [23, 24], queue: [28, 30], worker: [37, 43], ask: [38, 38], parcel: [42, 42] }
+    again:
+      file: verify.go
+      source: |
+        // "The secret has leaked. Change it, and lose no event." For a day, both are valid.
+        func verifyAny(secrets [][]byte, h http.Header, body []byte) bool {
+            for _, secret := range secrets { // the new one first, then the old one
+                if verify(secret, h, body) {
+                    return true
+                }
+            }
+            return false
+        }
+    cost:
+      before: { text: "4 parcels to the wrong people", value: 0.86 }
+      after: { text: "0 wrong parcels", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: 'Read the body once'
+      note: '`r.Body` can be read only once, so take the bytes first, check them, and parse them after that. If you decode and encode again, spaces and key order change and no signature fits. Compare with `hmac.Equal` and never with `==` or `bytes.Equal`.'
+      seenIn: '`crypto/hmac`. `http.MaxBytesReader`. `time.Duration.Abs`.'
+
+  python:
+    before:
+      file: hook.py
+      source: |
+        # hook.py: the payment provider calls this when something happens
+        @app.post("/hooks/payments", status_code=204)
+        def hook(event: Event) -> None:  # {"type": "payment.succeeded", "order_id": "ord_81"}
+            if event.type == "payment.succeeded":
+                ship(event.order_id)  # takes some seconds
+      roles: { hook: [2, 5], sender: [3, 3], parcel: [4, 5] }
+      change:
+        - { after: 5, add: ['    if event.type == "payment.refunded":', '        stop(event.order_id)  # and if the payment event comes after this one?'] }
+    after:
+      file: hook.py
+      source: |
+        # verify.py: made by someone who knows the secret, and made just now
+        def verify(secret: bytes, headers: Mapping[str, str], body: bytes) -> bool:
+            msg_id, ts = headers["webhook-id"], headers["webhook-timestamp"]
+            if not ts.isdecimal() or abs(time.time() - int(ts)) > 300:
+                return False
+            mac = hmac.new(secret, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256)
+            want = "v1," + base64.b64encode(mac.digest()).decode()
+            return any(
+                hmac.compare_digest(part.encode(), want.encode())  # constant time
+                for part in headers["webhook-signature"].split()
+            )
+
+
+        # hook.py: check, save, answer. No work here.
+        @app.post("/hooks/payments", status_code=204)
+        async def hook(request: Request) -> None:
+            body = await request.body()  # the bytes, before parsing
+            if "webhook-signature" not in request.headers or not verify(SECRET, request.headers, body):
+                raise HTTPException(400)
+            # INSERT ... ON CONFLICT (event_id) DO NOTHING: a repeat changes nothing
+            await events.save(request.headers["webhook-id"], body)  # if this fails: 500, please send it again
+
+
+        # worker.py: runs for each saved event, in any order
+        def handle(event: Event) -> None:
+            payment = payments.get(event.payment_id)  # what is true now?
+            orders.apply(payment)  # ships if paid and not shipped, stops if refunded
+      roles: { sign: [2, 11], hook: [15, 21], sender: [17, 18], queue: [20, 21], worker: [25, 27], ask: [26, 26], parcel: [27, 27] }
+    again:
+      file: verify.py
+      source: |
+        # "The secret has leaked. Change it, and lose no event." For a day, both are valid.
+        def verify_any(secrets: list[bytes], headers: Mapping[str, str], body: bytes) -> bool:
+            return any(verify(secret, headers, body) for secret in secrets)
+    cost:
+      before: { text: "4 parcels to the wrong people", value: 0.86 }
+      after: { text: "0 wrong parcels", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: 'The framework parses too early'
+      note: 'A parameter such as `event: Event` gives you the parsed object, and the original bytes are gone. Take `Request` and read `await request.body()`. Compare with `hmac.compare_digest`. A background task in the same process is lost when the process stops, so save the event before you answer.'
+      seenIn: '`hmac.compare_digest`. `Request.body`. The `standardwebhooks` package.'
+
+  typescript:
+    before:
+      file: hook.ts
+      source: |
+        // hook.ts: the payment provider calls this when something happens
+        export async function hook(req: Request): Promise<Response> {
+          const event = (await req.json()) as Event; // { type: "payment.succeeded", order_id: "ord_81" }
+          if (event.type === "payment.succeeded") {
+            await ship(event.order_id); // takes some seconds
+          }
+          return new Response(null, { status: 204 });
+        }
+      roles: { hook: [2, 8], sender: [3, 3], parcel: [4, 6] }
+      change:
+        - { after: 6, add: ['  if (event.type === "payment.refunded") {', '    await stop(event.order_id); // and if the payment event comes after this one?', '  }'] }
+    after:
+      file: hook.ts
+      source: |
+        // verify.ts: made by someone who knows the secret, and made just now
+        export function verify(secret: Buffer, headers: Headers, body: string): boolean {
+          const id = headers.get("webhook-id"), ts = headers.get("webhook-timestamp");
+          if (!id || !ts || !(Math.abs(Date.now() / 1000 - Number(ts)) <= 300)) return false;
+          const want = createHmac("sha256", secret).update(`${id}.${ts}.${body}`).digest();
+          return (headers.get("webhook-signature") ?? "").split(" ").some((part) => {
+            const [version, sig = ""] = part.split(",");
+            const got = Buffer.from(sig, "base64");
+            return version === "v1" && got.length === want.length && timingSafeEqual(got, want);
+          });
+        }
+
+        // hook.ts: check, save, answer. No work here.
+        export async function hook(req: Request): Promise<Response> {
+          const body = await req.text(); // the bytes, before parsing
+          if (!verify(SECRET, req.headers, body)) return new Response(null, { status: 400 });
+          // INSERT ... ON CONFLICT (event_id) DO NOTHING: a repeat changes nothing
+          await events.save(req.headers.get("webhook-id")!, body); // if this fails: 500, please send it again
+          return new Response(null, { status: 204 });
+        }
+
+        // worker.ts: runs for each saved event, in any order
+        export async function handle(event: Event): Promise<void> {
+          const payment = await payments.get(event.payment_id); // what is true now?
+          await orders.apply(payment); // ships if paid and not shipped, stops if refunded
+        }
+      roles: { sign: [2, 11], hook: [14, 20], sender: [15, 16], queue: [17, 18], worker: [23, 26], ask: [24, 24], parcel: [25, 25] }
+    again:
+      file: verify.ts
+      source: |
+        // "The secret has leaked. Change it, and lose no event." For a day, both are valid.
+        export const verifyAny = (secrets: Buffer[], headers: Headers, body: string): boolean =>
+          secrets.some((secret) => verify(secret, headers, body));
+    cost:
+      before: { text: "4 parcels to the wrong people", value: 0.86 }
+      after: { text: "0 wrong parcels", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: 'timingSafeEqual wants equal lengths'
+      note: '`timingSafeEqual` throws when the two buffers differ in length, so compare the lengths first. Read the body with `req.text()`. In Express, a JSON parser that runs for all routes takes the bytes away, so give this route `express.raw`. A `Promise` that nobody awaits after the answer may be cut off in a serverless function.'
+      seenIn: '`node:crypto`. `express.raw({ type: "application/json" })`. The `standardwebhooks` package.'
+
+  rust:
+    before:
+      file: hook.rs
+      source: |
+        // hook.rs: the payment provider calls this when something happens
+        async fn hook(State(shop): State<Shop>, Json(event): Json<Event>) -> StatusCode {
+            // {"type": "payment.succeeded", "order_id": "ord_81"}
+            if event.kind == "payment.succeeded" {
+                shop.ship(&event.order_id).await; // takes some seconds
+            }
+            StatusCode::NO_CONTENT
+        }
+      roles: { hook: [2, 8], sender: [2, 3], parcel: [4, 6] }
+      change:
+        - { after: 6, add: ['    if event.kind == "payment.refunded" {', '        shop.stop(&event.order_id).await; // and if the payment event comes after this one?', '    }'] }
+    after:
+      file: hook.rs
+      source: |
+        // verify.rs: made by someone who knows the secret, and made just now
+        fn verify(secret: &[u8], headers: &HeaderMap, body: &[u8]) -> Option<String> {
+            let get = |name: &str| headers.get(name)?.to_str().ok();
+            let (id, ts, sigs) = (get("webhook-id")?, get("webhook-timestamp")?, get("webhook-signature")?);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+            if now.abs_diff(ts.parse().ok()?) > 300 {
+                return None;
+            }
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+            mac.update(format!("{id}.{ts}.").as_bytes());
+            mac.update(body);
+            let fits = |part: &str| {
+                let sig = part.strip_prefix("v1,").and_then(|s| BASE64_STANDARD.decode(s).ok());
+                sig.is_some_and(|sig| mac.clone().verify_slice(&sig).is_ok()) // constant time
+            };
+            sigs.split(' ').any(fits).then(|| id.to_owned())
+        }
+
+        // hook.rs: check, save, answer. No work here.
+        async fn hook(State(shop): State<Shop>, headers: HeaderMap, body: Bytes) -> StatusCode {
+            let Some(id) = verify(&shop.secret, &headers, &body) else {
+                return StatusCode::BAD_REQUEST;
+            };
+            // INSERT ... ON CONFLICT (event_id) DO NOTHING: a repeat changes nothing
+            match shop.events.save(&id, &body).await {
+                Ok(()) => StatusCode::NO_CONTENT,
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE, // not saved: please send it again
+            }
+        }
+
+        // worker.rs: runs for each saved event, in any order
+        async fn handle(shop: &Shop, event: &Event) -> anyhow::Result<()> {
+            let payment = shop.payments.get(&event.payment_id).await?; // what is true now?
+            shop.orders.apply(&payment).await // ships if paid and not shipped, stops if refunded
+        }
+      roles: { sign: [2, 17], hook: [20, 29], sender: [20, 21], queue: [24, 27], worker: [32, 35], ask: [33, 33], parcel: [34, 34] }
+    again:
+      file: verify.rs
+      source: |
+        // "The secret has leaked. Change it, and lose no event." For a day, both are valid.
+        fn verify_any(secrets: &[Vec<u8>], headers: &HeaderMap, body: &[u8]) -> Option<String> {
+            secrets.iter().find_map(|secret| verify(secret, headers, body))
+        }
+    cost:
+      before: { text: "4 parcels to the wrong people", value: 0.86 }
+      after: { text: "0 wrong parcels", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: 'The type decides who reads the body'
+      note: 'An extractor such as `Json<Event>` consumes the body and leaves you the parsed value. Take `Bytes` as the last argument instead. `verify_slice` from the `hmac` crate compares in constant time, so never compare the arrays yourself. Returning the id only after a successful check makes it impossible to use an unchecked one.'
+      seenIn: '`hmac::Mac::verify_slice`. `axum::body::Bytes`. `u64::abs_diff`.'
+
+walk:
+  - text: The sender signs the id, the time and the body with a secret that it shares with this one receiver. If it gets no good answer, it sends the same event again later.
+    nodes: [sender, hook]
+    edges: [sender>hook]
+    role: sign
+  - text: The receiver checks the signature and the age, and does nothing else that takes time.
+    nodes: [hook]
+    edges: []
+    role: hook
+  - text: It saves the event under its id. A repeated id changes nothing. Then it answers, within milliseconds.
+    nodes: [hook, queue]
+    edges: [hook>queue]
+    role: queue
+  - text: Later, a worker takes the event and asks the payments API what is true now. The order in which events arrived no longer matters.
+    nodes: [queue, worker]
+    edges: [queue>worker]
+    role: ask
+  - text: The order is brought in line with that answer. If it is paid and not yet shipped, one parcel goes out.
+    nodes: [worker, parcel]
+    edges: [worker>parcel]
+    role: parcel
+
+checks:
+  overview:
+    question: "A webhook says that an order was paid. The same message arrives a second time. What is the most likely reason?"
+    options:
+      - text: The sender got no answer the first time and tried again.
+        correct: true
+        why: Right. It cannot know whether you got it. Sending again is the only safe choice, so repeats are normal.
+      - text: The customer paid twice.
+        why: Then there would be two payments with two ids. This is one message, twice.
+      - text: Somebody attacks the shop.
+        why: Possible and rare. Lost and slow answers happen every day.
+  engineer:
+    question: "The receiver ships the parcel and then answers. Shipping takes 20 seconds, and the sender waits for 15. What happens?"
+    options:
+      - text: The sender counts it as failed and sends the event again, although the parcel is on its way.
+        correct: true
+        why: Right. Slow work before the answer creates its own repeats. Save the event, answer, and work after that.
+      - text: The sender waits until the work is done.
+        why: It has thousands of receivers and gives up after its time limit.
+      - text: Nothing. The parcel was sent, so all is well.
+        why: The sender does not know about the parcel. It only sees that no answer came.
+  deep:
+    question: "Why is the time part of what is signed?"
+    options:
+      - text: So that a recorded message cannot be sent again next week with a new time.
+        correct: true
+        why: Right. The old time gives it away, and changing the time breaks the signature.
+      - text: So that events can be sorted.
+        why: It is the time of sending, so a second try has a later time than a newer event. Do not sort by it.
+      - text: So that each signature is unique.
+        why: The id already does that. The time limits how long a signature is of any use.
+
+reference:
+  roles:
+    - role: Event
+      example: "payment.succeeded, with an id and a payment_id"
+      job: Says that something happened, and to what.
+    - role: Signature
+      example: "webhook-signature: v1,K5oZfz…"
+      job: Shows that the message comes from someone who knows the secret and was not changed.
+    - role: Event list
+      example: "a table with event_id as its key"
+      job: Keeps each event once, and lets you answer before the work is done.
+    - role: Worker
+      example: "handle(event)"
+      job: Asks for the current state and brings your own data in line with it.
+  useWhen:
+    - Customers want to know at once, and would otherwise ask you every few seconds.
+    - The receiver is a server with a public address, and its owner can run a small endpoint.
+    - You can keep a log of events that customers may read and send again.
+  avoidWhen:
+    - The receiver is a browser or a phone. Use a stream that the client opens.
+    - The receiver cannot be reached from outside. Offer a list of events that it can read page by page.
+    - The answer is needed for the next step. That is a normal call, and you should make it wait.
+  tradeoffs:
+    - A small message with only ids is always right, and costs one more call. A full message saves the call and may be out of date.
+    - Trying again for days makes delivery likely. It also brings old news to receivers that have moved on.
+    - A secret for each receiver is easy to use. The receiver could sign messages itself, so it proves nothing to a third party.
+  lookalikes:
+    - name: Message queue
+      how: Inside your own network, with a broker that both sides can reach. A webhook needs nothing but HTTP.
+    - name: Polling an event list
+      how: The receiver asks "what is new since event 512?". It never misses one and is a little late. A good companion for webhooks.
+    - name: Callback from an operation
+      how: One message at the end of one long job. The same rules for signing and repeating apply.
+---
+
+## [concept] Calling your customers back
+
+**A webhook turns the roles around. Your API calls a server that a customer runs. You cannot trust that server to be up, and it cannot trust that a call is from you. So sign each message, send it again until it is accepted, and tell receivers that messages can repeat and arrive in any order.**
+
+A <Term id="webhook">webhook</Term> is a normal HTTP POST with an event in it, sent to an address that the customer gave you.
+
+<Depth level={2}>
+The receiver's best rule fits in one line: take the message as a hint, and ask the API what is true. A receiver like that is not hurt by a repeat, by a wrong order or by an old message.
+</Depth>
+
+<Depth level={3}>
+Why can the order be wrong? Each event is sent on its own. If the first one fails and is tried again after five minutes, the second one has long arrived. Keeping the order would mean holding back everything behind one failed event, so senders usually do not promise it. This is at least once delivery, as with [any message](/distributed-systems/sagas-and-outbox/), over the open internet.
+</Depth>
+
+## [problem] Ship when it is paid
+
+A shop uses a payment provider. When a customer has paid, the provider calls the shop. The shop reads the body, sees `payment.succeeded`, and ships the parcel.
+
+<Depth level={2}>
+This replaced a job that asked every minute whether anything was new. It is faster and shorter, and it worked at once.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** refunds are now sent as events too. Do not ship an order that was refunded.
+
+Two lines handle the new event. A week later, a refunded order is shipped. The refund came first and stopped the order. Then the payment event arrived, after a second try, and shipped it.
+
+The marked lines are the change. They are right for messages that arrive in order.
+
+<Depth level={2}>
+The log shows more. One order was shipped twice, because the first answer came too late and the provider sent the event again. And one order was never paid at all. Its message came from somebody who had found the address of the endpoint.
+</Depth>
+
+<Depth level={3}>
+It is tempting to keep the newest time for each order and ignore what is older. That needs a time in the event with enough precision, from one clock. Many senders give seconds, and two events can share one. A version number that counts up for each payment would work, if the sender offers it.
+</Depth>
+
+## [morph] Check, save, answer, then ask
+
+Drag the slider. The one function becomes four small steps. The receiver only checks, saves and answers. A worker does the rest later, and asks the payments API for the current state.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The <Term id="webhook-signature">signature</Term> covers three things: the id, the time and the exact bytes of the body. The <Term id="webhook-tolerance">tolerance</Term> of five minutes refuses a recorded message that is [sent again](/security/hash-mac-signature-compared/) later. The id finds repeats inside those minutes and after them.
+
+Refuse with an error if you could not save the event. Then the sender tries again, which is just what you want.
+</Depth>
+
+<Depth level={3}>
+The header names here come from Standard Webhooks, a public specification that several senders follow. Others have their own header and the same idea. There can be more than one signature in the header, separated by spaces, so that a secret can be changed without a gap.
+
+On the sending side, more care is needed. The address comes from a customer, so it might point into your own network. Send through a proxy that refuses internal addresses, do not follow redirects, and limit the time and the size of the answer. Write the event in the same transaction as the change it tells about, or some events will never exist.
+</Depth>
+
+## [walk] Follow one event
+
+A payment succeeds, and one parcel goes out. Step through it with the numbered buttons.
+
+## [again] The secret has leaked
+
+"Change the secret, and lose no event." For a day, the sender signs with both secrets, and the receiver accepts either. Then the old one is removed on both sides. The code on the right is all that the receiver needs.
+
+<Depth level={2}>
+Without this, there is a moment at which one side has the new secret and the other does not. Every event in that moment is refused. Most senders would try again later, and you would spend the evening checking.
+</Depth>
+
+<Depth level={3}>
+Build for the day after an outage as well. The receiver was down for six hours, and now six hours of events arrive together. If the endpoint only saves them, it survives. And give customers a list of past events with a cursor, so that they can fetch what they missed when your tries have run out.
+</Depth>
+
+## [play] Be the receiver
+
+Six messages are on their way to your shop. Some are repeated, one is forged, one is old, and two come in the wrong order. Choose what your receiver checks and let them arrive.
+
+Predict first.
+
+## [lens] How each language does it
+
+Two things go wrong in every language: the body is parsed before it is checked, and the signature is compared with `==`.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-webhooks" />
+
+### A message on the wire
+
+```http
+POST /hooks/payments HTTP/1.1
+Content-Type: application/json
+webhook-id: evt_2f9a
+webhook-timestamp: 1798189200
+webhook-signature: v1,<base64 of the HMAC>
+
+{"type":"payment.succeeded","payment_id":"pay_310","order_id":"ord_81"}
+```
+
+### What the sender does with an answer
+
+| Answer | Meaning | Next |
+|---|---|---|
+| Any 2xx | Accepted | Done |
+| 3xx | The address has moved | Counts as failed. The customer must update it |
+| 410 | Nobody wants this any more | Stop sending to this address |
+| 429, 502, 504 | Too much at the moment | Slow down for this receiver |
+| Other errors, or no answer in time | Failed | Try again, with growing pauses and some randomness, for days |
