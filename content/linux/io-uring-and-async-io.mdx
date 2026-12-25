@@ -1,0 +1,538 @@
+---
+title: "io_uring and asynchronous I/O"
+track: linux
+group: Files and memory
+order: 20
+summary: A program and the kernel share two rings in memory, one for requests and one for results. One system call can hand over many requests and collect many results. That changes how you ask, and the disk is as fast as before.
+intent: Recognise when many small requests justify a ring, and when a pool of threads or a plain loop does as well.
+changeRequest: "Show 256 entries on a statement page and not 10."
+languages: [go, python, typescript, rust]
+glossary: [io-uring-submission-queue, io-uring-completion-queue, completion-based-io, system-call, page-cache, thread-pool, disk-queue-depth]
+
+prerequisites: [linux/io-multiplexing-and-epoll, linux/block-layer-and-nvme]
+skills: [linux, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-io-uring-and-async-io
+  scenarios:
+    - try: "Predict, then read the 256 blocks."
+      notice: "Pool and ring finish at about the same time. The ring needs 4 calls and far less CPU for asking."
+    - try: "Set Reads at a time to 1."
+      notice: "The ring makes 256 calls, like the plain loop, and takes as long. Without a batch there is nothing to save."
+    - try: "Go back to 64 and read 1 MB each time. Then try the page cache."
+      notice: "Large reads wait for the disk's speed, whoever asks. Cached reads wait for nobody, and the plain loop is nearly as good."
+    - try: "In the lower part, queue five reads, call the kernel once and let the disk finish 4 before 2."
+      notice: "Five reads cost one system call. The results come in the order in which they finish."
+
+# before: call and wait for each block. after: two rings between program and kernel.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: page
+      kind: client
+      before: { x: 8, y: 108, w: 116, h: 50, title: Page, sub: 256 blocks }
+      after:  { x: 8, y: 108, w: 104, h: 50, title: Page, sub: 256 blocks }
+    - id: kernel
+      kind: context
+      before: { x: 200, y: 18, w: 352, h: 236, title: Kernel, sub: called for each block }
+      after:  { x: 336, y: 108, w: 96, h: 50, title: Kernel, sub: called once }
+    - id: sq
+      kind: strategy
+      appears: after
+      before: { x: 146, y: 24, w: 156, h: 50, title: "" }
+      after:  { x: 146, y: 24, w: 156, h: 50, title: Submission, sub: ring of requests }
+    - id: cq
+      kind: concrete
+      before: { x: 226, y: 92, w: 300, h: 46, title: "call, wait, return", sub: 256 times }
+      after:  { x: 146, y: 194, w: 156, h: 50, title: Completion, sub: ring of results }
+    - id: disk
+      kind: concrete
+      before: { x: 226, y: 164, w: 300, h: 46, title: disk, sub: one read at a time }
+      after:  { x: 468, y: 108, w: 84, h: 50, title: Disk, sub: many reads }
+  edges:
+    - { from: page, to: sq }
+    - { from: sq, to: kernel }
+    - { from: kernel, to: disk }
+    - { from: kernel, to: cq }
+    - { from: cq, to: page }
+
+code:
+  go:
+    before:
+      file: blocks.go
+      source: |
+        // blocks.go: read the entries of one statement page from the ledger file
+        const blockSize = 4096
+        const pageSize = 10
+
+        func readBlocks(f *os.File, offsets []int64) ([][]byte, error) {
+            blocks := make([][]byte, len(offsets))
+            for i, off := range offsets {
+                blocks[i] = make([]byte, blockSize)
+                if _, err := f.ReadAt(blocks[i], off); err != nil {
+                    return nil, err
+                }
+            }
+            return blocks, nil
+        }
+      roles: { page: [3, 6], kernel: [5, 14], cq: [7, 12], disk: [9, 9] }
+      change:
+        - { line: 3, replace: "const pageSize = 256 // was 10. Every entry is its own read" }
+    after:
+      file: blocks.go
+      source: |
+        // Uses github.com/pawelgaczynski/giouring. One goroutine at a time per ring.
+        func readBlocks(ring *giouring.Ring, f *os.File, offsets []uint64) ([][]byte, error) {
+            blocks := make([][]byte, len(offsets))
+            for i, off := range offsets { // the ring has room for a page
+                blocks[i] = make([]byte, blockSize)
+                sqe := ring.GetSQE()
+                sqe.PrepareRead(int(f.Fd()), uintptr(unsafe.Pointer(&blocks[i][0])), blockSize, off)
+                sqe.SetData64(uint64(i)) // comes back with the result
+            }
+            if _, err := ring.SubmitAndWait(uint32(len(offsets))); err != nil {
+                return nil, err // close this ring, the requests are still in it
+            }
+
+            var failed error
+            for left := len(offsets); left > 0; {
+                cqe, err := ring.WaitCQE() // no system call if a result is there
+                if err == unix.EINTR {
+                    continue // a signal, and the reads go on
+                } else if err != nil {
+                    log.Fatal(err) // the kernel may still write to the blocks
+                }
+                if cqe.Res != blockSize {
+                    failed = fmt.Errorf("entry %d: result %d", cqe.GetData64(), cqe.Res)
+                }
+                ring.CQESeen(cqe)
+                left--
+            }
+            return blocks, failed
+        }
+      roles: { page: [2, 28], sq: [4, 9], queue: [4, 9], kernel: [10, 12], disk: [10, 12], submit: [10, 12], cq: [14, 28], collect: [14, 28] }
+    again:
+      file: shell
+      source: |
+        # $ strace -c -f ./statements        # one page, 256 entries
+        # calls  syscall
+        #     1  io_uring_enter
+        #        (it was 256 pread64)
+    cost:
+      before: { text: "256 calls, 256 waits · 20 ms", value: 0.9 }
+      after: { text: "1 call, one wait · under 1 ms", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: 'The Go runtime does not use io_uring, and the packages for it are made by others. `ReadAt` on a file blocks a thread, so goroutines with a limit are a pool of threads. For most services that is the right answer, with no unsafe code. Use a ring only if a profile shows that system calls and thread switches cost you real CPU.'
+      seenIn: '`os.File.ReadAt` in an `errgroup` with `SetLimit`, or packages such as `giouring`.'
+
+  python:
+    before:
+      file: blocks.py
+      source: |
+        # blocks.py: read the entries of one statement page from the ledger file
+        BLOCK = 4096
+        PAGE_SIZE = 10
+
+        def read_blocks(fd: int, offsets: list[int]) -> list[bytes]:
+            blocks = []
+            for offset in offsets:
+                block = os.pread(fd, BLOCK, offset)
+                if len(block) != BLOCK:
+                    raise EOFError(offset)
+                blocks.append(block)
+            return blocks
+      roles: { page: [3, 5], kernel: [5, 12], cq: [7, 11], disk: [8, 8] }
+      change:
+        - { line: 3, replace: "PAGE_SIZE = 256  # was 10. Every entry is its own read" }
+    after:
+      file: blocks.py
+      source: |
+        # Uses the liburing package (Python 3.14, Linux 6.17). One thread at a time per ring.
+        def read_blocks(ring: Ring, fd: int, offsets: list[int]) -> list[bytearray]:
+            blocks = [bytearray(BLOCK) for _ in offsets]
+            for i, offset in enumerate(offsets):  # the ring has room for a page
+                sqe = io_uring_get_sqe(ring)
+                io_uring_prep_read(sqe, fd, blocks[i], offset)
+                sqe.user_data = i  # comes back with the result
+            io_uring_submit_and_wait(ring, len(offsets))
+
+            failed: Exception | None = None
+            cqe = Cqe()
+            left = len(offsets)
+            while left:  # collect all of them, also after an error
+                try:
+                    io_uring_wait_cqe(ring, cqe)
+                except InterruptedError:
+                    continue  # a signal, and the reads go on
+                entry = cqe[0]
+                try:
+                    if entry.res != BLOCK:  # res raises the OSError of a failed read
+                        failed = EOFError(offsets[entry.user_data])
+                except OSError as error:
+                    failed = error
+                io_uring_cqe_seen(ring, entry)
+                left -= 1
+            if failed:
+                raise failed
+            return blocks
+      roles: { page: [2, 28], sq: [4, 7], queue: [4, 7], kernel: [8, 8], disk: [8, 8], submit: [8, 8], cq: [10, 28], collect: [10, 28] }
+    again:
+      file: shell
+      source: |
+        # $ strace -c -f python3 statements.py   # one page, 256 entries
+        # calls  syscall
+        #     1  io_uring_enter
+        #        (it was 256 pread64)
+    cost:
+      before: { text: "256 calls, 256 waits · 20 ms", value: 0.9 }
+      after: { text: "1 call, one wait · under 1 ms", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: 'The standard library has nothing for io_uring, and `asyncio` waits with epoll. A `ThreadPoolExecutor` with `os.pread` keeps the disk just as busy, since `pread` releases the GIL while it waits. The interpreter costs more per block than the system call does. So the ring rarely pays here, unless a library does the whole work below Python.'
+      seenIn: '`os.pread` with `ThreadPoolExecutor(max_workers=64)`, `os.preadv`, and the `liburing` package.'
+
+  typescript:
+    before:
+      file: blocks.ts
+      source: |
+        // blocks.ts: read the entries of one statement page from the ledger file
+        const BLOCK = 4096;
+        const PAGE_SIZE = 10;
+
+        async function readBlocks(file: FileHandle, offsets: number[]): Promise<Buffer[]> {
+          const blocks: Buffer[] = [];
+          for (const offset of offsets) {
+            const block = Buffer.alloc(BLOCK);
+            const { bytesRead } = await file.read(block, 0, BLOCK, offset);
+            if (bytesRead !== BLOCK) throw new Error(`short read at ${offset}`);
+            blocks.push(block);
+          }
+          return blocks;
+        }
+      roles: { page: [3, 5], kernel: [5, 14], cq: [7, 12], disk: [9, 9] }
+      change:
+        - { line: 3, replace: "const PAGE_SIZE = 256; // was 10. Every entry is its own read" }
+    after:
+      file: blocks.ts
+      source: |
+        // Node.js offers no ring, so its pool of threads has to do. Start it with
+        // UV_THREADPOOL_SIZE=64, or only 4 reads run at a time.
+        async function readBlocks(file: FileHandle, offsets: number[]): Promise<Buffer[]> {
+          const reads = offsets.map(async (offset) => { // starts all of them
+            const block = Buffer.alloc(BLOCK);
+            const { bytesRead } = await file.read(block, 0, BLOCK, offset);
+            if (bytesRead !== BLOCK) throw new Error(`short read at ${offset}`);
+            return block;
+          });
+          return Promise.all(reads); // in the order of the offsets
+        }
+      roles: { page: [3, 10], sq: [4, 6], queue: [4, 6], kernel: [6, 6], disk: [6, 6], submit: [6, 6], cq: [7, 10], collect: [7, 10] }
+    again:
+      file: shell
+      source: |
+        # $ strace -c -f node statements.js   # one page, 256 entries
+        # still 256 reads, now up to 64 at a time,
+        # and futex calls to wake the pool's threads
+    cost:
+      before: { text: "256 calls, 256 waits · 20 ms", value: 0.9 }
+      after: { text: "256 calls, 64 at a time · about 1 ms", value: 0.14 }
+    lens:
+      need: 1
+      needLabel: Rare
+      note: 'Files go through a pool of threads in libuv, with 4 threads unless you set `UV_THREADPOOL_SIZE`. libuv used io_uring for some file operations from version 1.45 and went back to the pool in 1.49. A program that embeds libuv can switch it on. So in Node.js you get the overlap of many reads, which is most of the gain, and not the saved calls.'
+      seenIn: '`UV_THREADPOOL_SIZE`, `filehandle.read`, and `UV_LOOP_USE_IO_URING_SQPOLL` in libuv.'
+
+  rust:
+    before:
+      file: blocks.rs
+      source: |
+        // blocks.rs: read the entries of one statement page from the ledger file
+        const BLOCK: usize = 4096;
+        const PAGE_SIZE: usize = 10;
+
+        fn read_blocks(file: &File, offsets: &[u64]) -> io::Result<Vec<Vec<u8>>> {
+            offsets
+                .iter()
+                .map(|&offset| {
+                    let mut block = vec![0; BLOCK];
+                    file.read_exact_at(&mut block, offset)?; // std::os::unix::fs::FileExt
+                    Ok(block)
+                })
+                .collect()
+        }
+      roles: { page: [3, 5], kernel: [5, 14], cq: [6, 13], disk: [10, 10] }
+      change:
+        - { line: 3, replace: "const PAGE_SIZE: usize = 256; // was 10. Every entry is its own read" }
+    after:
+      file: blocks.rs
+      source: |
+        /// Uses the io-uring crate.
+        fn read_blocks(ring: &mut IoUring, file: &File, offsets: &[u64]) -> io::Result<Vec<Vec<u8>>> {
+            assert!(offsets.len() <= ring.params().sq_entries() as usize);
+            let mut blocks = vec![vec![0u8; BLOCK]; offsets.len()];
+            for (i, (block, &offset)) in blocks.iter_mut().zip(offsets).enumerate() {
+                let read = opcode::Read::new(types::Fd(file.as_raw_fd()), block.as_mut_ptr(), BLOCK as u32)
+                    .offset(offset)
+                    .build()
+                    .user_data(i as u64); // comes back with the result
+                // SAFETY: the blocks live until all results are in, see below
+                unsafe { ring.submission().push(&read) }.expect("room for a page");
+            }
+            while ring.completion().len() < offsets.len() {
+                if let Err(e) = ring.submit_and_wait(offsets.len()) {
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        std::process::abort(); // the kernel may still write to the blocks
+                    }
+                }
+            }
+            let mut failed = Ok(());
+            for cqe in ring.completion() {
+                if cqe.result() != BLOCK as i32 { // a negative result is an errno
+                    failed = Err(io::Error::other(format!("entry {}: {}", cqe.user_data(), cqe.result())));
+                }
+            }
+            failed.map(|()| blocks)
+        }
+      roles: { page: [2, 26], sq: [5, 12], queue: [5, 12], kernel: [13, 19], disk: [13, 19], submit: [13, 19], cq: [20, 26], collect: [20, 26] }
+    again:
+      file: shell
+      source: |
+        # $ strace -c -f ./statements        # one page, 256 entries
+        # calls  syscall
+        #     1  io_uring_enter
+        #        (it was 256 pread64)
+    cost:
+      before: { text: "256 calls, 256 waits · 20 ms", value: 0.9 }
+      after: { text: "1 call, one wait · under 1 ms", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'Rust is where you meet rings most, in databases and storage engines. The `io-uring` crate is a thin layer, and pushing a request is unsafe, because the compiler cannot know how long the kernel uses the buffer. `tokio-uring` solves that by taking ownership of the buffer and giving it back with the result. With plain tokio, `spawn_blocking` is the pool of threads.'
+      seenIn: 'The `io-uring` and `tokio-uring` crates, and `FileExt::read_exact_at` with a thread pool.'
+
+walk:
+  - text:
+      go: "The page needs 256 blocks. For each one the program writes an entry into the submission ring. It says which file, where, how much and into which memory. This is ordinary writing to memory."
+      python: "The page needs 256 blocks. For each one the program writes an entry into the submission ring. It says which file, where, how much and into which memory. This is ordinary writing to memory."
+      typescript: "The page needs 256 blocks. Node.js has no ring, so each read becomes a job in the queue of libuv's thread pool. The queue is in the memory of the process, and nothing has asked the kernel yet."
+      rust: "The page needs 256 blocks. For each one the program writes an entry into the submission ring. It says which file, where, how much and into which memory. This is ordinary writing to memory."
+    nodes: [page, sq]
+    edges: [page>sq]
+    role: queue
+  - text:
+      go: "One system call tells the kernel to look at the ring. It takes all 256 entries and starts the reads. The same call waits until the results are there."
+      python: "One system call tells the kernel to look at the ring. It takes all 256 entries and starts the reads. The same call waits until the results are there."
+      typescript: "Up to 64 threads take a job each and call the kernel for it. That is one system call per block, and the threads wait next to each other."
+      rust: "One system call tells the kernel to look at the ring. It takes all 256 entries and starts the reads. The same call waits until the results are there."
+    nodes: [sq, kernel]
+    edges: [sq>kernel]
+    role: submit
+  - text: "The disk has many reads to work on and does them side by side. This is where the time goes down, from 256 waits in a row to a few."
+    nodes: [kernel, disk]
+    edges: [kernel>disk]
+    role: submit
+  - text:
+      go: "Each finished read puts an entry into the completion ring, in the order in which they finish. The program reads them from memory. The number it gave each request says which block it was."
+      python: "Each finished read puts an entry into the completion ring, in the order in which they finish. The program reads them from memory. The number it gave each request says which block it was."
+      typescript: "Each finished read is reported to the event loop, in the order in which they finish. Promise.all puts the blocks back in the order of the offsets."
+      rust: "Each finished read puts an entry into the completion ring, in the order in which they finish. The program reads them from memory. The number it gave each request says which block it was."
+    nodes: [kernel, cq, page]
+    edges: [kernel>cq, cq>page]
+    role: collect
+
+checks:
+  overview:
+    question: What does io_uring save?
+    options:
+      - text: System calls. Requests and results pass through shared memory, and one call can cover many of them.
+        correct: true
+        why: Right. The program writes requests and reads results without entering the kernel for each. The work on the disk is the same.
+      - text: Time on the disk, because the kernel reads faster this way.
+        why: A read takes as long as before. Many reads at once finish sooner together, and threads can do that too.
+      - text: Memory, because nothing has to be copied.
+        why: The rings hold only requests and results. A normal read still copies the data from the page cache into your buffer.
+  engineer:
+    question: "A backup job reads one large file from start to end in blocks of 4 MB. The disk is at its maximum speed. What would io_uring change?"
+    options:
+      - text: Next to nothing. There are few calls, and the disk is what it waits for.
+        correct: true
+        why: Right. A call costs less than a microsecond, and 4 MB take more than a millisecond at 3 GB a second. A ring pays when requests are many and small.
+      - text: It would finish several times faster, because the reads overlap.
+        why: Overlap helps while the disk has nothing to do between requests. Here it is busy all the time.
+      - text: It would need less disk traffic.
+        why: The file has the same size. How you ask does not change what has to be read.
+  deep:
+    question: "A function queues reads into buffers on the heap, submits them, gets an error from the third result and returns at once. The buffers are freed. What can happen?"
+    options:
+      - text: The kernel writes the remaining results into memory that now belongs to something else.
+        correct: true
+        why: Right. A submitted read holds only an address. Until its completion arrives the buffer belongs to the kernel, so wait for all of them, or cancel them and wait for that.
+      - text: Nothing, because the kernel stops requests when their buffer is freed.
+        why: The kernel does not know about free. For it the address is still part of the process's memory.
+      - text: The remaining reads fail with EFAULT.
+        why: That happens only if the page is no longer mapped. A freed block on the heap usually is, and then the data is silently overwritten.
+
+reference:
+  roles:
+    - role: Submission ring
+      example: "SQ, filled with SQEs"
+      job: Holds requests. The program adds at the tail, and the kernel takes from the head.
+    - role: Completion ring
+      example: "CQ, filled with CQEs"
+      job: Holds results. The kernel adds at the tail, and the program takes from the head.
+    - role: io_uring_enter
+      example: "submit 256, wait for 256"
+      job: The one system call. It hands over what is queued, waits for results, or does both.
+    - role: user_data
+      example: "the number of the block"
+      job: Comes back unchanged with the result. It is how you know which request finished.
+    - role: Result
+      example: "4096, or -5 for EIO"
+      job: What the system call would have returned, with errors as negative numbers.
+  useWhen:
+    - Requests are many, small and come in groups. Databases, storage engines and busy proxies look like this.
+    - A profile shows real CPU time in system calls or in switching between threads.
+    - You need files and sockets in one loop. epoll does not work for regular files, and a ring takes both.
+  avoidWhen:
+    - Each result decides the next request. Then there is one request at a time, and a ring only adds code.
+    - The data is in the page cache or the reads are large. A plain loop or a few threads do as well.
+    - Your platform forbids it. Docker's default profile refuses the call, and some systems turn it off with a setting.
+  tradeoffs:
+    - Buffers must stay where they are until the result arrives. That is easy to get wrong in every language.
+    - Results come in any order, and errors come as numbers in them. The code around a ring is longer than the loop it replaces.
+    - The kernel side is large and new, and it has had many security bugs. That is a risk for hosts that run other people's code.
+  lookalikes:
+    - name: epoll
+      how: Tells you that a socket is ready, and you make the call yourself. A ring makes the call for you and tells you the result.
+    - name: Pool of threads
+      how: Gives the same overlap, with one system call per request and the cost of waking threads.
+    - name: Linux AIO (io_submit)
+      how: An older interface with batches. For files it is asynchronous in practice only with O_DIRECT.
+---
+
+## [concept] io_uring and asynchronous I/O
+
+**A program and the kernel share two rings in memory. The program writes requests into one and reads results from the other. So one system call can hand over many requests, and collecting the results often needs none.**
+
+A normal read is a conversation. You ask, wait and get an answer, and then you ask again. With a ring you write a whole list and pick up the answers as they come. The disk does the same work either way.
+
+<Depth level={2}>
+There are two gains, and it helps to keep them apart. Many requests can be under way at once, so the disk always has something to do. Threads give you that as well. And asking gets cheaper, because one call covers many requests. That part only the ring gives you.
+
+It pays when requests are many and small. With one request at a time, or with large ones, there is little to save.
+</Depth>
+
+<Depth level={3}>
+This is <Term id="completion-based-io">completion-based I/O</Term>. epoll is about readiness. It says that a read would not block, and leaves the reading to you. For regular files that question makes no sense, since they always count as ready. A ring takes the operation itself, so it works for files, sockets, `fsync`, `openat` and many more.
+
+io_uring arrived with Linux 5.1. The simple read and write requests used here came with 5.6, and nearly every version since has added something.
+</Depth>
+
+## [problem] Ten blocks, one after the other
+
+A ledger keeps its entries in one large file. An index gives the position of each entry of an account. To show a statement page, the service reads the 4 KB block of each entry.
+
+There are ten entries on a page and a fast disk below. A read takes about 80 µs, so the page needs less than a millisecond.
+
+<Depth level={2}>
+The loop is easy to read, and every error is next to the line that caused it. For ten blocks nothing else is worth writing. If the blocks are in the <Term id="page-cache">page cache</Term>, the disk is not involved at all.
+</Depth>
+
+<Depth level={3}>
+The entries of one account are spread over the file, so the kernel's readahead does not help. Each block is a request of its own, and the disk has exactly one to work on at any time. A modern NVMe disk can work on many at once, so most of it is idle while the program waits.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** show 256 entries on a statement page and not 10.
+
+One number changes. Now there are 256 reads in a row, and each has to finish before the next is asked for. The page takes 20 ms from the disk alone. The disk's graph says that it is hardly used.
+
+<Depth level={2}>
+Nearly all of the 20 ms is waiting, and very little is the cost of the calls. A <Term id="system-call">system call</Term> takes well under a microsecond, so 256 of them are perhaps a tenth of a millisecond. Whoever says "too many system calls" here has the wrong number in mind. The first problem is that nothing overlaps.
+</Depth>
+
+<Depth level={3}>
+The calls become the problem at the next step. A server that does 500,000 small reads a second, with threads, spends whole CPUs on entering the kernel and on putting threads to sleep and waking them. That is the case io_uring was built for. The author's own measurements show more than a million 4 KB reads a second on a single core, which no loop of blocking calls could ask for.
+</Depth>
+
+## [morph] A list in, a list out
+
+Drag the slider. The conversation turns into two rings. The program writes 256 requests, calls the kernel once and finds 256 results.
+
+<Lang only="typescript">Node.js gives you no ring. The code uses its pool of threads, which brings the overlap, and that is most of the gain here. Read the two rings in the picture as libuv's list of jobs and list of finished ones.</Lang>
+
+<Depth level={2}>
+Look at what the code has to do now. It numbers its requests, because the answers come in any order. It collects all results even after an error, because a result left in the ring would turn up in the next page. And it keeps every buffer alive until its read is finished.
+</Depth>
+
+<Depth level={3}>
+Each ring has a head and a tail. The program moves the tail of the submission ring after it has written an entry, with a store that other cores see in the right order. The kernel moves the head. In the completion ring the roles are swapped. As each index has only one writer, no lock is needed between the two sides. Between your own threads it is, so give each thread its own ring.
+</Depth>
+
+## [walk] Follow one page
+
+256 blocks, from the list of positions to the finished page. Step through it with the numbered buttons.
+
+<Depth level={3}>
+What does the kernel do when a read cannot finish at once? It first tries every request without blocking. A block in the page cache is copied right there, and its result is ready before the call returns. If the operation has to wait and cannot be left to an interrupt, a worker thread inside the kernel does it. So with io_uring there may still be threads. They are the kernel's, and you do not manage them.
+</Depth>
+
+## [again] The same page, one call
+
+The page needs one call. The disk works on many reads at once and is done in under a millisecond.
+
+<Lang only="typescript">With the pool there are still 256 calls. The page is about as fast, and it costs a few more CPU cycles.</Lang>
+
+<Depth level={2}>
+A pool of 64 threads would have been nearly as fast. If this is one page now and then, take the pool. The ring earns its place when the machine does this all day and the CPU spent on asking is a line in the profile.
+</Depth>
+
+<Depth level={3}>
+The last call can go too. With `IORING_SETUP_SQPOLL` a kernel thread watches the submission ring, and the program enters the kernel only to wake that thread after a quiet time. It costs CPU while it watches. Registered files and buffers save further work per request, because the kernel looks them up once. Measure each of these before you keep it.
+</Depth>
+
+## [play] Ask in different ways
+
+Read 256 blocks with a loop, a pool and a ring. Change the size of the reads and how many go at once. Below it, work a small ring by hand and count the calls.
+
+## [lens] Who uses a ring for you
+
+You will rarely write to a ring yourself. Databases and runtimes do it, or decide not to. It is worth knowing which.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+The important step, many requests at once, is available in every language without a ring. Take that one first and measure again.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-io-uring-and-async-io" />
+
+### Loop, pool or ring
+
+| | Plain loop | Pool of threads | Ring |
+|---|---|---|---|
+| Reads at a time | 1 | One per thread | As many as fit in the ring |
+| System calls for n reads | n | n, and more to wake threads | n divided by the batch |
+| Order of results | As asked | As they finish | As they finish |
+| Buffers | Yours after each call | Yours after each call | The kernel's until the result |
+| Good for | Few reads, cached data | Most services | Many small requests, all day |
+
+### Why it is turned off in some places
+
+A request in a ring is not a system call, so a [seccomp filter](/linux/permissions-capabilities-and-seccomp/) does not see it. And the code behind it is large. In 2023 Google reported that 60% of the submissions to its kernel exploit programme used io_uring, and limited it in several products.
+
+An administrator can turn it off with `kernel.io_uring_disabled`. At 0 everyone may create rings, which is the kernel's default. At 1 only privileged processes and one group may, and at 2 nobody. The call then fails with `EPERM`. A program that uses a ring should be able to fall back to threads.
