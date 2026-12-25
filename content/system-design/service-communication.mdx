@@ -1,0 +1,586 @@
+---
+title: "Synchronous calls, events and shared data"
+track: system-design
+group: Building blocks
+order: 20
+summary: When a service calls another and waits, both must be up at that moment, and the waits add up along the chain. A message in a queue removes that link. Then "accepted" no longer means "done", and somebody has to tell the user the difference.
+intent: For each call behind a user's click, decide whether the user has to wait for the answer, and word the reply so that it is true either way.
+changeRequest: The parcel company's service was down for 20 minutes this morning, and we sold nothing. Customers must be able to order while it is down.
+languages: [go, python, typescript, rust]
+glossary: [temporal-coupling, accepted-reply, thin-event, event-carried-state, transactional-outbox, at-least-once-delivery, tolerant-reader, expand-and-contract]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/microservice-boundaries]
+skills: [microservices, messaging]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-service-communication
+  scenarios:
+    - try: "Look at the first hour, then turn only Book parcel into a message."
+      notice: "The 17 lost orders come back. The page still says that the parcel is booked, and for 17 customers that is not true yet."
+    - try: "Predict, then choose All as messages."
+      notice: "The page takes 0.04 s and never shows an error. 26 customers read something untrue, and six of them have a declined card."
+    - try: "Change the text on the page to what is done and what is to come."
+      notice: "Nobody is misled any more. Nine customers still hear a no after they have left, because stock and card were not waited for."
+    - try: "Find the setting with nothing lost, nothing untrue and nothing cancelled. Then take the queue down."
+      notice: "Wait for stock and card, send the rest. With the queue down, orders are lost again. One link is left, to the queue."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: customer
+      kind: client
+      before: { x: 8, y: 30, w: 100, h: 52, title: Customer, sub: waits for all }
+      after:  { x: 8, y: 30, w: 100, h: 52, title: Customer, sub: waits for two }
+    - id: orders
+      kind: context
+      before: { x: 146, y: 14, w: 300, h: 244, title: Order service, sub: one call after another }
+      after:  { x: 162, y: 30, w: 126, h: 52, title: Orders, sub: asks and saves }
+    - id: stock
+      kind: concrete
+      before: { x: 168, y: 66, w: 256, h: 34, title: wait for stock }
+      after:  { x: 420, y: 10, w: 130, h: 44, title: Stock, sub: can say no }
+    - id: payment
+      kind: concrete
+      before: { x: 168, y: 108, w: 256, h: 34, title: wait for the card }
+      after:  { x: 420, y: 70, w: 130, h: 44, title: Payment, sub: can say no }
+    - id: queue
+      kind: strategy
+      appears: after
+      before: { x: 162, y: 160, w: 126, h: 52, title: "" }
+      after:  { x: 162, y: 160, w: 126, h: 52, title: Queue, sub: keeps messages }
+    - id: parcel
+      kind: concrete
+      before: { x: 168, y: 150, w: 256, h: 34, title: wait for the parcel }
+      after:  { x: 420, y: 160, w: 130, h: 52, title: Parcel worker, sub: books later }
+    - id: page
+      kind: concrete
+      before: { x: 168, y: 192, w: 256, h: 26, title: then answer }
+      after:  { x: 8, y: 160, w: 100, h: 52, title: Order page, sub: tells the rest }
+    - id: backlog
+      kind: concrete
+      appears: change
+      before: { x: 168, y: 225, w: 256, h: 26, title: 20 minutes without parcels }
+      after:  { x: 310, y: 222, w: 150, h: 40, title: 17 orders wait, sub: none is lost }
+  edges:
+    - { from: customer, to: orders }
+    - { from: orders, to: stock }
+    - { from: orders, to: payment }
+    - { from: orders, to: queue }
+    - { from: queue, to: parcel }
+    - { from: customer, to: page }
+
+# ---------------------------------------------------------------- code
+
+code:
+  go:
+    before:
+      file: "place_order.go"
+      source: |
+        // place_order.go
+        func (s *Orders) Place(ctx context.Context, o Order) (Reply, error) {
+            if err := s.stock.Reserve(ctx, o.ID, o.Items); err != nil {
+                return Reply{}, err
+            }
+            if err := s.payments.Charge(ctx, o.ID, o.Total); err != nil {
+                return Reply{}, err
+            }
+            if err := s.parcels.Book(ctx, o.ID, o.Address); err != nil {
+                return Reply{}, err
+            }
+            if err := s.db.SaveOrder(ctx, o); err != nil {
+                return Reply{}, err
+            }
+            return Reply{
+                Status: http.StatusCreated,
+                Text:   "Order confirmed. Your parcel is booked.",
+            }, nil
+        }
+      roles: { customer: [15, 18], orders: [2, 18], stock: [3, 5], payment: [6, 8], parcel: [9, 11], queue: [9, 11], page: [15, 18], backlog: [9, 11] }
+      change:
+        - { line: 10, replace: "        log.Printf(\"parcel: %v\", err) // the quick fix: nobody books it later" }
+    after:
+      file: "place_order.go · parcel_worker.go"
+      source: |
+        // place_order.go
+        func (s *Orders) Place(ctx context.Context, o Order) (Reply, error) {
+            if err := s.stock.Reserve(ctx, o.ID, o.Items); err != nil {
+                return Reply{}, err // sold out: the customer must hear it now
+            }
+            if err := s.payments.Charge(ctx, o.ID, o.Total); err != nil {
+                return Reply{}, err // declined: the same
+            }
+            o.Parcel = "waiting"
+            // one commit for the order and the message that is now owed
+            if err := s.db.SaveOrder(ctx, o, Message{"parcel.wanted", o.ID}); err != nil {
+                return Reply{}, err
+            }
+            return Reply{
+                Status:   http.StatusAccepted,
+                Location: "/orders/" + o.ID,
+                Text:     "Paid. We will email you when your parcel is booked.",
+            }, nil
+        }
+
+        // parcel_worker.go
+        // OnParcelWanted may see the same message twice. Book uses the order ID as
+        // its key, so a repeat returns the same parcel.
+        func (s *Orders) OnParcelWanted(ctx context.Context, orderID string) error {
+            o, err := s.db.Order(ctx, orderID)
+            if err != nil {
+                return err
+            }
+            if err := s.parcels.Book(ctx, o.ID, o.Address); err != nil {
+                return err // the queue keeps the message and offers it again
+            }
+            // the order page reads this, and the mailer gets the message
+            return s.db.SetParcel(ctx, o.ID, "booked", Message{"parcel.booked", o.ID})
+        }
+      roles: { customer: [14, 18], orders: [2, 18], stock: [3, 5], payment: [6, 8], queue: [10, 11], parcel: [24, 33], page: [32, 33], backlog: [29, 31], ask: [3, 7], save: [9, 11], reply: [15, 17], work: [25, 30], tell: [32, 33] }
+    again:
+      file: "one morning · the log"
+      source: |
+        // the parcel company is down from 10:20 to 10:40
+        10:26  order o_812   card charged, 202 Accepted
+               page: "Paid. We will email you when your parcel is booked."
+        10:41  o_812         parcel booked, 15 minutes late
+               page: "Paid. Your parcel is booked."
+        orders lost: 0       untrue pages: 0
+    cost:
+      before: { text: "17 paid orders told that a parcel is booked", value: 0.9 }
+      after: { text: "0 orders lost · 0 untrue pages · 1 worker", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "A blocking call is an ordinary method call with a `context.Context`, so waiting is what you get without deciding. `go s.parcels.Book(...)` is no substitute for a queue. The goroutine lives in this process and is gone after a deploy, and `net/http` cancels the request's context as soon as the handler returns."
+      seenIn: "`http.StatusAccepted`. `context.WithTimeout` around each call that is waited for. A `jobs` or `outbox` table read by a worker."
+
+  python:
+    before:
+      file: "place_order.py"
+      source: |
+        # place_order.py
+        class Orders:
+            async def place(self, order: Order) -> Reply:
+                await self.stock.reserve(order.id, order.items)
+                await self.payments.charge(order.id, order.total)
+                await self.parcels.book(order.id, order.address)
+                await self.db.save_order(order)
+                return Reply(
+                    status=201,
+                    text="Order confirmed. Your parcel is booked.",
+                )
+      roles: { customer: [8, 11], orders: [3, 11], stock: [4, 4], payment: [5, 5], parcel: [6, 6], queue: [6, 6], page: [8, 11], backlog: [6, 6] }
+      change:
+        - { line: 6, replace: "        try:" }
+        - { after: 6, add: ["            await self.parcels.book(order.id, order.address)", "        except ParcelServiceDown:", "            log.exception(\"parcel\")  # the quick fix: nobody books it later"] }
+    after:
+      file: "place_order.py · parcel_worker.py"
+      source: |
+        # place_order.py
+        class Orders:
+            async def place(self, order: Order) -> Reply:
+                # sold out or declined: the exception reaches the customer now
+                await self.stock.reserve(order.id, order.items)
+                await self.payments.charge(order.id, order.total)
+                order.parcel = "waiting"
+                # one commit for the order and the message that is now owed
+                await self.db.save_order(order, Message("parcel.wanted", order.id))
+                return Reply(
+                    status=202,
+                    location=f"/orders/{order.id}",
+                    text="Paid. We will email you when your parcel is booked.",
+                )
+
+            # parcel_worker.py
+            async def on_parcel_wanted(self, order_id: str) -> None:
+                """May see the same message twice. The order ID is the booking's key,
+                so a repeat returns the same parcel."""
+                order = await self.db.order(order_id)
+                # if this raises, the queue keeps the message and offers it again
+                await self.parcels.book(order.id, order.address)
+                # the order page reads this, and the mailer gets the message
+                await self.db.set_parcel(order.id, "booked", Message("parcel.booked", order.id))
+      roles: { customer: [10, 14], orders: [3, 14], stock: [5, 5], payment: [6, 6], queue: [8, 9], parcel: [17, 24], page: [23, 24], backlog: [21, 22], ask: [4, 6], save: [7, 9], reply: [11, 13], work: [20, 22], tell: [23, 24] }
+    again:
+      file: "one morning · the log"
+      source: |
+        # the parcel company is down from 10:20 to 10:40
+        10:26  order o_812   card charged, 202 Accepted
+               page: "Paid. We will email you when your parcel is booked."
+        10:41  o_812         parcel booked, 15 minutes late
+               page: "Paid. Your parcel is booked."
+        orders lost: 0       untrue pages: 0
+    cost:
+      before: { text: "17 paid orders told that a parcel is booked", value: 0.9 }
+      after: { text: "0 orders lost · 0 untrue pages · 1 worker", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "`await` frees the event loop for other requests. The customer of this request still waits, and the called service still has to be up. `asyncio.create_task` ends the wait and keeps the work only in memory, so a restart loses it. For work that is owed, use a queue or a table."
+      seenIn: "`status_code=202` in FastAPI. Celery and Dramatiq tasks with a broker. `asyncio.timeout` around each call that is waited for."
+
+  typescript:
+    before:
+      file: "placeOrder.ts"
+      source: |
+        // placeOrder.ts
+        export class Orders {
+          constructor(private readonly deps: Deps) {}
+
+          async place(order: Order): Promise<Reply> {
+            const { stock, payments, parcels, db } = this.deps;
+            await stock.reserve(order.id, order.items);
+            await payments.charge(order.id, order.total);
+            await parcels.book(order.id, order.address);
+            await db.saveOrder(order);
+            return {
+              status: 201,
+              text: "Order confirmed. Your parcel is booked.",
+            };
+          }
+        }
+      roles: { customer: [11, 14], orders: [5, 14], stock: [7, 7], payment: [8, 8], parcel: [9, 9], queue: [9, 9], page: [11, 14], backlog: [9, 9] }
+      change:
+        - { line: 9, replace: "    // the quick fix: carry on. The error is gone, and nobody books it later." }
+        - { after: 9, add: ["    await parcels.book(order.id, order.address).catch((e) => console.error(e));"] }
+    after:
+      file: "placeOrder.ts · parcelWorker.ts"
+      source: |
+        // placeOrder.ts
+        export class Orders {
+          constructor(private readonly deps: Deps) {}
+
+          async place(order: Order): Promise<Reply> {
+            const { stock, payments, db } = this.deps;
+            // sold out or declined: the error reaches the customer now
+            await stock.reserve(order.id, order.items);
+            await payments.charge(order.id, order.total);
+            // one commit for the order and the message that is now owed
+            await db.saveOrder({ ...order, parcel: "waiting" }, { topic: "parcel.wanted", id: order.id });
+            return {
+              status: 202,
+              location: `/orders/${order.id}`,
+              text: "Paid. We will email you when your parcel is booked.",
+            };
+          }
+
+          // parcelWorker.ts
+          /** May see the same message twice. The order ID is the booking's key, so a repeat returns the same parcel. */
+          async onParcelWanted(orderId: string): Promise<void> {
+            const { parcels, db } = this.deps;
+            const order = await db.order(orderId);
+            // if this throws, the queue keeps the message and offers it again
+            await parcels.book(order.id, order.address);
+            // the order page reads this, and the mailer gets the message
+            await db.setParcel(order.id, "booked", { topic: "parcel.booked", id: order.id });
+          }
+        }
+      roles: { customer: [12, 16], orders: [5, 16], stock: [8, 8], payment: [9, 9], queue: [10, 11], parcel: [21, 27], page: [26, 27], backlog: [24, 25], ask: [7, 9], save: [10, 11], reply: [13, 15], work: [23, 25], tell: [26, 27] }
+    again:
+      file: "one morning · the log"
+      source: |
+        // the parcel company is down from 10:20 to 10:40
+        10:26  order o_812   card charged, 202 Accepted
+               page: "Paid. We will email you when your parcel is booked."
+        10:41  o_812         parcel booked, 15 minutes late
+               page: "Paid. Your parcel is booked."
+        orders lost: 0       untrue pages: 0
+    cost:
+      before: { text: "17 paid orders told that a parcel is booked", value: 0.9 }
+      after: { text: "0 orders lost · 0 untrue pages · 1 worker", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Leaving out `await` looks like sending a message. The call then runs in this process with nobody to notice its failure, and by default Node.js ends the process on an unhandled rejection. `Promise.all` lets independent calls overlap, so the user waits for the slowest one instead of the sum. All of them still have to be up."
+      seenIn: "`res.status(202).location(url)` in Express. BullMQ and `pg-boss` for work that must survive a restart. `AbortSignal.timeout` on each call that is waited for."
+
+  rust:
+    before:
+      file: "place_order.rs"
+      source: |
+        // place_order.rs
+        impl Orders {
+            pub async fn place(&self, order: Order) -> Result<Reply, OrderError> {
+                self.stock.reserve(&order.id, &order.items).await?;
+                self.payments.charge(&order.id, order.total).await?;
+                self.parcels.book(&order.id, &order.address).await?;
+                self.db.save_order(&order).await?;
+                Ok(Reply {
+                    status: 201,
+                    location: None,
+                    text: "Order confirmed. Your parcel is booked.",
+                })
+            }
+        }
+      roles: { customer: [8, 12], orders: [3, 12], stock: [4, 4], payment: [5, 5], parcel: [6, 6], queue: [6, 6], page: [8, 12], backlog: [6, 6] }
+      change:
+        - { line: 6, replace: "        if let Err(e) = self.parcels.book(&order.id, &order.address).await {" }
+        - { after: 6, add: ["            eprintln!(\"parcel: {e}\"); // the quick fix: nobody books it later", "        }"] }
+    after:
+      file: "place_order.rs · parcel_worker.rs"
+      source: |
+        // place_order.rs
+        impl Orders {
+            pub async fn place(&self, mut order: Order) -> Result<Reply, OrderError> {
+                // sold out or declined: the customer must hear it now
+                self.stock.reserve(&order.id, &order.items).await?;
+                self.payments.charge(&order.id, order.total).await?;
+                order.parcel = Parcel::Waiting;
+                // one commit for the order and the message that is now owed
+                self.db.save_order(&order, Message::ParcelWanted(order.id.clone())).await?;
+                Ok(Reply {
+                    status: 202,
+                    location: Some(format!("/orders/{}", order.id)),
+                    text: "Paid. We will email you when your parcel is booked.",
+                })
+            }
+
+            // parcel_worker.rs
+            /// May see the same message twice. The order ID is the booking's key,
+            /// so a repeat returns the same parcel.
+            pub async fn on_parcel_wanted(&self, order_id: &str) -> Result<(), OrderError> {
+                let order = self.db.order(order_id).await?;
+                // on an error the queue keeps the message and offers it again
+                self.parcels.book(&order.id, &order.address).await?;
+                // the order page reads this, and the mailer gets the message
+                let booked = Message::ParcelBooked(order.id.clone());
+                self.db.set_parcel(&order.id, Parcel::Booked, booked).await
+            }
+        }
+      roles: { customer: [10, 14], orders: [3, 14], stock: [5, 5], payment: [6, 6], queue: [8, 9], parcel: [20, 26], page: [24, 26], backlog: [22, 23], ask: [4, 6], save: [7, 9], reply: [11, 13], work: [21, 23], tell: [24, 26] }
+    again:
+      file: "one morning · the log"
+      source: |
+        // the parcel company is down from 10:20 to 10:40
+        10:26  order o_812   card charged, 202 Accepted
+               page: "Paid. We will email you when your parcel is booked."
+        10:41  o_812         parcel booked, 15 minutes late
+               page: "Paid. Your parcel is booked."
+        orders lost: 0       untrue pages: 0
+    cost:
+      before: { text: "17 paid orders told that a parcel is booked", value: 0.9 }
+      after: { text: "0 orders lost · 0 untrue pages · 1 worker", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "An `async fn` does nothing until it is awaited, so a forgotten `.await` books no parcel, and the compiler warns about the unused future. An enum with `Waiting` and `Booked` helps with the wording, because every place that shows an order has to handle both. `tokio::spawn` keeps the work in memory only."
+      seenIn: "`StatusCode::ACCEPTED` in the `http` crate. `tokio::time::timeout` around each call that is waited for. `lapin` for RabbitMQ and `rdkafka` for Kafka."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The order service asks for the stock and charges the card, and the customer waits for both. Each can say no, and only a customer who is still there can choose another item or another card.
+    nodes: [customer, orders, stock, payment]
+    edges: [customer>orders, orders>stock, orders>payment]
+    role: ask
+  - text: It saves the order as paid, with the parcel waiting, and in the same commit the message that a parcel is wanted. From here on the work is owed and written down.
+    nodes: [orders, queue]
+    edges: [orders>queue]
+    role: save
+  - text: The reply is 202 Accepted with the address of the order page. The text says what is done, the payment, and what is still to come, the parcel. It is true whether the parcel company is up or down.
+    nodes: [customer, orders]
+    edges: [customer>orders]
+    role: reply
+  - text: A worker takes the message when it can. If the parcel company is down, the attempt fails, the message stays in the queue, and the worker tries again later. No customer is waiting for it.
+    nodes: [queue, parcel, backlog]
+    edges: [queue>parcel]
+    role: work
+  - text: When the parcel is booked, the worker writes that to the order and sends the email. The first page made a promise, and this step keeps it.
+    nodes: [parcel, page, customer]
+    edges: [customer>page]
+    role: tell
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A shop sends every order to a queue and shows "Order confirmed" at once. What is wrong with that page?
+    options:
+      - text: The queue has accepted the order, and nobody has checked the stock or the card yet. The page promises more than the shop knows.
+        correct: true
+        why: Right. Either wait for the answers that can be no, or say what is still open and tell the customer later.
+      - text: Nothing. The queue will not lose the order, so it is confirmed.
+        why: The queue keeps the message safe. Whether the order can be filled is decided when somebody works on it, and the answer can be no.
+      - text: Queues are slower than direct calls, so the page takes too long.
+        why: The page gets faster, because it no longer waits for the work. The work itself finishes later.
+  engineer:
+    question: Placing an order calls four services one after another. Each works 99.9% of the time, independently of the others, and takes 200 ms. You move two of them behind a queue that works 99.99% of the time. What does the customer get?
+    options:
+      - text: About 400 ms, and the order can be placed about 99.8% of the time. The two others may be down without the customer noticing at once.
+        correct: true
+        why: Right. Two services and the queue still have to be up. 0.999 × 0.999 × 0.9999 is about 0.998. With four waits it was 800 ms and about 99.6%.
+      - text: About 400 ms and 100%, since a queue never fails.
+        why: The queue is a service too. The order cannot be accepted when neither the queue nor a local table can take the message.
+      - text: Still about 800 ms and 99.6%, because the same work is done.
+        why: The same work is done, and the customer is there for only half of it. What counts for the page is what it waits for.
+  deep:
+    question: The parcel service receives "order o_812 was paid" and calls the order service back to get the address. What does this design keep, and what would sending the address in the event change?
+    options:
+      - text: The parcel service still needs the order service to be up when it works. With the address in the event it does not, and in return it may use an address that has changed since.
+        correct: true
+        why: Right. A thin event moves the shared moment to a later point. A fuller event removes it and gives every receiver a copy that can be old.
+      - text: Nothing is kept. Any event removes the dependency between the two services.
+        why: The call back is an ordinary blocking call. If the order service is down, the parcel service cannot go on.
+      - text: The address in the event makes the delivery exactly once.
+        why: The content of a message does not change how often it is delivered. The receiver still has to recognise repeats.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Call that is waited for
+      example: "stock, card payment"
+      job: Its answer can be no, and the user must hear it while still there. Both sides have to be up at that moment.
+    - role: Message
+      example: "parcel.wanted, order o_812"
+      job: Work that is owed. It is stored before the user gets a reply, and it survives an outage of the receiver.
+    - role: Honest reply
+      example: "202, \"Paid. We will email you when your parcel is booked.\""
+      job: Says what is done and what is open, and where to look for the rest.
+    - role: Status
+      example: "GET /orders/o_812, parcel: waiting"
+      job: The place where "accepted" becomes "done" or "failed", for the page, the email and support.
+  useWhen:
+    - Wait when the next step or the user needs the answer now, such as a price, a permission or a card payment.
+    - Send a message when the work can finish later, is slow, or belongs to a service that is allowed to be down.
+    - Publish an event when several services care about a fact and the sender should not need to know them.
+  avoidWhen:
+    - The user cannot go on without the result. A queue and a spinner that asks every second is a slower call with more parts.
+    - Nobody will build the second half, the status, the email and the handling of failures. Then the user is left with "accepted".
+    - The work is a quick read from a service that is as reliable as your own database.
+  tradeoffs:
+    - A chain of calls is easy to read and to debug, and it is as slow as the sum and up only when all of it is up.
+    - Messages let each side fail alone. In return you run a queue, watch its age, handle repeats and explain delays to users.
+    - A failure after the reply needs a business answer, such as a refund or a call to the customer. An exception no longer reaches anybody.
+    - A shared table is the quickest way to pass data, and every reader then depends on its columns.
+  lookalikes:
+    - name: Async and await
+      how: Frees the thread or the event loop while a call is open. The caller still needs the answer and the other side still has to be up.
+    - name: Parallel calls
+      how: The user waits for the slowest call and not for the sum. All of them still have to succeed.
+    - name: Fallback
+      how: Answers a read without the failed service, with an old copy or a gap. A message is for work that must still be done.
+    - name: Fire and forget
+      how: Also returns at once, and nothing records that the work is owed. After a crash nobody knows about it.
+---
+
+## [concept] Synchronous calls, events and shared data
+
+**A call that waits needs both services to be up at the same moment, and its delay becomes the caller's delay. A message in a queue removes both. After that, "accepted" means that the work is written down. It does not mean that the work is done.**
+
+So each step behind a button gets one question. Does the user need this answer now? If a no is possible and the user must react to it, wait. If the work can finish later, send a message, and say on the page that it is still to come.
+
+<Depth level={2}>
+Needing each other at the same moment is called <Term id="temporal-coupling">temporal coupling</Term>. Along a chain of waiting calls it adds up. The times are added. The chances of working are multiplied, if the services fail independently. Four services that each work 99.9% of the time give about 99.6% together. Calls in parallel save time, since you wait only for the slowest, and they change nothing about the second number.
+
+There is a third way to connect services, a table or file that both use. It has no waiting, and it ties every reader to the exact shape of the data. [Data ownership](/software-architecture/data-ownership/) looks at that one.
+</Depth>
+
+<Depth level={3}>
+Messages come in two kinds, and they differ in who knows whom. A command says "book a parcel for this order", so the sender knows that there is a parcel service. An event says "this order was paid", and whoever cares reacts. With events you can add a receiver without touching the sender. The price is that no single place shows what happens after an order is paid. For a sequence with rules, a [workflow with a coordinator](/software-architecture/workflows-and-sagas/) is easier to follow.
+</Depth>
+
+## [problem] Four calls behind one button
+
+A shop has split its order process into services. Placing an order reserves the stock, charges the card, books a parcel and saves the order. The code reads like a list, and the reply tells the customer that all of it is done. That is true, because the code waited for every step.
+
+<Depth level={2}>
+The wait is long, mostly because of the parcel company, whose service needs more than a second. The team has accepted that. An order is worth two seconds.
+</Depth>
+
+<Depth level={3}>
+Look at the order of the steps. The card is charged before the parcel is booked. When the booking fails, the customer sees an error page and has already paid. The happy path hides this, and so do tests in which every service answers.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the parcel company's service was down for 20 minutes this morning, and we sold nothing. Customers must be able to order while it is down.
+
+The marked lines are the quick answer. Catch the error, log it and carry on. Orders go through again. During the next outage 17 customers read "Your parcel is booked", and no parcel is booked. Nothing in the system knows that one is owed, except a log file.
+
+<Depth level={2}>
+The error was removed together with the information in it. The call did two jobs. It did the work, and it told the caller whether the work was done. If you stop waiting, you need a new home for both. The work goes into a queue, and the answer goes into the status of the order.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">Starting a goroutine for the booking has the same hole. It dies with the process, and if it uses the request's context, it is cancelled as soon as the handler returns.</Lang>
+<Lang only="python">Starting a task with `asyncio.create_task` has the same hole. It lives in this process, and a deploy or a crash ends it without a trace.</Lang>
+<Lang only="typescript">Calling `book` without `await` has the same hole. The promise lives in this process, and a deploy or a crash ends it without a trace.</Lang>
+<Lang only="rust">Handing the booking to `tokio::spawn` has the same hole. The task lives in this process, and a deploy or a crash ends it without a trace.</Lang>
+</Depth>
+
+## [morph] Wait for two, write down the rest
+
+Drag the slider. The long list inside the order service comes apart. Stock and payment stay on the customer's path, because they can say no. The parcel moves behind a queue, with a worker of its own. A new box appears, the order page, which tells the customer what the first reply could not.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The status code 202 is made for this case. In HTTP it means that the request was accepted and is not finished, and that it may still turn out to fail. Send along where to look for the outcome. If you prefer 201 because the order itself exists, that is fine too, as long as the body says that the parcel is waiting. The words matter more than the number.
+</Depth>
+
+<Depth level={3}>
+The order and the message are saved in one transaction, and a separate process passes the message on to the queue. Saving first and sending second would leave a gap in which a crash loses the message. The lesson on the [outbox](/distributed-systems/sagas-and-outbox/) is about that gap. It has a second benefit here. Taking an order no longer needs the queue to be up, only the order database.
+</Depth>
+
+## [walk] Follow one order
+
+An order placed while the parcel company is down. Step through it with the numbered buttons.
+
+<Depth level={2}>
+Messages can arrive twice, as [Reliable links](/distributed-systems/reliable-links-and-idempotency/) explains, so the worker passes the order ID along as the key of the booking. How to run the queue itself, with one per receiver and a place for messages that keep failing, is covered in [A notification pipeline](/system-design/notification-pipeline/).
+</Depth>
+
+## [again] The same outage, a month later
+
+The parcel company is down for another 20 minutes. Orders come in at the usual rate. The messages wait, and once the service is back they are worked off. Each customer read that the parcel is still to come, and gets an email when it is booked.
+
+<Depth level={2}>
+Nobody sees an error page now, so nobody complains, and an outage can stay unnoticed for hours. Measure the age of the oldest waiting message and raise an alert before it passes what you promised. If the page says "today", ten minutes are fine and ten hours are not.
+</Depth>
+
+<Depth level={3}>
+Plan for the message that never succeeds. The parcel company may refuse an address for good. No exception reaches the customer any more, so the order needs a status for it, such as "address needed", and an email that asks. If the order cannot be saved, somebody has to refund it. Undoing finished steps is a topic of its own, the [saga](/software-architecture/workflows-and-sagas/).
+</Depth>
+
+## [play] Wait for it, or send a message
+
+A shop takes one order a minute, and the parcel service is down for twenty of the sixty. Decide for each of four calls whether the customer waits for it, and decide what the page says. Then read what happened to every order.
+
+## [lens] How each language does it
+
+A call that waits is the shortest thing to write in all four languages. That is why so many chains exist without anybody having decided on them. Each language also has a way to start work and not wait, and in each of them that work lives only in the memory of one process.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Give every call that you do wait for a time limit. Without one, a service that hangs is worse than one that is down. [Timeouts, retries, circuit breakers](/distributed-systems/resiliency-patterns/) shows how to choose it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-service-communication" />
+
+### Which way for which step?
+
+| Question about the step | If yes |
+|---|---|
+| Can the answer be no, and must the user react to it now? | Wait for it |
+| Does the next step need the result? | Wait, or move both steps behind the message |
+| Is it only a read that the page can do without? | [Leave it out or show an old copy](/system-design/resilience-patterns/) |
+| Can it finish in a minute or an hour without harm? | Message, and a status the user can see |
+| Do several services care, and may more be added later? | Event |
+
+### What goes into the message
+
+A <Term id="thin-event">thin event</Term> carries an ID, and the receiver calls back for the rest. It always sees current data, and it needs the sender to be up at that moment. An event with <Term id="event-carried-state">the data in it</Term> lets the receiver work alone, on a copy that may be out of date. Choose the second for facts that do not change, such as the address an order was placed with.
+
+The message is a contract, like the arguments of a call. A message can also wait in the queue while you deploy, so old messages meet new code. Add fields as optional ones, let receivers [ignore what they do not know](/software-architecture/shared-code-and-contracts/), and never give a field a new meaning. To rename one, send the old and the new name together, move the receivers over, and then drop the old one. That is <Term id="expand-and-contract">expand and contract</Term>.
