@@ -1,0 +1,631 @@
+---
+title: "Making interpreters fast: value packing, caching, JIT"
+track: compilers
+group: Execution
+order: 26
+summary: "An interpreter for a dynamic language asks the same questions at every step, although at one place in the code the answer hardly ever changes. It can remember the answer, act on it, and check it with one comparison. The check is what keeps the shortcut correct."
+intent: "Make an interpreter fast by guessing from what it has seen, and keep it right when the guess fails."
+changeRequest: "Score five million payments a night, where it used to be fifty thousand."
+languages: [go, python, typescript, rust]
+glossary: [instruction-specialisation, runtime-guard, jit-deoptimisation, jit-compiler-tier, method-inline-cache, bytecode]
+
+prerequisites: [compilers/bytecode-and-stack-vm, compilers/register-allocation, compilers/garbage-collection]
+skills: [compilers, optimisation]
+depths: [overview, engineer, deep]
+
+playground:
+  model: compilers-interpreter-performance-and-jit-ideas
+  scenarios:
+    - try: "Answer the prediction, set 1,000 payments with one amount sent as text, and run."
+      notice: "The guess with a check costs 4,015 units against 8,000 for the general version. The guess failed once and was back after the next payment."
+    - try: "Look at the version without a check in the same run."
+      notice: "It is the cheapest of the three interpreters, and its total is wrong. It read a text amount as if it were a number, and nothing complained."
+    - try: "Let every second amount be text."
+      notice: "Guessing is now slower than the general version, because the guess fails again and again."
+    - try: "Remove the text amounts and compare 200 payments with 100,000."
+      notice: "The compiled loop loses at 200, where compiling costs more than it saves. At 100,000 it does half the work of the best interpreter."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 110, w: 122, h: 52, title: "payments", sub: "5 million" }
+      after:  { x: 8, y: 16, w: 122, h: 52, title: "payments", sub: "5 million" }
+    - id: context
+      kind: context
+      before: { x: 190, y: 14, w: 360, h: 246, title: "interpreter", sub: "ask what is it, then add" }
+      after:  { x: 214, y: 16, w: 130, h: 52, title: "interpreter", sub: "at one add" }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 424, y: 16, w: 128, h: 52, title: "" }
+      after:  { x: 424, y: 16, w: 128, h: 52, title: "guard", sub: "both numbers?" }
+    - id: slow
+      kind: concrete
+      before: { x: 210, y: 64, w: 320, h: 34, title: "which kinds?" }
+      after:  { x: 214, y: 204, w: 130, h: 52, title: "general add", sub: "any kinds" }
+    - id: fast
+      kind: concrete
+      before: { x: 210, y: 108, w: 320, h: 34, title: "then add" }
+      after:  { x: 424, y: 204, w: 128, h: 52, title: "number add", sub: "one step" }
+    - id: text
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 196, w: 320, h: 34, title: "treat all as numbers" }
+      after:  { x: 8, y: 204, w: 122, h: 52, title: "text amount", sub: "\"1250\"" }
+  edges:
+    - { from: client, to: context, label: "adds" }
+    - { from: context, to: strategy, label: "asks" }
+    - { from: strategy, to: fast, label: "yes" }
+    - { from: strategy, to: slow, label: "no" }
+    - { from: text, to: slow }
+
+code:
+  go:
+    before:
+      file: vm.go
+      source: |
+        // vm.go: runs the scoring rules, one instruction at a time
+        type Value struct {
+            Kind Kind   // Num or Text: some partners send amounts as text
+            Num  int64  // cents, when Kind is Num
+            Text string
+        }
+
+        func (vm *VM) run(code []Instr) error {
+            for pc := 0; pc < len(code); pc++ {
+                switch in := code[pc]; in.Op {
+                case OpPush:
+                    vm.push(in.Arg)
+                case OpAdd:
+                    b, a := vm.pop(), vm.pop()
+                    sum, err := add(a, b)
+                    if err != nil {
+                        return err
+                    }
+                    vm.push(sum)
+                }
+            }
+            return nil
+        }
+
+        // add works for any two kinds. Most of its time goes into finding out which.
+        func add(a, b Value) (Value, error) {
+            x, err := a.number() // parses the text if it has to
+            if err != nil {
+                return Value{}, err
+            }
+            y, err := b.number()
+            return Value{Kind: Num, Num: x + y}, err
+        }
+      roles: { fast: [13, 19], slow: [13, 19], text: [13, 19], context: [8, 23], client: [8, 23] }
+      change:
+        - { line: 15, replace: "            sum, err := Value{Kind: Num, Num: a.Num + b.Num}, error(nil) // a text amount counts as 0" }
+    after:
+      file: vm.go
+      source: |
+        // vm.go: an add that has seen two numbers expects two numbers next time
+        func (vm *VM) run(code []Instr) error {
+            for pc := 0; pc < len(code); pc++ {
+                in := &code[pc]
+                switch in.Op {
+                case OpPush:
+                    vm.push(in.Arg)
+                case OpAdd:
+                    b, a := vm.pop(), vm.pop()
+                    if a.Kind == Num && b.Kind == Num {
+                        in.Op = OpAddNum // the guess, written into this instruction
+                    }
+                    sum, err := add(a, b)
+                    if err != nil {
+                        return err
+                    }
+                    vm.push(sum)
+                case OpAddNum:
+                    top := len(vm.stack) - 1
+                    a, b := &vm.stack[top-1], &vm.stack[top]
+                    if a.Kind != Num || b.Kind != Num { // the guard
+                        in.Op = OpAdd // wrong guess: back to the general form
+                        pc--          // and run this instruction again
+                        continue
+                    }
+                    a.Num += b.Num
+                    vm.stack = vm.stack[:top]
+                }
+            }
+            return nil
+        }
+      roles: { slow: [8, 17], text: [8, 17], learn: [8, 17], guard: [21, 25], fast: [18, 27], strategy: [18, 27], context: [2, 31], client: [2, 31] }
+    again:
+      file: field.go
+      source: |
+        // field.go: the same idea for a field, where the question is "which slot?"
+        case OpField: // payment.amount
+            obj := vm.pop().Obj
+            if obj.Class != in.Class { // the guard: another class than last time
+                slot, ok := obj.Class.Slots[in.Name] // a lookup by name
+                if !ok {
+                    return fmt.Errorf("%s has no field %s", obj.Class.Name, in.Name)
+                }
+                in.Class, in.Slot = obj.Class, slot // the new guess
+            }
+            vm.push(obj.Fields[in.Slot])
+
+        // 5 million payments of one class: 1 lookup by name, then 1 comparison each
+    cost:
+      before: { text: "text amounts count as 0", value: 0.95 }
+      after: { text: "right, one check for each add", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: "Compiled before it runs"
+      note: "Go knows the types when it compiles, so an add of two `int64` has no question to ask. One case is left, the call through an interface. With a profile from production, the compiler can guess the most common type there. It then writes a check, a direct call that can be inlined, and the interface call for all other types."
+      seenIn: "Put a CPU profile named `default.pgo` next to `main.go`, and `go build` uses it. This is on by default since Go 1.21."
+
+  python:
+    before:
+      file: vm.py
+      source: |
+        # vm.py: runs the scoring rules, one instruction at a time
+        @dataclass(slots=True)
+        class Value:
+            kind: str  # "num" or "text": some partners send amounts as text
+            num: int = 0  # cents, when kind is "num"
+            text: str = ""
+
+        def run(code: list[Instr], stack: list[Value]) -> None:
+            for ins in code:
+                if ins.op == "push":
+                    stack.append(ins.arg)
+                elif ins.op == "add":
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(add(a, b))
+
+        def add(a: Value, b: Value) -> Value:
+            """Works for any two kinds. Most of its time goes into finding out which."""
+            return Value("num", number(a) + number(b))
+
+        def number(v: Value) -> int:
+            if v.kind == "num":
+                return v.num
+            return int(v.text)  # raises ValueError if it is no number
+      roles: { fast: [12, 14], slow: [12, 14], text: [12, 14], context: [8, 14], client: [8, 14] }
+      change:
+        - { line: 14, replace: "            stack.append(Value(\"num\", a.num + b.num))  # a text amount counts as 0" }
+    after:
+      file: vm.py
+      source: |
+        # vm.py: an add that has seen two numbers expects two numbers next time
+        def run(code: list[Instr], stack: list[Value]) -> None:
+            pc = 0
+            while pc < len(code):
+                ins = code[pc]
+                pc += 1
+                if ins.op == "push":
+                    stack.append(ins.arg)
+                elif ins.op == "add_num":
+                    a, b = stack[-2], stack[-1]
+                    if a.kind != "num" or b.kind != "num":  # the guard
+                        ins.op = "add"  # wrong guess: back to the general form
+                        pc -= 1  # and run this instruction again
+                        continue
+                    stack.pop()
+                    stack[-1] = Value("num", a.num + b.num)
+                elif ins.op == "add":
+                    b, a = stack.pop(), stack.pop()
+                    if a.kind == "num" and b.kind == "num":
+                        ins.op = "add_num"  # the guess, written into this instruction
+                    stack.append(add(a, b))
+      roles: { guard: [11, 14], fast: [9, 16], strategy: [9, 16], slow: [17, 21], text: [17, 21], learn: [17, 21], context: [2, 21], client: [2, 21] }
+    again:
+      file: field.py
+      source: |
+        # field.py: the same idea for a field, where the question is "which slot?"
+        elif ins.op == "field":  # payment.amount
+            obj = stack.pop().obj
+            if obj.cls is not ins.cls:  # the guard: another class than last time
+                ins.slot = obj.cls.slots[ins.name]  # a lookup by name
+                ins.cls = obj.cls  # the new guess
+            stack.append(obj.fields[ins.slot])
+
+        # 5 million payments of one class: 1 lookup by name, then 1 comparison each
+    cost:
+      before: { text: "text amounts count as 0", value: 0.95 }
+      after: { text: "right, one check for each add", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Inside the interpreter"
+      note: "CPython has done this since 3.11. After a few runs, the instruction `BINARY_OP` is replaced in place by a form such as `BINARY_OP_ADD_INT`, which checks for two ints and falls back if it finds something else. An interpreter written in Python gains little from the same trick, because every step of its own is already a list of such instructions."
+      seenIn: "`dis.dis(f, adaptive=True)` shows the replaced instructions of a function that has run a few times."
+
+  typescript:
+    before:
+      file: vm.ts
+      source: |
+        // vm.ts: runs the scoring rules, one instruction at a time
+        interface Value {
+          kind: "num" | "text"; // some partners send amounts as text
+          num: number;          // cents, when kind is "num"
+          text: string;
+        }
+
+        export function run(code: Instr[], stack: Value[]): void {
+          for (const ins of code) {
+            switch (ins.op) {
+              case "push":
+                stack.push(ins.arg!);
+                break;
+              case "add": {
+                const b = stack.pop()!, a = stack.pop()!;
+                stack.push(add(a, b));
+                break;
+              }
+            }
+          }
+        }
+
+        /** Works for any two kinds. Most of its time goes into finding out which. */
+        function add(a: Value, b: Value): Value {
+          return { kind: "num", num: toNumber(a) + toNumber(b), text: "" };
+        }
+
+        function toNumber(v: Value): number {
+          if (v.kind === "num") return v.num;
+          const n = Number(v.text);
+          if (!Number.isInteger(n)) throw new Error(`not an amount: ${v.text}`);
+          return n;
+        }
+      roles: { fast: [14, 18], slow: [14, 18], text: [14, 18], context: [8, 21], client: [8, 21] }
+      change:
+        - { line: 16, replace: "        stack.push({ kind: \"num\", num: a.num + b.num, text: \"\" }); // a text amount counts as 0" }
+    after:
+      file: vm.ts
+      source: |
+        // vm.ts: an add that has seen two numbers expects two numbers next time
+        export function run(code: Instr[], stack: Value[]): void {
+          for (let pc = 0; pc < code.length; pc++) {
+            const ins = code[pc];
+            switch (ins.op) {
+              case "push":
+                stack.push(ins.arg!);
+                break;
+              case "add": {
+                const b = stack.pop()!, a = stack.pop()!;
+                if (a.kind === "num" && b.kind === "num") {
+                  ins.op = "addNum"; // the guess, written into this instruction
+                }
+                stack.push(add(a, b));
+                break;
+              }
+              case "addNum": {
+                const a = stack[stack.length - 2], b = stack[stack.length - 1];
+                if (a.kind !== "num" || b.kind !== "num") { // the guard
+                  ins.op = "add"; // wrong guess: back to the general form
+                  pc--;           // and run this instruction again
+                  continue;
+                }
+                stack.pop();
+                stack[stack.length - 1] = { kind: "num", num: a.num + b.num, text: "" };
+                break;
+              }
+            }
+          }
+        }
+      roles: { slow: [9, 16], text: [9, 16], learn: [9, 16], guard: [19, 23], fast: [17, 27], strategy: [17, 27], context: [2, 30], client: [2, 30] }
+    again:
+      file: field.ts
+      source: |
+        // field.ts: the same idea for a field, where the question is "which slot?"
+        case "field": { // payment.amount
+          const obj = stack.pop()!.obj!;
+          if (obj.cls !== ins.cls) { // the guard: another class than last time
+            const slot = obj.cls.slots.get(ins.name!); // a lookup by name
+            if (slot === undefined) throw new Error(`${obj.cls.name} has no field ${ins.name}`);
+            ins.cls = obj.cls; // the new guess
+            ins.slot = slot;
+          }
+          stack.push(obj.fields[ins.slot!]);
+          break;
+        }
+
+        // 5 million payments of one class: 1 lookup by name, then 1 comparison each
+    cost:
+      before: { text: "text amounts count as 0", value: 0.95 }
+      after: { text: "right, one check for each add", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: "The engine does it to you"
+      note: "V8 runs your code in an interpreter first and notes the types it sees at each operation. Hot functions go to faster tiers, called Sparkplug, Maglev and TurboFan. The later two compile for the types seen so far and put checks in front. If a check fails, the function goes back to a slower tier. Code whose values keep one shape stays fast."
+      seenIn: "`node --trace-deopt app.js` prints a line each time optimised code is given up, with the reason."
+
+  rust:
+    before:
+      file: vm.rs
+      source: |
+        // vm.rs: runs the scoring rules, one instruction at a time
+        #[derive(Clone)]
+        pub enum Value {
+            Num(i64),     // cents
+            Text(String), // some partners send amounts as text
+        }
+
+        pub fn run(code: &[Instr], stack: &mut Vec<Value>) -> Result<(), ParseIntError> {
+            for ins in code {
+                match ins {
+                    Instr::Push(v) => stack.push(v.clone()),
+                    Instr::Add => {
+                        let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
+                        stack.push(Value::Num(number(&a)? + number(&b)?));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Works for any kind. Most of its time goes into finding out which.
+        fn number(v: &Value) -> Result<i64, ParseIntError> {
+            match v {
+                Value::Num(n) => Ok(*n),
+                Value::Text(t) => t.parse(),
+            }
+        }
+      roles: { fast: [12, 15], slow: [12, 15], text: [12, 15], context: [8, 19], client: [8, 19] }
+      change:
+        - { line: 14, replace: "                let num = |v| if let Value::Num(n) = v { n } else { 0 }; // a text amount counts as 0" }
+        - { after: 14, add: ["                stack.push(Value::Num(num(a) + num(b)));"] }
+    after:
+      file: vm.rs
+      source: |
+        // vm.rs: an add that has seen two numbers expects two numbers next time
+        pub fn run(code: &mut [Instr], stack: &mut Vec<Value>) -> Result<(), ParseIntError> {
+            let mut pc = 0;
+            while pc < code.len() {
+                match &code[pc] {
+                    Instr::Push(v) => stack.push(v.clone()),
+                    Instr::Add => {
+                        let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
+                        if let (Value::Num(_), Value::Num(_)) = (&a, &b) {
+                            code[pc] = Instr::AddNum; // the guess, written into this instruction
+                        }
+                        stack.push(Value::Num(number(&a)? + number(&b)?));
+                    }
+                    Instr::AddNum => {
+                        let [.., Value::Num(a), Value::Num(b)] = stack.as_mut_slice() else {
+                            code[pc] = Instr::Add; // wrong guess: back to the general form
+                            continue; // and run this instruction again
+                        };
+                        *a += *b;
+                        stack.pop();
+                    }
+                }
+                pc += 1;
+            }
+            Ok(())
+        }
+      roles: { slow: [7, 13], text: [7, 13], learn: [7, 13], guard: [15, 18], fast: [14, 21], strategy: [14, 21], context: [2, 26], client: [2, 26] }
+    again:
+      file: field.rs
+      source: |
+        // field.rs: the same idea for a field, where the question is "which slot?"
+        Instr::Field { name, class, slot } => { // payment.amount
+            let obj = pop_object(stack);
+            if !Rc::ptr_eq(class, &obj.class) { // the guard: another class than last time
+                *slot = obj.class.slots[name.as_str()]; // a lookup by name
+                *class = Rc::clone(&obj.class); // the new guess
+            }
+            stack.push(obj.fields[*slot].clone());
+        }
+
+        // 5 million payments of one class: 1 lookup by name, then 1 comparison each
+    cost:
+      before: { text: "text amounts count as 0", value: 0.95 }
+      after: { text: "right, one check for each add", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: "Compiled before it runs"
+      note: "In your own code the types are known, and generics get a version for each type. A `match` on an enum like `Value` asks one question and costs little. The idea matters when you write an interpreter in Rust. There the kinds belong to the language you run, and rustc knows nothing about them."
+      seenIn: "`-C profile-generate` and `-C profile-use` let rustc arrange the code for the paths your program really takes."
+
+walk:
+  - text: "The interpreter reaches an add for the first time. Both amounts are numbers. The general add works it out, and the instruction is rewritten to the form for numbers."
+    nodes: [client, context]
+    edges: [client>context]
+    role: learn
+  - text: "The next payment gets to the same instruction. It is the form for numbers now. It compares two kinds and finds what it expects."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: guard
+  - text: "It adds and is done. No parsing, no questions, and no new value on the stack. Millions of payments take this path."
+    nodes: [strategy, fast]
+    edges: [strategy>fast]
+    role: fast
+  - text: "A partner sends \"1250\" as text. The comparison fails before anything has been changed. The instruction becomes the general one again and runs a second time, and that one can read text."
+    nodes: [strategy, slow, text]
+    edges: [strategy>slow, text>slow]
+    role: guard
+
+checks:
+  overview:
+    question: "Why can an interpreter often skip the question of what kind of values it adds?"
+    options:
+      - text: "The programmer has declared the types."
+        why: "In a dynamic language nobody has. The interpreter only knows what it has seen so far."
+      - text: "At one place in a program, the kinds are nearly always the same as last time."
+        correct: true
+        why: "Right. It assumes the last answer and checks it with one cheap comparison."
+      - text: "Adding works in the same way for all kinds."
+        why: "A number and a text need different steps. That is why the question exists."
+  engineer:
+    question: "An add instruction was rewritten to the form for two numbers. What must it do when it meets a text?"
+    options:
+      - text: "Convert the text and stay as it is."
+        why: "Then it carries the code for texts again and is no longer the short form."
+      - text: "Stop the program, because its assumption was wrong."
+        why: "The program is correct. The guess belonged to the interpreter, and the interpreter has to deal with it."
+      - text: "Change nothing yet, turn back into the general form, and run again."
+        correct: true
+        why: "Right. The guard comes before any effect, so running the instruction again is safe."
+  deep:
+    question: "A JIT has compiled a hot loop for integers. In turn 40,000 a value is a float. Why can it not just jump to the interpreter's code for the loop?"
+    options:
+      - text: "The interpreter's code was deleted when the loop was compiled."
+        why: "It is kept, because it is the way out when a guess fails."
+      - text: "The compiled code keeps its values in other places, so the interpreter's state has to be built first."
+        correct: true
+        why: "Right. This is deoptimisation. The compiler records for each guard where every variable is, so the frame can be filled in before the interpreter goes on."
+      - text: "The loop has to start again at turn 1."
+        why: "That would repeat its effects. It goes on in the middle, at the instruction whose guard failed."
+
+reference:
+  roles:
+    - role: "Guess"
+      example: "this add gets two numbers"
+      job: "Taken from what was seen at the same place before."
+    - role: "Guard"
+      example: "is a number, is b a number"
+      job: "Checks the guess with a cheap comparison, before anything is changed."
+    - role: "Fast form"
+      example: "add two numbers"
+      job: "Does only what the guess needs."
+    - role: "General form"
+      example: "add anything"
+      job: "Correct for every input. The way out when the guard fails."
+  useWhen:
+    - "You write an interpreter for a language or a rule engine, and a profile shows the time in type questions or lookups."
+    - "The answers vary between places in the code and are steady at each one."
+    - "You want to know why a hot JavaScript or Python function suddenly got slower."
+  avoidWhen:
+    - "The profile shows the time somewhere else, such as in parsing the input or in the database."
+    - "The answer changes all the time at the same place. Failed guesses cost more than the general form."
+  tradeoffs:
+    - "The program gets a second form of each instruction, and both have to give the same result."
+    - "Compiling to machine code adds a start-up cost and memory. It pays only for code that runs often."
+    - "Speed now depends on the data. A single unusual value can make a hot function slower for a while."
+  lookalikes:
+    - name: "Caching a result"
+      how: "Keeps the answer of a calculation. Here the answer to a question about the calculation is kept, and the calculation still runs."
+    - name: "Branch prediction"
+      how: "The same bet, made by the CPU. A wrong guess is undone by the hardware, and the program never sees it."
+    - name: "Ahead-of-time compilation"
+      how: "Decides before the program runs, from the types in the text. A JIT decides later, from the values it has seen."
+---
+
+## [concept] Guess, check, and keep a way back
+
+**An interpreter can act on the answer it got last time, if it checks first that the answer still holds.**
+
+In a dynamic language, `a + b` can mean many things. The interpreter has to find out what `a` and `b` are before it can add them, and finding out takes longer than adding. At one place in a program the answer is nearly always the same. So the interpreter remembers it, checks it with one comparison, and goes straight to the right code.
+
+<Depth level={2}>
+Replacing a general instruction with one for the common case is <Term id="instruction-specialisation">specialisation</Term>. The comparison in front is a <Term id="runtime-guard">guard</Term>. If it fails, the general code runs and the result is still correct. The guess can only cost time.
+</Depth>
+
+<Depth level={3}>
+A JIT compiler builds on the same idea. The interpreter counts how often a function runs and what kinds of values it sees. The hot functions become machine code made for those kinds, with guards in front. When a guard fails, the engine has to leave that code in the middle. This is <Term id="jit-deoptimisation">deoptimisation</Term>.
+</Depth>
+
+## [problem] A rule engine for payments
+
+A team scores payments with rules that its analysts write. The rules are compiled to [bytecode](/compilers/bytecode-and-stack-vm/), and a small machine runs them for every payment.
+
+Most amounts are numbers. Some partners send files in which they are text, so `add` can read both. It asks for the kind of each value, and parses a text if it finds one.
+
+<Depth level={2}>
+This is good code for fifty thousand payments a night. Each add makes two calls and two comparisons and builds a new value, and the sum itself is one instruction of the CPU.
+</Depth>
+
+<Depth level={3}>
+The dispatch in front of it costs time too. For each instruction the machine reads a code and jumps. Making the instructions do less and making fewer of them are two separate ways to be faster.
+</Depth>
+
+## [pain] Five million, and a shortcut
+
+**Change request:** score five million payments a night, where it used to be fifty thousand.
+
+A profile points at `add`. Someone looks at a day of data, sees only numbers, and removes the questions. The run is much faster and the totals agree with the old ones.
+
+Two weeks later a partner sends its file, with the amounts as text. The number field of such a value is 0. Those payments now add nothing to the score, and they pass. There is no error.
+
+<Depth level={2}>
+The observation was right for that day, and it was used as if it were a rule. Nothing in the program checks it any more.
+</Depth>
+
+<Depth level={3}>
+A test with text amounts would have caught it. The deeper trouble is that a single `add` in the code serves every rule and every partner. The answer that holds at one instruction need not hold at another.
+</Depth>
+
+## [morph] Write the guess into the instruction
+
+Drag the slider. The add that has seen two numbers turns itself into an add for two numbers. That form first checks the kinds. If they are wrong, it turns back and runs again.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The guess sits in the instruction, so each place in the rules learns for itself. One rule may add texts all day while the others stay fast. And the guard comes before any effect. The values are still on the stack, so running the instruction again is safe.
+</Depth>
+
+<Depth level={3}>
+If the kinds change back and forth, this version keeps rewriting the instruction. Real interpreters wait a number of runs before they guess again, and they wait longer after each failure.
+
+<Lang only="go">`a` is a pointer into the stack, so the sum is written in place. `in` is a pointer too. In the first version it was a copy, and writing to a copy would have changed nothing.</Lang>
+<Lang only="python">The order of the branches counts here, since they are tried one after the other. The frequent instructions come first.</Lang>
+<Lang only="typescript">`continue` inside a `switch` goes on with the loop, so `pc++` runs next. That is why `pc--` comes before it.</Lang>
+<Lang only="rust">The slice pattern checks the length and both kinds in one step, and gives `a` and `b` as references. `else` has to leave, which `continue` does.</Lang>
+</Depth>
+
+## [walk] Three payments at one add
+
+The same instruction, three times. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The way values are stored matters as well. A struct with a kind and a payload is copied at every push and pop. Some engines pack both into 64 bits. NaN boxing uses the many bit patterns that all mean "not a number" in a float, and hides pointers and small integers in them. It works as long as pointers leave enough of their upper bits free, and it makes a debugger's view hard to read.
+</Depth>
+
+## [again] The same trick for a field
+
+Now a profile points at `payment.amount`. The machine looks the name up in the class to find out in which slot the value is. The class at one place is nearly always the same, so the instruction keeps the class and the slot. The guard compares two pointers.
+
+<Depth level={2}>
+This is an <Term id="method-inline-cache">inline cache</Term>. It fits method calls in the same way. You can use the pattern for any question that is slow to answer, cheap to check, and steady at one place.
+</Depth>
+
+<Depth level={3}>
+A compiler gains more from a guard than an interpreter does. After the check that `x` is an integer, it knows this for the rest of the block. It can keep `x` in a register, drop the next checks on it, and inline the code behind a call. One guard then pays for many steps.
+
+Engines therefore work in <Term id="jit-compiler-tier">tiers</Term>. The interpreter starts at once and collects what it sees. A quick compiler takes warm functions, and a slower one with more optimisations takes the hottest.
+</Depth>
+
+## [play] What does a wrong guess cost?
+
+The same rule for many payments, in four versions. Choose how many payments there are and how many amounts come as text.
+
+## [lens] Who is guessing for you
+
+Python and JavaScript guess while your program runs. Go and Rust decide before it runs, because the types are in the text. A profile lets their compilers make the same kind of bet for calls they cannot resolve.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={3}>
+This has a consequence for benchmarks in JavaScript. The first thousand calls run in a slower tier than the next million, and a value of a new kind can throw the function back. Warm the code up with realistic data, and look at the later runs apart from the first ones.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="compilers-interpreter-performance-and-jit-ideas" />
+
+### Ways to make an interpreter faster
+
+| Way | Removes | Pays when |
+|---|---|---|
+| Bytecode in place of a tree | pointer chasing between nodes | always, once the language is stable |
+| Specialised instructions | questions about types | the kinds at one place are steady |
+| Inline caches | lookups by name | one place sees one or a few classes |
+| Values packed into 64 bits | copying and allocation | much time goes into moving values |
+| Compiling hot code | the dispatch between instructions | the code runs often enough to earn the compile time back |
