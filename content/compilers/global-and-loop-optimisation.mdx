@@ -1,0 +1,639 @@
+---
+title: "Global and loop optimisation"
+track: compilers
+group: Code generation
+order: 17
+summary: Work that gives the same result on every turn of a loop can be done once in front of it. The value has to stay the same, and it also has to be harmless to run the step where the loop might have skipped it.
+intent: Move work out of loops without changing what the program does, and know why a compiler sometimes leaves it there.
+changeRequest: Skip the fee when nobody in the batch pays it.
+languages: [go, python, typescript, rust]
+glossary: [loop-invariant-code-motion, loop-invariant-step, loop-preheader, go-inlining, ssa-form, control-flow-graph]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [compilers/dataflow-analysis, compilers/ssa-form, compilers/local-optimisation]
+skills: [compilers, optimisation]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: compilers-global-and-loop-optimisation
+  scenarios:
+    - try: "Answer the prediction. Put share in front, and run the three batches."
+      notice: "The batch with 4 payers is right and much cheaper. The batches with 0 payers crash, because the loop used to skip that division and nothing skips it now."
+    - try: "Put share back and move extra in front. Run, then put the front after the first test and run again."
+      notice: "Before the test, the empty batch divides by 0 rows. After the test, the empty batch never gets there, and all three are right."
+    - try: "Put amount in front as well."
+      notice: "Nothing crashes, and the first two batches pay wrong amounts. amount is another value on every turn."
+    - try: "Find a version that takes about 6,000 and keeps all three right. Or let the careful compiler choose."
+      notice: "share may leave together with its if. The work for the first batch falls from 59,000 to 6,053."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 110, w: 122, h: 52, title: payout loop, sub: 1000 rows }
+      after:  { x: 8, y: 16, w: 122, h: 52, title: payout loop, sub: 0 to 1000 rows }
+    - id: context
+      kind: context
+      before: { x: 190, y: 14, w: 360, h: 246, title: hoist, sub: same value then move }
+      after:  { x: 214, y: 16, w: 130, h: 52, title: hoist, sub: step by step }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 424, y: 16, w: 128, h: 52, title: "" }
+      after:  { x: 424, y: 16, w: 128, h: 52, title: two checks, sub: same and safe }
+    - id: amount
+      kind: concrete
+      before: { x: 210, y: 64, w: 320, h: 34, title: "amount: stays in the loop" }
+      after:  { x: 8, y: 204, w: 122, h: 52, title: amount, sub: changes }
+    - id: cents
+      kind: concrete
+      before: { x: 210, y: 108, w: 320, h: 34, title: "cents: in front" }
+      after:  { x: 424, y: 204, w: 128, h: 52, title: cents, sub: moves in front }
+    - id: share
+      kind: concrete
+      before: { x: 210, y: 152, w: 320, h: 34, title: "share: in front" }
+      after:  { x: 214, y: 204, w: 130, h: 52, title: share, sub: stays guarded }
+    - id: guard
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 212, w: 320, h: 34, title: "if payers > 0: left behind" }
+      after:  { x: 214, y: 110, w: 130, h: 52, title: guard, sub: payers > 0 }
+  edges:
+    - { from: client, to: context, label: steps }
+    - { from: context, to: strategy, label: asks }
+    - { from: strategy, to: cents }
+    - { from: context, to: guard }
+    - { from: guard, to: share }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: hoist.go
+      source: |
+        // hoist.go: a step whose inputs never change in the loop runs once, in front of it
+        type Step struct{ Dst, Op, A, B, If string } // If: the condition around it, or ""
+
+        func Hoist(body []Step) (once, each []Step) {
+            changes := map[string]bool{"i": true} // the names that the loop gives new values
+            for _, s := range body {
+                changes[s.Dst] = true
+            }
+            for _, s := range body {
+                if changes[s.A] || changes[s.B] {
+                    each = append(each, s)
+                    continue
+                }
+                delete(changes, s.Dst) // one value for the whole loop
+                s.If = ""              // the calculation moves, the jump around it stays
+                once = append(once, s)
+            }
+            return once, each
+        }
+
+        var payout = []Step{
+            {"amount", "read", "list", "i", ""},
+            {"cents", "*", "cost", "100", ""},
+            {"share", "/", "cents", "payers", ""},
+            {"due", "-", "amount", "share", ""},
+        }
+      roles: { context: [4, 19], cents: [4, 19], share: [4, 19], amount: [4, 19], client: [21, 26], guard: [21, 26] }
+      change:
+        - { line: 24, replace: "    {\"share\", \"/\", \"cents\", \"payers\", \"payers > 0\"}, // moved without its condition" }
+        - { line: 25, replace: "    {\"due\", \"-\", \"amount\", \"share\", \"payers > 0\"}," }
+    after:
+      file: hoist.go
+      source: |
+        // hoist.go: a step moves if its value stays the same and moving it can do no harm
+        type Step struct{ Dst, Op, A, B, If string } // If: the condition around it, or ""
+
+        // canFail: the step can end the program for some inputs.
+        func canFail(s Step) bool { return s.Op == "/" || s.Op == "%" || s.Op == "read" }
+
+        // Hoist returns the steps to run once and the steps to run on each turn. The first
+        // list goes behind the first test of the loop, so an empty batch runs none of them.
+        // Every name is assigned in one place, as in SSA form.
+        func Hoist(body []Step) (once, each []Step) {
+            changes := map[string]bool{"i": true} // the names that the loop gives new values
+            for _, s := range body {
+                changes[s.Dst] = true
+            }
+            for _, s := range body {
+                sameValue := !changes[s.A] && !changes[s.B]
+                alwaysRuns := s.If == ""
+                if !sameValue || (canFail(s) && !alwaysRuns) {
+                    each = append(each, s)
+                    continue
+                }
+                delete(changes, s.Dst) // one value for the whole loop, so its readers may follow
+                s.If = ""
+                once = append(once, s)
+            }
+            return once, each
+        }
+      roles: { guard: [4, 5], harmless: [4, 5], amount: [11, 14], changes: [11, 14], strategy: [16, 21], share: [16, 21], decide: [16, 21], cents: [22, 24], move: [22, 24], context: [10, 27] }
+    again:
+      file: payout.go
+      source: |
+        // payout.go: the fee is skipped when nobody pays it
+        var payout = []Step{
+            {"amount", "read", "list", "i", ""},
+            {"cents", "*", "cost", "100", ""},
+            {"share", "/", "cents", "payers", "payers > 0"},
+            {"due", "-", "amount", "share", "payers > 0"},
+        }
+
+        // Hoist(payout)
+        //   once: cents = cost * 100
+        //   each: amount = list[i]
+        //         if payers > 0: share = cents / payers
+        //         if payers > 0: due = amount - share
+    cost:
+      before: { text: "every batch with 0 payers crashes", value: 0.92 }
+      after: { text: "0 crashes, cents still runs once", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Hoist it yourself"
+      note: "The Go compiler shares repeated work in a function and removes bounds checks it can prove unnecessary. Its list of passes in Go 1.25 has none that moves work out of loops. We compiled a loop that adds `xs[i] ^ (a * b)` for x86-64, and the multiplication stayed inside. In a hot loop, work such a value out in front of it."
+      seenIn: "`cmd/compile/internal/ssa/compile.go` holds the list of passes. `go tool objdump -s Total app` shows the machine code of one function."
+
+  python:
+    before:
+      file: hoist.py
+      source: |
+        # hoist.py: a step whose inputs never change in the loop runs once, in front of it
+        class Step(NamedTuple):
+            dst: str
+            op: str
+            a: str
+            b: str
+            cond: str = ""  # the condition around it, if there is one
+
+        def hoist(body: list[Step]) -> tuple[list[Step], list[Step]]:
+            changes = {"i"} | {s.dst for s in body}  # the names that the loop gives new values
+            once, each = [], []
+            for s in body:
+                if s.a in changes or s.b in changes:
+                    each.append(s)
+                    continue
+                changes.remove(s.dst)  # one value for the whole loop
+                once.append(s._replace(cond=""))  # the calculation moves, the jump around it stays
+            return once, each
+
+        PAYOUT = [
+            Step("amount", "read", "list", "i"),
+            Step("cents", "*", "cost", "100"),
+            Step("share", "/", "cents", "payers"),
+            Step("due", "-", "amount", "share"),
+        ]
+      roles: { context: [9, 18], cents: [9, 18], share: [9, 18], amount: [9, 18], client: [20, 25], guard: [20, 25] }
+      change:
+        - { line: 23, replace: "    Step(\"share\", \"/\", \"cents\", \"payers\", \"payers > 0\"),  # moved without its condition" }
+        - { line: 24, replace: "    Step(\"due\", \"-\", \"amount\", \"share\", \"payers > 0\")," }
+    after:
+      file: hoist.py
+      source: |
+        # hoist.py: a step moves if its value stays the same and moving it can do no harm
+        class Step(NamedTuple):
+            dst: str
+            op: str
+            a: str
+            b: str
+            cond: str = ""  # the condition around it, if there is one
+
+        CAN_FAIL = {"/", "%", "read"}  # these can end the program for some inputs
+
+        def hoist(body: list[Step]) -> tuple[list[Step], list[Step]]:
+            """Returns the steps to run once and the steps to run on each turn. The first
+            list goes behind the first test of the loop, so an empty batch runs none of them.
+            Every name is assigned in one place, as in SSA form."""
+            changes = {"i"} | {s.dst for s in body}  # the names that the loop gives new values
+            once, each = [], []
+            for s in body:
+                same_value = s.a not in changes and s.b not in changes
+                always_runs = not s.cond
+                if not same_value or (s.op in CAN_FAIL and not always_runs):
+                    each.append(s)
+                    continue
+                changes.remove(s.dst)  # one value for the whole loop, so its readers may follow
+                once.append(s._replace(cond=""))
+            return once, each
+      roles: { guard: [9, 9], harmless: [9, 9], amount: [15, 15], changes: [15, 15], strategy: [18, 22], share: [18, 22], decide: [18, 22], cents: [23, 24], move: [23, 24], context: [11, 25] }
+    again:
+      file: payout.py
+      source: |
+        # payout.py: the fee is skipped when nobody pays it
+        PAYOUT = [
+            Step("amount", "read", "list", "i"),
+            Step("cents", "*", "cost", "100"),
+            Step("share", "/", "cents", "payers", "payers > 0"),
+            Step("due", "-", "amount", "share", "payers > 0"),
+        ]
+
+        # hoist(PAYOUT)
+        #   once: cents = cost * 100
+        #   each: amount = list[i]
+        #         if payers > 0: share = cents / payers
+        #         if payers > 0: due = amount - share
+    cost:
+      before: { text: "every batch with 0 payers crashes", value: 0.92 }
+      after: { text: "0 crashes, cents still runs once", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: "Hoist it yourself"
+      note: "CPython runs what you wrote. `while n < len(rows)` calls `len` on every turn, and so does an attribute lookup such as `self.rate`. The compiler cannot know that they give the same answer each time. Work them out in front of the loop, or let a library loop in C."
+      seenIn: "`dis.dis(f)` shows the call to `len` inside the loop, once before the first turn and once at the end of each."
+
+  typescript:
+    before:
+      file: hoist.ts
+      source: |
+        // hoist.ts: a step whose inputs never change in the loop runs once, in front of it
+        export interface Step { dst: string; op: string; a: string; b: string; if?: string }
+
+        export function hoist(body: Step[]): { once: Step[]; each: Step[] } {
+          const changes = new Set(["i", ...body.map((s) => s.dst)]); // new values in the loop
+          const once: Step[] = [], each: Step[] = [];
+          for (const s of body) {
+            if (changes.has(s.a) || changes.has(s.b)) {
+              each.push(s);
+              continue;
+            }
+            changes.delete(s.dst); // one value for the whole loop
+            once.push({ ...s, if: undefined }); // the calculation moves, the jump around it stays
+          }
+          return { once, each };
+        }
+
+        export const payout: Step[] = [
+          { dst: "amount", op: "read", a: "list", b: "i" },
+          { dst: "cents", op: "*", a: "cost", b: "100" },
+          { dst: "share", op: "/", a: "cents", b: "payers" },
+          { dst: "due", op: "-", a: "amount", b: "share" },
+        ];
+      roles: { context: [4, 16], cents: [4, 16], share: [4, 16], amount: [4, 16], client: [18, 23], guard: [18, 23] }
+      change:
+        - { line: 21, replace: "  { dst: \"share\", op: \"/\", a: \"cents\", b: \"payers\", if: \"payers > 0\" }, // moved without its if" }
+        - { line: 22, replace: "  { dst: \"due\", op: \"-\", a: \"amount\", b: \"share\", if: \"payers > 0\" }," }
+    after:
+      file: hoist.ts
+      source: |
+        // hoist.ts: a step moves if its value stays the same and moving it can do no harm
+        export interface Step { dst: string; op: string; a: string; b: string; if?: string }
+
+        /** The step can end the program for some inputs. */
+        const canFail = (s: Step) => ["/", "%", "read"].includes(s.op);
+
+        /**
+         * Returns the steps to run once and the steps to run on each turn. The first list goes
+         * behind the first test of the loop, so an empty batch runs none of them.
+         * Every name is assigned in one place, as in SSA form.
+         */
+        export function hoist(body: Step[]): { once: Step[]; each: Step[] } {
+          const changes = new Set(["i", ...body.map((s) => s.dst)]); // new values in the loop
+          const once: Step[] = [], each: Step[] = [];
+          for (const s of body) {
+            const sameValue = !changes.has(s.a) && !changes.has(s.b);
+            const alwaysRuns = s.if === undefined;
+            if (!sameValue || (canFail(s) && !alwaysRuns)) {
+              each.push(s);
+              continue;
+            }
+            changes.delete(s.dst); // one value for the whole loop, so its readers may follow
+            once.push({ ...s, if: undefined });
+          }
+          return { once, each };
+        }
+      roles: { guard: [4, 5], harmless: [4, 5], amount: [13, 13], changes: [13, 13], strategy: [16, 21], share: [16, 21], decide: [16, 21], cents: [22, 23], move: [22, 23], context: [12, 26] }
+    again:
+      file: payout.ts
+      source: |
+        // payout.ts: the fee is skipped when nobody pays it
+        export const payout: Step[] = [
+          { dst: "amount", op: "read", a: "list", b: "i" },
+          { dst: "cents", op: "*", a: "cost", b: "100" },
+          { dst: "share", op: "/", a: "cents", b: "payers", if: "payers > 0" },
+          { dst: "due", op: "-", a: "amount", b: "share", if: "payers > 0" },
+        ];
+
+        // hoist(payout)
+        //   once: cents = cost * 100
+        //   each: amount = list[i]
+        //         if payers > 0: share = cents / payers
+        //         if payers > 0: due = amount - share
+    cost:
+      before: { text: "every batch with 0 payers crashes", value: 0.92 }
+      after: { text: "0 crashes, cents still runs once", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Only in hot code"
+      note: "The first code that an engine runs is close to what you wrote. Loop work is improved only when a function has become hot, and only as far as the engine can prove that nothing changes. A call to an unknown function in the loop is enough to stop it. Division by 0 gives `Infinity` or `NaN` in JavaScript, so there a wrong move would show up as a wrong number."
+      seenIn: "`node --cpu-prof app.js` writes a profile that Chrome DevTools can open. Look there for a loop that is worth your time."
+
+  rust:
+    before:
+      file: hoist.rs
+      source: |
+        // hoist.rs: a step whose inputs never change in the loop runs once, in front of it
+        type Name = &'static str;
+
+        #[derive(Clone, Copy)]
+        pub struct Step { dst: Name, op: Name, a: Name, b: Name, cond: Option<Name> }
+
+        pub fn hoist(body: &[Step]) -> (Vec<Step>, Vec<Step>) {
+            let mut changes: HashSet<Name> = body.iter().map(|s| s.dst).collect(); // new values
+            changes.insert("i");
+            let (mut once, mut each) = (Vec::new(), Vec::new());
+            for &s in body {
+                if changes.contains(s.a) || changes.contains(s.b) {
+                    each.push(s);
+                    continue;
+                }
+                changes.remove(s.dst); // one value for the whole loop
+                once.push(Step { cond: None, ..s }); // the calculation moves, the jump stays
+            }
+            (once, each)
+        }
+
+        pub const PAYOUT: &[Step] = &[
+            Step { dst: "amount", op: "read", a: "list", b: "i", cond: None },
+            Step { dst: "cents", op: "*", a: "cost", b: "100", cond: None },
+            Step { dst: "share", op: "/", a: "cents", b: "payers", cond: None },
+            Step { dst: "due", op: "-", a: "amount", b: "share", cond: None },
+        ];
+      roles: { context: [7, 20], cents: [7, 20], share: [7, 20], amount: [7, 20], client: [22, 27], guard: [22, 27] }
+      change:
+        - { line: 25, replace: "    Step { dst: \"share\", op: \"/\", a: \"cents\", b: \"payers\", cond: Some(\"payers > 0\") }, // lost when moved" }
+        - { line: 26, replace: "    Step { dst: \"due\", op: \"-\", a: \"amount\", b: \"share\", cond: Some(\"payers > 0\") }," }
+    after:
+      file: hoist.rs
+      source: |
+        // hoist.rs: a step moves if its value stays the same and moving it can do no harm
+        type Name = &'static str;
+
+        #[derive(Clone, Copy)]
+        pub struct Step { dst: Name, op: Name, a: Name, b: Name, cond: Option<Name> }
+
+        impl Step {
+            /// The step can end the program for some inputs.
+            fn can_fail(&self) -> bool {
+                matches!(self.op, "/" | "%" | "read")
+            }
+        }
+
+        /// Returns the steps to run once and the steps to run on each turn. The first list goes
+        /// behind the first test of the loop, so an empty batch runs none of them.
+        /// Every name is assigned in one place, as in SSA form.
+        pub fn hoist(body: &[Step]) -> (Vec<Step>, Vec<Step>) {
+            let mut changes: HashSet<Name> = body.iter().map(|s| s.dst).collect(); // new values
+            changes.insert("i");
+            let (mut once, mut each) = (Vec::new(), Vec::new());
+            for &s in body {
+                let same_value = !changes.contains(s.a) && !changes.contains(s.b);
+                let always_runs = s.cond.is_none();
+                if !same_value || (s.can_fail() && !always_runs) {
+                    each.push(s);
+                    continue;
+                }
+                changes.remove(s.dst); // one value for the whole loop, so its readers may follow
+                once.push(Step { cond: None, ..s });
+            }
+            (once, each)
+        }
+      roles: { guard: [7, 12], harmless: [7, 12], amount: [18, 19], changes: [18, 19], strategy: [22, 27], share: [22, 27], decide: [22, 27], cents: [28, 29], move: [28, 29], context: [17, 32] }
+    again:
+      file: payout.rs
+      source: |
+        // payout.rs: the fee is skipped when nobody pays it
+        pub const PAYOUT: &[Step] = &[
+            Step { dst: "amount", op: "read", a: "list", b: "i", cond: None },
+            Step { dst: "cents", op: "*", a: "cost", b: "100", cond: None },
+            Step { dst: "share", op: "/", a: "cents", b: "payers", cond: Some("payers > 0") },
+            Step { dst: "due", op: "-", a: "amount", b: "share", cond: Some("payers > 0") },
+        ];
+
+        // hoist(PAYOUT)
+        //   once: cents = cost * 100
+        //   each: amount = list[i]
+        //         if payers > 0: share = cents / payers
+        //         if payers > 0: due = amount - share
+    cost:
+      before: { text: "every batch with 0 payers crashes", value: 0.92 }
+      after: { text: "0 crashes, cents still runs once", value: 0.06 }
+    lens:
+      need: 1
+      needLabel: "In the compiler"
+      note: "LLVM moves such work in optimised builds, in a pass called LICM. We compiled a loop over a slice that adds `x ^ (a * b)` with rustc 1.90 and `-O`. The machine code tests for an empty slice first, multiplies once, and then enters the loop. That is the order this lesson arrives at."
+      seenIn: "`cargo rustc --release -- --emit asm` writes the machine code. Look between the first test and the label of the loop."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "First the compiler collects the names that change in the loop. The counter i is one, and at the start so is every name that the body assigns."
+    nodes: [context, amount]
+    edges: [client>context]
+    role: changes
+  - text: "amount reads list[i], and i changes. So amount is another value on every turn, and it stays."
+    nodes: [context, strategy, amount]
+    edges: [context>strategy]
+    role: decide
+  - text: "cents = cost * 100 reads nothing that changes, and a multiplication cannot fail. It moves. Now cents has one value for the whole loop, so steps that read it may move too."
+    nodes: [strategy, cents]
+    edges: [context>strategy, strategy>cents]
+    role: move
+  - text: "share = cents / payers has the same value on every turn as well. But a division can fail, and there is a condition around it. It stays where the condition protects it."
+    nodes: [guard, share]
+    edges: [context>guard, guard>share]
+    role: harmless
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A step in a loop gives the same result on every turn. What else must hold before it may run once in front of the loop?"
+    options:
+      - text: "The loop must have more than one turn."
+        why: "With a single turn, moving it saves nothing, and it does no damage either. The rule is about what is correct."
+      - text: "It must be harmless to run it there, even if the loop would have skipped it."
+        correct: true
+        why: "Right. A step behind an if, or in a loop with no turns, would not have run. Moved to the front, it runs anyway."
+      - text: "It must be the first step of the loop."
+        why: "The position does not matter by itself. Steps move from the middle of loops all the time."
+  engineer:
+    question: "A loop calls rate() on every turn, and the profile shows that the compiler left it there. What is the likely reason?"
+    options:
+      - text: "The compiler cannot see that rate() returns the same value and has no other effect."
+        correct: true
+        why: "Right. A call may read something that changes, or change something itself. If you know that it does not, call it once in front of the loop."
+      - text: "Calls are cheap, so there is nothing to gain."
+        why: "A compiler would gladly remove 1,000 calls. It must be sure that the program does the same without them."
+      - text: "Function results cannot be kept in a register."
+        why: "They can. A result that is stored in a local variable is a value like any other."
+  deep:
+    question: "Why do many compilers turn while (test) { body } into if (test) { do { body } while (test) } before they move steps out?"
+    options:
+      - text: "It removes one of the two tests."
+        why: "The new form has the test twice in the code. It saves a jump per turn, and that is a side benefit here."
+      - text: "It makes the body smaller, so it fits the instruction cache."
+        why: "The body is as large as before."
+      - text: "It creates a place that is reached only when the loop has at least one turn."
+        correct: true
+        why: "Right. Between the if and the do, it is certain that the body will run. A step that the body always runs first can go there, even if it can fail."
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: What changes
+      example: "i, amount"
+      job: Lists the names that get new values in the loop. A step that reads one of them stays.
+    - role: Invariant step
+      example: "cents = cost * 100"
+      job: Gives the same value on every turn.
+    - role: Safety check
+      example: "cents / payers"
+      job: Asks if the step can fail or has an effect, and if the loop would have run it for certain.
+    - role: Place in front
+      example: "after the first test"
+      job: Holds what runs once. It is reached only if the loop has at least one turn.
+  useWhen:
+    - A profile shows a hot loop, and a line in it does not depend on the row.
+    - You write a query engine or a rule compiler that runs the same expression for many rows.
+    - You review a change that moves work to the front of a loop, and have to say if it is still correct.
+  avoidWhen:
+    - The step has an effect, or reads something that another thread or the loop itself can change.
+    - The loop runs a few times. The line is easier to read where it is used.
+  tradeoffs:
+    - Work that runs once is cheap, and its result occupies a register for the whole loop.
+    - Moving a harmless step out of an if saves work when the if is usually true and wastes some when it is not.
+    - Inlining lets the optimiser see more, and copies of the same code fill the instruction cache.
+  lookalikes:
+    - name: Value numbering
+      how: Finds a repeat between two lines. Here one line repeats itself on every turn.
+    - name: Caching a result
+      how: Checks at run time if the result is there. A moved step needs no check, as the compiler has proved that it cannot change.
+    - name: Loop unrolling
+      how: Copies the body to run it several times per test. The number of tests falls, and the work per row stays.
+---
+
+## [concept] Do it once, if that is safe
+
+**Work that gives the same result on every turn can be done once in front of the loop. It must also be harmless to do it there, because the loop might have skipped it.**
+
+Programs spend most of their time in loops, so a step saved inside one is saved many times. Moving it to the front is <Term id="loop-invariant-code-motion">loop-invariant code motion</Term>.
+
+<Depth level={2}>
+A <Term id="loop-invariant-step">loop-invariant step</Term> reads nothing that the loop changes. That is the first condition, and most explanations end there. The second is about steps that can fail. If a step sits behind an `if`, or if the loop can have no turns, the original program might never have run it.
+</Depth>
+
+<Depth level={3}>
+A loop in a <Term id="control-flow-graph">control-flow graph</Term> is an edge that jumps back to a block which every way into the loop goes through. The compiler adds a <Term id="loop-preheader">preheader</Term>, a block that runs once before that one, and puts the moved steps there. With [SSA form](/compilers/ssa-form/), "nothing it reads changes" is a lookup. Every name has one assignment, and that is either inside the loop or outside.
+</Depth>
+
+## [problem] Payouts with a shared fee
+
+A marketplace pays its sellers in batches. Each batch has a fixed cost that the sellers share. For every row, the program works out the cost in cents, divides it by the number of payers, and takes the share off the amount.
+
+The cost and the number of payers are the same for all rows. The compiler sees that and moves both steps in front of the loop. A batch of 1,000 rows needs one division where it had 1,000.
+
+<Depth level={2}>
+The rule is short. If no input of a step changes in the loop, the step moves. After it has moved, its own result does not change either, so `share` can follow `cents`.
+</Depth>
+
+<Depth level={3}>
+An integer division takes many more cycles than an addition on most CPUs, so this is the step that is worth moving. It is also the one that can fail.
+</Depth>
+
+## [pain] A batch that nobody pays for
+
+**Change request:** skip the fee when nobody in the batch pays it.
+
+The team puts `if payers > 0` around the two lines. The source is correct. The compiler still sees that the inputs of `share` never change, and moves the division to the front. The `if` is a jump, and it stays in the loop.
+
+A batch with 0 payers now divides by zero before the first row. The source has a check for exactly this case, and the crash report points at the line behind the check.
+
+<Depth level={2}>
+The same thing can happen without an `if`. A division by the number of rows is safe inside the loop, because an empty batch has no turns. In front of the loop it runs for the empty batch too.
+</Depth>
+
+<Depth level={3}>
+The danger depends on the target. On x86-64, an integer division by zero stops the program with a fault. On 64-bit Arm, the same division gives 0 and goes on. A compiler decides on the rules of the language and the target together, so one compiler can move a step on one machine and leave it on another.
+</Depth>
+
+## [morph] Ask a second question
+
+Drag the slider. The compiler still asks if the value stays the same. Then it asks if the step can fail, and if the loop would have run it for certain.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+A step that cannot fail may move even from behind an `if`. In the worst case one multiplication was for nothing. A step that can fail may move only if the loop runs it on every turn and the place in front is behind the first test.
+</Depth>
+
+<Depth level={3}>
+"Runs on every turn" has a second half. If the body can leave the loop or do something visible before the step, a failure would now come earlier than it did. A program that paid one row and then crashed would crash before it paid. In a language that promises the order of effects, the compiler must check that nothing visible comes before the step.
+
+<Lang only="go">Deleting from a map that has no such key does nothing in Go, so the function needs no check before `delete`.</Lang>
+<Lang only="python">`set.remove` raises a `KeyError` if the name is missing. Every name is assigned once here, so an error would point to input that is not in the promised form.</Lang>
+<Lang only="typescript">`{ ...s, if: undefined }` makes a copy, so the list that the caller passed in stays as it was.</Lang>
+<Lang only="rust">`Step { cond: None, ..s }` takes the other fields from `s`. `Step` is `Copy`, so nothing is moved out of the slice.</Lang>
+</Depth>
+
+## [walk] Four steps, two questions
+
+The payout loop with the condition around the fee. Step through it with the numbered buttons.
+
+<Depth level={3}>
+Reading memory counts as a step that can fail, since the address may not be valid. It is also a step whose value can change without its name being assigned, if the loop writes to memory. So a compiler has to rule out that any write in the loop can hit the same place before it moves a read.
+</Depth>
+
+## [again] The batch that nobody pays for, the second time
+
+`cents` runs once and `share` stays behind its condition. A batch with 0 payers skips the division on every row, as the source says. The other batches keep part of the saving.
+
+<Depth level={2}>
+You can get the rest back by hand. The condition `payers > 0` does not change in the loop either, so the whole `if` can go in front: work out `share` there if there are payers, and use 0 if not. Compilers have a related rewrite called unswitching. It tests once and then runs one of two loops, one with the fee and one without.
+</Depth>
+
+<Depth level={3}>
+Moving an invariant out of a loop is a special case of a wider idea. A step can be redundant on some of the paths into a point and needed on the others. Partial-redundancy elimination adds the step on the paths that lack it, and then drops the later one. A loop has two such paths, the entry and the jump back.
+
+Calls hide all of this. <Term id="go-inlining">Inlining</Term> puts the body of a small function in place of the call, and then the other passes can see that its result does not change. It costs code size, so compilers set a budget. Go's inliner gives a function a budget of 80 points, and more to calls that a profile shows to be hot.
+</Depth>
+
+## [play] Move steps, then run three batches
+
+For each step, choose if it stays in the loop. Three batches show if the program still does what it did.
+
+## [lens] Who moves it for you
+
+This is one of the optimisations where the four languages differ most, so it is worth looking at what yours does.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={3}>
+If you move work by hand, the two questions are yours to answer. Reviewers often check the first and forget the second. Look for a division, an index, a read through a pointer that may be nil, and any call.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="compilers-global-and-loop-optimisation" />
+
+### What compilers do across blocks
+
+| Optimisation | What it does | What has to hold |
+|---|---|---|
+| Loop-invariant code motion | runs a step once in front of the loop | same value on every turn, harmless in front |
+| Unswitching | tests once and picks one of two loops | the condition does not change in the loop |
+| Common-subexpression elimination | reuses a result from another block | that block is on every way here, and the inputs are unchanged |
+| Partial-redundancy elimination | adds a step on some paths to drop it later | the step was going to run on those paths, or is harmless |
+| Inlining | replaces a call with the body of the function | the compiler knows which function is called |
+| Unrolling | copies the body, with fewer tests | the last turns are handled when the count does not divide evenly |
+| Dead-code elimination | deletes steps whose results nobody reads | the step has no other effect |
