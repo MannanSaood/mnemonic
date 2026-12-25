@@ -1,0 +1,529 @@
+---
+title: "A debugging playbook"
+track: kubernetes
+group: Running workloads
+order: 22
+summary: A pod's state says which step stopped. It could not find a node, pull its image, start, stay up or become ready. Each step has one place that explains it, and the logs are the right place for only some of them.
+intent: Go from one line of kubectl get pods to the cause of a broken pod in two or three commands.
+changeRequest: The alert should say what is wrong, so that on-call can decide from the phone.
+languages: [go, python, typescript, rust]
+glossary: [pod-phase, k8s-event, container-last-state, crash-loop-backoff, k8s-status-condition, ephemeral-debug-container, exit-status, oom-killer]
+
+prerequisites: [kubernetes/probes-and-pod-lifecycle, kubernetes/requests-limits-qos, kubernetes/services-and-kube-proxy]
+skills: [kubernetes, debugging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: kubernetes-debugging-playbook
+  scenarios:
+    - try: "On the first pod, name the step and open kubectl logs before anything else."
+      notice: "There is no output. The program never ran, and the events have the reason in one line."
+    - try: "Go on until you reach the pod that says Running and 14 restarts. Read its logs, and then the logs of the previous container."
+      notice: "The current log shows a healthy start. The reason is in the log of the container that died."
+    - try: "Solve all six with one look each."
+      notice: "It works if you read the state first. Starting with the logs costs an extra look in five of six cases."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 118, h: 52, title: alert, sub: 50 log lines }
+      after:  { x: 12, y: 14, w: 112, h: 52, title: alert, sub: one line }
+    - id: context
+      kind: context
+      before: { x: 214, y: 10, w: 334, h: 250, title: broken pod, sub: "read its logs" }
+      after:  { x: 198, y: 14, w: 164, h: 52, title: pod state, sub: which step stopped }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 436, y: 14, w: 112, h: 52, title: "" }
+      after:  { x: 436, y: 14, w: 112, h: 52, title: one place, sub: says why }
+    - id: sched
+      kind: concrete
+      before: { x: 234, y: 58, w: 294, h: 27, title: node }
+      after:  { x: 12, y: 112, w: 92, h: 52, title: node, sub: events }
+    - id: pull
+      kind: concrete
+      before: { x: 234, y: 91, w: 294, h: 27, title: image }
+      after:  { x: 123, y: 112, w: 92, h: 52, title: image, sub: events }
+    - id: start
+      kind: concrete
+      before: { x: 234, y: 124, w: 294, h: 27, title: start }
+      after:  { x: 234, y: 112, w: 92, h: 52, title: start, sub: events }
+    - id: stay
+      kind: concrete
+      before: { x: 234, y: 157, w: 294, h: 27, title: stay up }
+      after:  { x: 345, y: 112, w: 92, h: 52, title: stay up, sub: old logs }
+    - id: ready
+      kind: concrete
+      before: { x: 234, y: 190, w: 294, h: 27, title: ready }
+      after:  { x: 456, y: 112, w: 92, h: 52, title: ready, sub: probe event }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 234, y: 223, w: 294, h: 27, title: "5,000 log lines" }
+      after:  { x: 12, y: 210, w: 536, h: 44, title: all five passed, sub: "the pod is fine: check the Service and the network" }
+  edges:
+    - { from: client, to: context, label: reads }
+    - { from: context, to: strategy, label: then }
+    - { from: sched, to: pull }
+    - { from: pull, to: start }
+    - { from: start, to: stay }
+    - { from: stay, to: ready }
+
+code:
+  go:
+    before:
+      file: alert.go
+      source: |
+        // alert.go: what the on-call engineer gets for a broken pod
+        func alertText(ctx context.Context, kube Kube, p *corev1.Pod) string {
+            logs, err := kube.Logs(ctx, p, 50) // the last 50 lines
+            if err != nil || logs == "" {
+                return p.Name + " is broken. No logs."
+            }
+            return p.Name + " is broken. Last lines:\n" + logs
+        }
+      roles: { client: [2, 2], context: [3, 7], sched: [4, 6], pull: [4, 6], start: [4, 6], stay: [3, 3], ready: [7, 7], change: [3, 3] }
+      change:
+        - { after: 3, add: ['    if !strings.Contains(logs, "error") {', '        logs, err = kube.Logs(ctx, p, 5000) // maybe it is further up', '    }'] }
+    after:
+      file: triage.go
+      source: |
+        // triage.go: the state says which step stopped, and each step has one place to look
+        type Look struct{ Step, Why, Next string }
+
+        func triage(p *corev1.Pod) Look {
+            describe := "kubectl describe pod " + p.Name
+            if p.Spec.NodeName == "" {
+                return Look{"finding a node", condition(p, corev1.PodScheduled), describe}
+            }
+            for _, c := range p.Status.ContainerStatuses {
+                dead, logs := c.State.Terminated, "kubectl logs "+p.Name+" -c "+c.Name
+                if last := c.LastTerminationState.Terminated; dead == nil && last != nil {
+                    dead, logs = last, logs+" --previous" // a newer container has replaced it
+                }
+                if dead != nil {
+                    return Look{"staying up", fmt.Sprintf("%s, exit code %d", dead.Reason, dead.ExitCode), logs}
+                }
+                if w := c.State.Waiting; w != nil {
+                    step := "starting"
+                    if strings.Contains(w.Reason, "Image") {
+                        step = "pulling the image"
+                    }
+                    return Look{step, w.Reason + ": " + w.Message, describe}
+                }
+                if !c.Ready {
+                    return Look{"being ready", "the readiness probe does not pass", describe}
+                }
+            }
+            return Look{"none of them", "every container is ready", "kubectl get endpointslices"}
+        }
+      roles: { client: [2, 2], context: [4, 5], strategy: [10, 13], sched: [6, 8], pull: [17, 23], start: [17, 23], stay: [10, 16], ready: [24, 26], change: [28, 28], node: [6, 8], waiting: [17, 23], dead: [10, 16], live: [24, 28] }
+    again:
+      file: alert.go
+      source: |
+        // alert.go: one line that fits on a phone
+        look := triage(p)
+        return fmt.Sprintf("%s stopped at %s. %s. Next: %s", p.Name, look.Step, look.Why, look.Next)
+    cost:
+      before: { text: 5 of 6 alerts explain nothing, value: 0.85 }
+      after: { text: the step and one command, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The fields come from `k8s.io/api/core/v1`. A container state has three pointers, and only one of them is set. The field that JSON calls `lastState` is `LastTerminationState` in Go. `condition` is a short loop that returns the message of one condition.'
+      seenIn: '`kubectl get pods` works out its STATUS column from the same fields, in the printers of the API server.'
+
+  python:
+    before:
+      file: alert.py
+      source: |
+        # alert.py: what the on-call engineer gets for a broken pod
+        def alert_text(kube: Kube, pod: V1Pod) -> str:
+            name = pod.metadata.name
+            logs = kube.logs(pod, lines=50)  # empty if there are none
+            if not logs:
+                return f"{name} is broken. No logs."
+            return f"{name} is broken. Last lines:\n{logs}"
+      roles: { client: [2, 2], context: [4, 7], sched: [5, 6], pull: [5, 6], start: [5, 6], stay: [4, 4], ready: [7, 7], change: [4, 4] }
+      change:
+        - { after: 4, add: ['    if "error" not in logs:', '        logs = kube.logs(pod, lines=5000)  # maybe it is further up'] }
+    after:
+      file: triage.py
+      source: |
+        # triage.py: the state says which step stopped, and each step has one place to look
+        class Look(NamedTuple):
+            step: str
+            why: str
+            next: str
+
+
+        def triage(pod: V1Pod) -> Look:
+            name = pod.metadata.name
+            describe = f"kubectl describe pod {name}"
+            if not pod.spec.node_name:
+                return Look("finding a node", condition(pod, "PodScheduled"), describe)
+            for c in pod.status.container_statuses or []:
+                dead, logs = c.state.terminated, f"kubectl logs {name} -c {c.name}"
+                if not dead and c.last_state.terminated:  # a newer container has replaced it
+                    dead, logs = c.last_state.terminated, f"{logs} --previous"
+                waiting = c.state.waiting
+                if dead:
+                    return Look("staying up", f"{dead.reason}, exit code {dead.exit_code}", logs)
+                if waiting and "Image" in waiting.reason:
+                    return Look("pulling the image", f"{waiting.reason}: {waiting.message}", describe)
+                if waiting:
+                    return Look("starting", f"{waiting.reason}: {waiting.message}", describe)
+                if not c.ready:
+                    return Look("being ready", "the readiness probe does not pass", describe)
+            return Look("none of them", "every container is ready", "kubectl get endpointslices")
+      roles: { client: [2, 5], context: [8, 10], strategy: [14, 16], sched: [11, 12], pull: [20, 21], start: [22, 23], stay: [14, 19], ready: [24, 25], change: [26, 26], node: [11, 12], waiting: [17, 23], dead: [14, 19], live: [24, 26] }
+    again:
+      file: alert.py
+      source: |
+        # alert.py: one line that fits on a phone
+        look = triage(pod)
+        return f"{pod.metadata.name} stopped at {look.step}. {look.why}. Next: {look.next}"
+    cost:
+      before: { text: 5 of 6 alerts explain nothing, value: 0.85 }
+      after: { text: the step and one command, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The official client returns None for an empty list, so a pod without a node has `container_statuses` of None. To read the log of the dead container, call `read_namespaced_pod_log` with `previous=True`.'
+      seenIn: '`CoreV1Api.list_namespaced_pod`, `read_namespaced_pod_log` and `list_namespaced_event` in the `kubernetes` package.'
+
+  typescript:
+    before:
+      file: alert.ts
+      source: |
+        // alert.ts: what the on-call engineer gets for a broken pod
+        export async function alertText(kube: Kube, pod: V1Pod): Promise<string> {
+          const name = pod.metadata?.name;
+          let logs = await kube.logs(pod, 50); // empty if there are none
+          if (!logs) return `${name} is broken. No logs.`;
+          return `${name} is broken. Last lines:\n${logs}`;
+        }
+      roles: { client: [2, 2], context: [4, 6], sched: [5, 5], pull: [5, 5], start: [5, 5], stay: [4, 4], ready: [6, 6], change: [4, 4] }
+      change:
+        - { after: 4, add: ['  if (!logs.includes("error")) {', '    logs = await kube.logs(pod, 5000); // maybe it is further up', '  }'] }
+    after:
+      file: triage.ts
+      source: |
+        // triage.ts: the state says which step stopped, and each step has one place to look
+        export interface Look { step: string; why: string; next: string }
+
+        export function triage(pod: V1Pod): Look {
+          const name = pod.metadata?.name;
+          const describe = `kubectl describe pod ${name}`;
+          if (!pod.spec?.nodeName) {
+            return { step: "finding a node", why: condition(pod, "PodScheduled"), next: describe };
+          }
+          for (const c of pod.status?.containerStatuses ?? []) {
+            let dead = c.state?.terminated;
+            let logs = `kubectl logs ${name} -c ${c.name}`;
+            if (!dead && c.lastState?.terminated) { // a newer container has replaced it
+              dead = c.lastState.terminated;
+              logs += " --previous";
+            }
+            const waiting = c.state?.waiting;
+            if (dead) {
+              return { step: "staying up", why: `${dead.reason}, exit code ${dead.exitCode}`, next: logs };
+            }
+            if (waiting) {
+              const step = waiting.reason?.includes("Image") ? "pulling the image" : "starting";
+              return { step, why: `${waiting.reason}: ${waiting.message ?? ""}`, next: describe };
+            }
+            if (!c.ready) {
+              return { step: "being ready", why: "the readiness probe does not pass", next: describe };
+            }
+          }
+          return { step: "none of them", why: "every container is ready", next: "kubectl get endpointslices" };
+        }
+      roles: { client: [2, 2], context: [4, 6], strategy: [11, 16], sched: [7, 9], pull: [21, 24], start: [21, 24], stay: [11, 20], ready: [25, 27], change: [29, 29], node: [7, 9], waiting: [21, 24], dead: [11, 20], live: [25, 29] }
+    again:
+      file: alert.ts
+      source: |
+        // alert.ts: one line that fits on a phone
+        const look = triage(pod);
+        return `${pod.metadata?.name} stopped at ${look.step}. ${look.why}. Next: ${look.next}`;
+    cost:
+      before: { text: 5 of 6 alerts explain nothing, value: 0.85 }
+      after: { text: the step and one command, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'Almost every field of `V1Pod` is optional, and here a missing field is an answer. No `nodeName` means that no node was found. No `lastState.terminated` means that nothing has died yet.'
+      seenIn: '`V1Pod` and `V1ContainerStatus` in `@kubernetes/client-node`.'
+
+  rust:
+    before:
+      file: alert.rs
+      source: |
+        // alert.rs: what the on-call engineer gets for a broken pod
+        pub async fn alert_text(kube: &Kube, pod: &Pod) -> String {
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            let mut logs = kube.logs(pod, 50).await.unwrap_or_default(); // the last 50 lines
+            if logs.is_empty() {
+                return format!("{name} is broken. No logs.");
+            }
+            format!("{name} is broken. Last lines:\n{logs}")
+        }
+      roles: { client: [2, 2], context: [4, 8], sched: [5, 7], pull: [5, 7], start: [5, 7], stay: [4, 4], ready: [8, 8], change: [4, 4] }
+      change:
+        - { after: 4, add: ['    if !logs.contains("error") {', '        logs = kube.logs(pod, 5000).await.unwrap_or_default(); // maybe it is further up', '    }'] }
+    after:
+      file: triage.rs
+      source: |
+        // triage.rs: the state says which step stopped, and each step has one place to look
+        pub struct Look { pub step: &'static str, pub why: String, pub next: String }
+
+        pub fn triage(pod: &Pod) -> Look {
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            let describe = format!("kubectl describe pod {name}");
+            if pod.spec.as_ref().and_then(|s| s.node_name.as_ref()).is_none() {
+                return Look { step: "finding a node", why: condition(pod, "PodScheduled"), next: describe };
+            }
+            for c in pod.status.iter().flat_map(|s| s.container_statuses.iter().flatten()) {
+                let logs = format!("kubectl logs {name} -c {}", c.name);
+                let now = c.state.clone().unwrap_or_default();
+                let before = c.last_state.clone().unwrap_or_default();
+                let dead = now.terminated.map(|t| (t, logs.clone()))
+                    .or(before.terminated.map(|t| (t, logs + " --previous"))); // a newer container has replaced it
+                if let Some((t, next)) = dead {
+                    let why = format!("{}, exit code {}", t.reason.unwrap_or_default(), t.exit_code);
+                    return Look { step: "staying up", why, next };
+                }
+                if let Some(w) = now.waiting {
+                    let reason = w.reason.unwrap_or_default();
+                    let step = if reason.contains("Image") { "pulling the image" } else { "starting" };
+                    return Look { step, why: format!("{reason}: {}", w.message.unwrap_or_default()), next: describe };
+                }
+                if !c.ready {
+                    return Look { step: "being ready", why: "the readiness probe does not pass".into(), next: describe };
+                }
+            }
+            Look { step: "none of them", why: "every container is ready".into(), next: "kubectl get endpointslices".into() }
+        }
+      roles: { client: [2, 2], context: [4, 6], strategy: [11, 15], sched: [7, 9], pull: [20, 24], start: [20, 24], stay: [11, 19], ready: [25, 27], change: [29, 29], node: [7, 9], waiting: [20, 24], dead: [11, 19], live: [25, 29] }
+    again:
+      file: alert.rs
+      source: |
+        // alert.rs: one line that fits on a phone
+        let look = triage(pod);
+        format!("{name} stopped at {}. {}. Next: {}", look.step, look.why, look.next)
+    cost:
+      before: { text: 5 of 6 alerts explain nothing, value: 0.85 }
+      after: { text: the step and one command, value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Common
+      note: 'The state is an `Option` around three more `Option` fields. Taking the current end, or else the previous one, is a single `or`. `ready` is a plain `bool`, because Kubernetes always sets it.'
+      seenIn: '`k8s_openapi::api::core::v1::ContainerStatus`. With the `kube` crate, `LogParams { previous: true, .. }` reads the log of the dead container.'
+
+walk:
+  - text: The first question is whether the pod has a node. If not, nothing of it runs anywhere, and the scheduler's message says what every node lacks.
+    nodes: [context, sched]
+    edges: [client>context]
+    role: node
+  - text: Then ask whether a container has died. If it has, take the reason and the exit code from the last state, and read the log of that container. The current one may have only just begun.
+    nodes: [stay, strategy]
+    edges: [context>strategy]
+    role: dead
+  - text: A container that is waiting and has never run gives its reason itself. A reason about the image means the pull failed. Any other one means that something the container needs is missing.
+    nodes: [pull, start, strategy]
+    edges: [sched>pull, pull>start]
+    role: waiting
+  - text: It runs, and nothing has died. If it is not ready, the event of the readiness probe says what the kubelet got back. If it is ready, the pod is fine and the fault lies outside.
+    nodes: [ready, change]
+    edges: [stay>ready]
+    role: live
+
+checks:
+  overview:
+    question: A pod shows ImagePullBackOff. Where do you find the reason?
+    options:
+      - text: In the pod's events, at the end of `kubectl describe pod`.
+        correct: true
+        why: Right. The kubelet writes there what the registry answered.
+      - text: In the container's log.
+        why: The container has never run, so there is no log.
+      - text: In the log of the scheduler.
+        why: The scheduler was done when it chose a node. The pull happens on that node.
+  engineer:
+    question: "A pod shows Running, 1/1 ready and 14 restarts, the last one 20 seconds ago. Its log shows a normal start and nothing else. What now?"
+    options:
+      - text: "Read the last state in `kubectl describe pod`, and `kubectl logs --previous`."
+        correct: true
+        why: Right. The container that failed is gone, and its reason, exit code and log are still there.
+      - text: Nothing. It is running and ready.
+        why: It has died 14 times. In a minute or an hour it will do it again.
+      - text: Delete the pod to start fresh.
+        why: That throws away the last state and the old log, which are the two things you need.
+  deep:
+    question: "A container ended with exit code 137, and the last state says Error and not OOMKilled. What do you look for?"
+    options:
+      - text: Somebody else who sent SIGKILL, such as the kubelet after a failed liveness probe. The events show it.
+        correct: true
+        why: Right. 137 is 128 plus 9. It says that SIGKILL ended the process, and it does not say who sent it or why.
+      - text: A memory limit that is too low, because 137 always means out of memory.
+        why: Being out of memory is a common cause. The kubelet also sends SIGKILL when a program does not stop within its grace period.
+      - text: A bug in the program that calls exit(137).
+        why: That is possible and very rare. Programs that fail by themselves usually return small numbers such as 1 or 2.
+
+reference:
+  roles:
+    - role: Pod state
+      example: "0/1 CrashLoopBackOff, 5 restarts"
+      job: Says how far the pod got. READY, STATUS and RESTARTS have to be read together.
+    - role: Events
+      example: "FailedScheduling, Failed, Unhealthy"
+      job: Messages from the scheduler and the kubelet about what they tried.
+    - role: Last state
+      example: "OOMKilled, exit code 137"
+      job: How the previous container ended.
+    - role: Logs
+      example: "kubectl logs --previous"
+      job: What the program itself wrote. They exist only if it ran.
+  useWhen:
+    - Start here when a pod exists and does not work.
+    - Put the step and the reason into alerts, so that the first minutes are done before anybody wakes up.
+    - Write down what you see before you restart anything. A new pod has no history.
+  avoidWhen:
+    - If no pod exists at all, start with the Deployment and its ReplicaSet.
+    - If all pods are ready and calls still fail, leave the pods and follow the call.
+    - Do not judge by the phase alone. A pod that crashes every minute can have the phase Running.
+  tradeoffs:
+    - Events are precise and are deleted after an hour by default. For a fault from last night you need them in your log system.
+    - A restart often helps at once and destroys the evidence. If one pod of ten is broken, keep it and take it out of the Service.
+    - Going step by step is slower than a lucky guess and faster than an unlucky one.
+  lookalikes:
+    - name: Life of an apply
+      how: Follows the records from the Deployment to the endpoints and finds which component has not acted. Use it when pods are missing.
+    - name: Network troubleshooting
+      how: Reads the error of a failed call. Use it when the pods are ready.
+---
+
+## [concept] Read the state, then one place
+
+**A pod goes through five steps. It gets a node, pulls its image, starts, stays up and becomes ready. The line in `kubectl get pods` says which one stopped. Each step has one place that explains it, so read the state and the events before the logs.**
+
+Pending means no node, or still preparing. ImagePullBackOff means no image. CreateContainerConfigError means it could not start. CrashLoopBackOff, or a growing number of restarts, means it does not stay up. Running with 0/1 means it is not ready.
+
+<Depth level={2}>
+The logs belong to your program. They are empty if it never ran, and that is the case for the first three steps. The first two are also the ones where the message is clearest, because the scheduler and the registry say exactly what they missed.
+</Depth>
+
+<Depth level={3}>
+STATUS is a text that is made for people. The <Term id="pod-phase">phase</Term> in the API has only five values, and a pod in CrashLoopBackOff usually has the phase Running. For a program, read the container statuses. Each has a state and a <Term id="container-last-state">last state</Term>, and each state is waiting, running or terminated.
+</Depth>
+
+## [problem] An alert with logs in it
+
+When a pod is not ready for five minutes, an alert goes out. Somebody added the last 50 log lines, because that is what everybody looks at first. For a program that crashes with a clear message, this is perfect.
+
+<Depth level={2}>
+The alert treats every broken pod as a program with a fault. Half of the ways to break a pod happen before the program runs.
+</Depth>
+
+<Depth level={3}>
+Reading logs through the API needs a container. If the pod waits for its image, the kubelet answers "waiting to start: trying and failing to pull image". That error is a better clue than any log line. The code in the sample throws it away.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the alert should say what is wrong, so that on-call can decide from the phone.
+
+The team asks for more lines. If the last 50 have no error, fetch 5,000. The next night a pod is killed for using too much memory. The alert has 5,000 lines about a price table that loads normally, and the last one stops in the middle.
+
+<Depth level={2}>
+A process that is killed for its memory cannot write why. The reason is in the pod's status, as OOMKilled. More logs from a place that does not know the answer do not help.
+</Depth>
+
+<Depth level={3}>
+There is a second trap. When the alert looks, the kubelet may have started a new container already. Then `kubectl logs` shows a fresh, healthy start. During the wait in <Term id="crash-loop-backoff">CrashLoopBackOff</Term> the same command shows the dead container. So the answer changes from minute to minute, and `--previous` does not.
+</Depth>
+
+## [morph] Ask the state first
+
+Drag the slider. The one place where everybody looked becomes five steps, each with its own place. The function reads the state and returns the step, the reason and the next command.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+It asks about dead containers before it asks about waiting ones. A pod in CrashLoopBackOff is waiting too, but only for the next try. The word tells you that the kubelet has paused. It does not tell you what went wrong.
+</Depth>
+
+<Depth level={3}>
+The sample leaves out init containers. While they run, the main containers wait with the reason PodInitializing, and `kubectl get pods` shows a status that starts with `Init:`. Read their logs with `kubectl logs POD -c NAME`. It also trusts any old restart. In your own version, compare the time in the last state with the time of the alert.
+</Depth>
+
+## [walk] Four questions in order
+
+One broken pod, asked the same four questions each time. Step through them with the numbered buttons.
+
+<Depth level={3}>
+"Starting" hides several small steps on the node. Volumes are mounted, the network is set up, and then the container is created. ContainerCreating for minutes usually means one of the first two. The <Term id="k8s-event">events</Term> say FailedMount or FailedCreatePodSandBox.
+</Depth>
+
+## [again] The next night
+
+A pod runs out of memory again. The alert reads: prices-7d9 stopped at staying up. OOMKilled, exit code 137. Next: kubectl logs prices-7d9 -c prices --previous. On-call raises the limit from the phone and leaves the real fix for the morning.
+
+<Depth level={2}>
+Exit codes are worth learning. 1 and 2 come from the program, so read its log. 137 is SIGKILL and 143 is SIGTERM, so somebody else ended it. The last state or the events say who.
+</Depth>
+
+<Depth level={3}>
+If many pods on one node break together, look at the node. `kubectl describe node` shows conditions such as MemoryPressure and DiskPressure. Pods that the kubelet removed for this reason have the phase Failed and the reason Evicted, and their containers did nothing wrong.
+</Depth>
+
+## [play] Six broken pods
+
+Each pod stops at a different point. Name the step from one line, choose where to look, and find the cause. Every look is counted, and so are the empty ones.
+
+## [lens] How each language does it
+
+The same few fields answer the question in every language. The difference is how a client shows a field that is not there. Go has nil pointers, Python has None, TypeScript has undefined, and Rust has `Option`.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Keep `triage` free of network calls. It takes a pod and returns an answer, so a pod from last night's incident, saved as JSON, becomes a test case.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="kubernetes-debugging-playbook" />
+
+### From state to first command
+
+| You see | Step that stopped | Look at | Usual causes |
+|---|---|---|---|
+| No pod at all | Before the pod | `kubectl describe replicaset` | Quota, an admission rule. See [the life of an apply](/kubernetes/life-of-a-kubectl-apply/) |
+| Pending, no node | Finding a node | Events | Requests that fit nowhere, taints, a volume that is not bound |
+| ErrImagePull, ImagePullBackOff | Pulling the image | Events | Wrong tag, no login, registry unreachable |
+| ContainerCreating for long | Starting | Events | A Secret or volume that does not mount, the network plugin |
+| CreateContainerConfigError | Starting | Events | A missing ConfigMap, Secret or key |
+| CrashLoopBackOff, growing restarts | Staying up | Last state, then `kubectl logs --previous` | OOMKilled, bad settings, [a liveness probe that is too strict](/kubernetes/probes-and-pod-lifecycle/) |
+| Running, 0/1 | Being ready | Events, then the log | Wrong port or path in the probe, listening on 127.0.0.1, a dependency |
+| Running, 1/1, and calls fail | None | `kubectl get endpointslices` | [Service selector](/kubernetes/services-and-kube-proxy/), [network policy](/kubernetes/pod-networking-and-network-policy/), [the call itself](/networking/troubleshooting-playbook/) |
+
+```bash
+kubectl get pods -o wide                                  # state, restarts and node
+kubectl describe pod POD                                  # last state, conditions, events
+kubectl logs POD -c CONTAINER --previous                  # the container that died
+kubectl events --for pod/POD                              # only the events
+kubectl debug -it POD --image=busybox --target=CONTAINER  # tools beside a running container
+```
+
+The last command adds an <Term id="ephemeral-debug-container">ephemeral container</Term>. Use it when the image has no shell. For a pod that crashes too fast to look inside, `kubectl debug POD -it --copy-to=POD-debug --container=CONTAINER -- sh` starts a copy with a shell in place of the program.
