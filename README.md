@@ -48,7 +48,7 @@ Live at https://mannansaood.github.io/mnemonic/
 
 On the home page every dot is one lesson, and each dot flies to the topic it belongs to.
 
-`/roadmaps` has ten paths for a role (for example "Go backend engineer"). Each is a clickable map:
+`/roadmaps` has eleven paths for a role (for example "Go backend engineer"). Each is a clickable map:
 stages with something to build, and for every lesson why it is there, what to learn first and what
 it opens.
 
