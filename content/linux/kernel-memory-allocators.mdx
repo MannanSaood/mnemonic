@@ -1,0 +1,630 @@
+---
+title: "Kernel memory: pages, slab and kmalloc"
+track: linux
+group: Inside the kernel
+order: 9
+summary: The kernel needs memory for itself, for sockets, file names and processes. Whole pages come from one allocator, small objects from another that cuts pages up. This memory belongs to no process, so a full host may show no process that is large.
+intent: Find memory that no process owns, and know what an allocation in the kernel may ask for.
+changeRequest: The host is out of memory again, and all processes together use only a third of it. Find the rest.
+languages: [go, python, typescript, rust]
+glossary: [buddy-allocator, slab-cache, dentry-cache, page-frame, external-fragmentation, page-compaction, gfp-flags]
+
+prerequisites: [linux/interrupts-and-deferred-work, operating-systems/free-space-and-allocators]
+skills: [linux, memory]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-kernel-memory-allocators
+  scenarios:
+    - try: "Predict, then ask for a block of 8 pages after every second object has been freed."
+      notice: "Eight pages are free and the request fails. None of the free pages has a free neighbour."
+    - try: "Free the rest."
+      notice: "The free pages join in pairs, up to one block of 16. The request works now."
+    - try: "Let the objects come from a slab, and free every second one again."
+      notice: "Sixteen objects fit into 4 pages, so 8 pages in a row are free from the start. But the 4 pages stay in use, half empty."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: "stat()", sub: "a million names" }
+      after:  { x: 12, y: 30, w: 104, h: 52, title: "stat()", sub: "a million names" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "Memory check", sub: "asks each process" }
+      after:  { x: 164, y: 30, w: 112, h: 52, title: "Slab layer", sub: "small objects" }
+    - id: rss
+      kind: concrete
+      before: { x: 170, y: 68, w: 220, h: 44, title: "Process memory", sub: "sum: 5 GiB" }
+      after:  { x: 12, y: 200, w: 104, h: 48, title: "Processes", sub: "5 GiB" }
+    - id: slab
+      kind: strategy
+      before: { x: 170, y: 128, w: 220, h: 44, title: "Kernel objects", sub: "not asked" }
+      after:  { x: 324, y: 30, w: 104, h: 52, title: "dentry", sub: "8 GiB" }
+    - id: cache
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 188, w: 220, h: 44, title: "Free memory", sub: "nearly none" }
+      after:  { x: 164, y: 200, w: 112, h: 48, title: "Free", sub: "nearly none" }
+    - id: buddy
+      kind: concrete
+      appears: after
+      before: { x: 164, y: 115, w: 112, h: 52, title: "" }
+      after:  { x: 164, y: 115, w: 112, h: 52, title: "Page allocator", sub: "whole pages" }
+    - id: report
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Report", sub: "8 GiB missing" }
+      after:  { x: 448, y: 115, w: 100, h: 52, title: "Report", sub: "names the owner" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: slab }
+    - { from: buddy, to: context }
+    - { from: slab, to: report }
+
+code:
+  go:
+    before:
+      file: memcheck.go
+      source: |
+        // memcheck.go: who uses the memory of this host?
+        var pssLine = regexp.MustCompile(`(?m)^Pss:\s+(\d+) kB`)
+
+        // Processes adds up the memory of all processes, in KiB. Shared pages are split among the owners.
+        func Processes(root string) (int, error) {
+            files, err := filepath.Glob(root + "/proc/[0-9]*/smaps_rollup")
+            total := 0
+            for _, file := range files {
+                data, err := os.ReadFile(file)
+                if err != nil {
+                    continue // the process has ended
+                }
+                if m := pssLine.FindSubmatch(data); m != nil {
+                    n, _ := strconv.Atoi(string(m[1]))
+                    total += n
+                }
+            }
+            return total, err
+        }
+
+        func Report(root string) (string, error) {
+            n, err := Processes(root)
+            return fmt.Sprintf("processes %d MiB", n/1024), err
+        }
+      roles: { rss: [5, 19], context: [5, 19], client: [5, 19], slab: [21, 24], report: [21, 24] }
+      change:
+        - { line: 23, replace: "    free, _ := os.ReadFile(root + \"/proc/meminfo\")" }
+        - { after: 23, add: ["    return fmt.Sprintf(\"processes %d MiB, %s\", n/1024, bytes.SplitN(free, []byte(\"\\n\"), 3)[1]), err"] }
+    after:
+      file: memcheck.go
+      source: |
+        // memcheck.go: which kernel objects use the memory of this host? Needs root for /proc/slabinfo.
+        type Cache struct {
+            Name       string
+            KiB        int
+            Used, Size int // objects in use, and room for objects
+        }
+
+        // Caches returns the slab caches, the largest first.
+        func Caches(root string) ([]Cache, error) {
+            data, err := os.ReadFile(root + "/proc/slabinfo")
+            if err != nil {
+                return nil, err
+            }
+            var out []Cache
+            for line := range strings.Lines(string(data)) {
+                var c Cache
+                var objSize, perSlab, pages, slabs int
+                n, _ := fmt.Sscanf(line, "%s %d %d %d %d %d : tunables 0 0 0 : slabdata %d",
+                    &c.Name, &c.Used, &c.Size, &objSize, &perSlab, &pages, &slabs)
+                if n != 7 {
+                    continue // the two lines at the top
+                }
+                c.KiB = slabs * pages * os.Getpagesize() / 1024
+                out = append(out, c)
+            }
+            slices.SortFunc(out, func(a, b Cache) int { return b.KiB - a.KiB })
+            return out, nil
+        }
+
+        // FreeBlocks returns how many blocks of 2^i pages are free, for each i, over all zones.
+        func FreeBlocks(root string) ([]int, error) {
+            data, err := os.ReadFile(root + "/proc/buddyinfo")
+            var out []int
+            for line := range strings.Lines(string(data)) { // Node 0, zone Normal 216 55 189 ...
+                for i, f := range strings.Fields(line)[4:] {
+                    n, _ := strconv.Atoi(f)
+                    if i == len(out) {
+                        out = append(out, 0)
+                    }
+                    out[i] += n
+                }
+            }
+            return out, err
+        }
+      roles: { report: [5, 5], client: [8, 13], context: [8, 13], slab: [14, 28], buddy: [31, 44] }
+    again:
+      file: memcheck_test.go
+      source: |
+        // memcheck_test.go
+        func TestNamesTheLargestCache(t *testing.T) {
+            root := t.TempDir()
+            os.Mkdir(root+"/proc", 0o755)
+            os.WriteFile(root+"/proc/slabinfo", []byte(`slabinfo - version: 2.1
+        # name <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : tunables ... : slabdata ...
+        kmalloc-64 9000 9600 64 64 1 : tunables 0 0 0 : slabdata 150 150 0
+        dentry 41000000 41943027 192 21 1 : tunables 0 0 0 : slabdata 1997287 1997287 0
+        `), 0o644)
+
+            caches, err := Caches(root)
+            if err != nil {
+                t.Fatal(err)
+            }
+            if caches[0].Name != "dentry" || len(caches) != 2 {
+                t.Fatalf("got %+v", caches)
+            }
+        }
+    cost:
+      before: { text: "8 GiB unexplained", value: 0.8 }
+      after: { text: "8 GiB of file names", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Not in your heap
+      note: 'The Go heap gets pages from the kernel with `mmap` and cuts them up itself. No tool for the Go heap shows kernel objects. But your program causes them: each goroutine that holds a connection open also holds a socket in the kernel.'
+      seenIn: '`runtime/metrics` for the heap. `github.com/prometheus/procfs` reads slabinfo and buddyinfo.'
+
+  python:
+    before:
+      file: memcheck.py
+      source: |
+        # memcheck.py: who uses the memory of this host?
+        def processes(root: Path = Path("/")) -> int:
+            """Memory of all processes in KiB. Shared pages are split among the owners."""
+            total = 0
+            for file in root.glob("proc/[0-9]*/smaps_rollup"):
+                with suppress(OSError):  # the process has ended
+                    if found := re.search(r"^Pss:\s+(\d+) kB", file.read_text(), re.M):
+                        total += int(found[1])
+            return total
+
+        def report(root: Path = Path("/")) -> str:
+            return f"processes {processes(root) // 1024} MiB"
+      roles: { rss: [2, 9], context: [2, 9], client: [2, 9], slab: [11, 12], report: [11, 12] }
+      change:
+        - { line: 12, replace: "    free = (root / \"proc/meminfo\").read_text().splitlines()[1]" }
+        - { after: 12, add: ["    return f\"processes {processes(root) // 1024} MiB, {free}\""] }
+    after:
+      file: memcheck.py
+      source: |
+        # memcheck.py: which kernel objects use the memory of this host? Needs root for /proc/slabinfo.
+        class Cache(NamedTuple):
+            name: str
+            kib: int
+            used: int  # objects in use
+            size: int  # room for objects
+
+        def caches(root: Path = Path("/")) -> list[Cache]:
+            """The slab caches, the largest first."""
+            lines = (root / "proc/slabinfo").read_text().splitlines()[2:]
+            page = os.sysconf("SC_PAGE_SIZE") // 1024
+            out = []
+            for line in lines:
+                sizes, _, slabdata = line.split(":")
+                name, used, size, _, _, pages = sizes.split()
+                slabs = int(slabdata.split()[2])
+                out.append(Cache(name, slabs * int(pages) * page, int(used), int(size)))
+            return sorted(out, key=lambda c: c.kib, reverse=True)
+
+        def free_blocks(root: Path = Path("/")) -> list[int]:
+            """How many blocks of 2**i pages are free, for each i, over all zones."""
+            # Node 0, zone Normal 216 55 189 ...
+            zones = [line.split()[4:] for line in (root / "proc/buddyinfo").read_text().splitlines()]
+            return [sum(map(int, column)) for column in zip(*zones)]
+      roles: { report: [2, 6], client: [8, 10], context: [8, 10], slab: [11, 18], buddy: [20, 24] }
+    again:
+      file: test_memcheck.py
+      source: |
+        # test_memcheck.py
+        def test_names_the_largest_cache(tmp_path):
+            (tmp_path / "proc").mkdir()
+            (tmp_path / "proc/slabinfo").write_text(
+                "slabinfo - version: 2.1\n"
+                "# name <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : ...\n"
+                "kmalloc-64 9000 9600 64 64 1 : tunables 0 0 0 : slabdata 150 150 0\n"
+                "dentry 41000000 41943027 192 21 1 : tunables 0 0 0 : slabdata 1997287 1997287 0\n"
+            )
+
+            largest, other = caches(tmp_path)
+
+            assert largest.name == "dentry"
+            assert largest.kib > 7 * 1024 * 1024
+    cost:
+      before: { text: "8 GiB unexplained", value: 0.8 }
+      after: { text: "8 GiB of file names", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Same idea
+      note: 'Python has a slab layer of its own. Objects up to 512 bytes come from pools of one size each, cut from larger pieces. So you find the same effect: freeing many small objects does not have to give memory back. `sys._debugmallocstats()` prints the pools.'
+      seenIn: '`sys._debugmallocstats`. `psutil` for the memory of processes.'
+
+  typescript:
+    before:
+      file: memcheck.ts
+      source: |
+        // memcheck.ts: who uses the memory of this host?
+        /** Memory of all processes in KiB. Shared pages are split among the owners. */
+        export function processes(root = ""): number {
+          let total = 0;
+          for (const pid of readdirSync(`${root}/proc`).filter((name) => /^\d+$/.test(name))) {
+            try {
+              const text = readFileSync(`${root}/proc/${pid}/smaps_rollup`, "utf8");
+              total += Number(/^Pss:\s+(\d+) kB/m.exec(text)?.[1] ?? 0);
+            } catch {} // the process has ended
+          }
+          return total;
+        }
+
+        export function report(root = ""): string {
+          return `processes ${processes(root) >> 10} MiB`;
+        }
+      roles: { rss: [3, 12], context: [3, 12], client: [3, 12], slab: [14, 16], report: [14, 16] }
+      change:
+        - { line: 15, replace: "  const free = readFileSync(`${root}/proc/meminfo`, \"utf8\").split(\"\\n\")[1];" }
+        - { after: 15, add: ["  return `processes ${processes(root) >> 10} MiB, ${free}`;"] }
+    after:
+      file: memcheck.ts
+      source: |
+        // memcheck.ts: which kernel objects use the memory of this host? Needs root for /proc/slabinfo.
+        export interface Cache { name: string; kib: number; used: number; size: number }
+
+        /** The slab caches, the largest first. */
+        export function caches(root = "", pageKiB = 4): Cache[] {
+          const lines = readFileSync(`${root}/proc/slabinfo`, "utf8").trim().split("\n").slice(2);
+          return lines
+            .map((line) => {
+              const [sizes, , slabdata] = line.split(":");
+              const [name, used, size, , , pages] = sizes.trim().split(/\s+/);
+              const slabs = Number(slabdata.trim().split(/\s+/)[2]);
+              return { name, kib: slabs * Number(pages) * pageKiB, used: Number(used), size: Number(size) };
+            })
+            .sort((a, b) => b.kib - a.kib);
+        }
+
+        /** How many blocks of 2^i pages are free, for each i, over all zones. */
+        export function freeBlocks(root = ""): number[] {
+          const out: number[] = [];
+          for (const line of readFileSync(`${root}/proc/buddyinfo`, "utf8").trim().split("\n")) {
+            // Node 0, zone Normal 216 55 189 ...
+            line.trim().split(/\s+/).slice(4).forEach((n, i) => (out[i] = (out[i] ?? 0) + Number(n)));
+          }
+          return out;
+        }
+      roles: { report: [2, 2], client: [5, 6], context: [5, 6], slab: [7, 15], buddy: [18, 25] }
+    again:
+      file: memcheck.test.ts
+      source: |
+        // memcheck.test.ts
+        test("names the largest cache", () => {
+          const root = mkdtempSync(join(tmpdir(), "slab-"));
+          mkdirSync(`${root}/proc`);
+          writeFileSync(`${root}/proc/slabinfo`, [
+            "slabinfo - version: 2.1",
+            "# name <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : ...",
+            "kmalloc-64 9000 9600 64 64 1 : tunables 0 0 0 : slabdata 150 150 0",
+            "dentry 41000000 41943027 192 21 1 : tunables 0 0 0 : slabdata 1997287 1997287 0",
+          ].join("\n"));
+
+          const [largest, other] = caches(root);
+
+          assert.equal(largest.name, "dentry");
+          assert.ok(largest.kib > 7 * 1024 * 1024);
+          assert.equal(other.name, "kmalloc-64");
+        });
+    cost:
+      before: { text: "8 GiB unexplained", value: 0.8 }
+      after: { text: "8 GiB of file names", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Out of sight
+      note: '`process.memoryUsage()` knows the memory of your process and nothing of the kernel. If your service opens sockets or files without closing them, `rss` grows a little and the slab of the host grows as well. Look at the host, not only at the process.'
+      seenIn: '`process.memoryUsage()`. `os.freemem()` for the whole host.'
+
+  rust:
+    before:
+      file: memcheck.rs
+      source: |
+        // memcheck.rs: who uses the memory of this host?
+        /// Memory of all processes in KiB. Shared pages are split among the owners.
+        pub fn processes(root: &Path) -> io::Result<u64> {
+            let mut total = 0;
+            for entry in fs::read_dir(root.join("proc"))?.flatten() {
+                // Other files, and processes that have ended, are left out.
+                let Ok(text) = fs::read_to_string(entry.path().join("smaps_rollup")) else { continue };
+                let pss = text.lines().find_map(|l| l.strip_prefix("Pss:"));
+                total += pss.and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+            }
+            Ok(total)
+        }
+
+        pub fn report(root: &Path) -> io::Result<String> {
+            Ok(format!("processes {} MiB", processes(root)? / 1024))
+        }
+      roles: { rss: [3, 12], context: [3, 12], client: [3, 12], slab: [14, 16], report: [14, 16] }
+      change:
+        - { line: 15, replace: "    let free = fs::read_to_string(root.join(\"proc/meminfo\"))?;" }
+        - { after: 15, add: ["    Ok(format!(\"processes {} MiB, {}\", processes(root)? / 1024, free.lines().nth(1).unwrap_or(\"\")))"] }
+    after:
+      file: memcheck.rs
+      source: |
+        // memcheck.rs: which kernel objects use the memory of this host? Needs root for /proc/slabinfo.
+        #[derive(Debug)]
+        pub struct Cache {
+            pub name: String,
+            pub kib: u64,
+            pub used: u64, // objects in use
+            pub size: u64, // room for objects
+        }
+
+        /// The slab caches, the largest first.
+        pub fn caches(root: &Path) -> io::Result<Vec<Cache>> {
+            let text = fs::read_to_string(root.join("proc/slabinfo"))?;
+            let page_kib = 4; // sysconf(_SC_PAGESIZE) / 1024
+            let mut out: Vec<Cache> = text
+                .lines()
+                .skip(2)
+                .filter_map(|line| {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    let n = |i: usize| f.get(i)?.parse::<u64>().ok();
+                    let at = f.iter().position(|w| *w == "slabdata")?;
+                    Some(Cache { name: f[0].into(), kib: n(at + 2)? * n(5)? * page_kib, used: n(1)?, size: n(2)? })
+                })
+                .collect();
+            out.sort_by_key(|c| Reverse(c.kib));
+            Ok(out)
+        }
+
+        /// How many blocks of 2^i pages are free, for each i, over all zones.
+        pub fn free_blocks(root: &Path) -> io::Result<Vec<u64>> {
+            let mut out = Vec::new();
+            for line in fs::read_to_string(root.join("proc/buddyinfo"))?.lines() {
+                // Node 0, zone Normal 216 55 189 ...
+                for (i, n) in line.split_whitespace().skip(4).enumerate() {
+                    out.resize(out.len().max(i + 1), 0);
+                    out[i] += n.parse::<u64>().unwrap_or(0);
+                }
+            }
+            Ok(out)
+        }
+      roles: { report: [3, 8], client: [11, 12], context: [11, 12], slab: [13, 26], buddy: [29, 39] }
+    again:
+      file: memcheck_test.rs
+      source: |
+        // memcheck_test.rs
+        #[test]
+        fn names_the_largest_cache() -> io::Result<()> {
+            let root = env::temp_dir().join("slab-test");
+            fs::create_dir_all(root.join("proc"))?;
+            fs::write(root.join("proc/slabinfo"), "slabinfo - version: 2.1\n\
+                # name <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : ...\n\
+                kmalloc-64 9000 9600 64 64 1 : tunables 0 0 0 : slabdata 150 150 0\n\
+                dentry 41000000 41943027 192 21 1 : tunables 0 0 0 : slabdata 1997287 1997287 0\n")?;
+
+            let found = caches(&root)?;
+
+            assert_eq!(found[0].name, "dentry");
+            assert!(found[0].kib > 7 * 1024 * 1024);
+            Ok(())
+        }
+    cost:
+      before: { text: "8 GiB unexplained", value: 0.8 }
+      after: { text: "8 GiB of file names", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: Also inside
+      note: 'Parts of the kernel can be written in Rust. There an allocation takes flags and can fail: `KBox::new(value, GFP_KERNEL)?`. In your own programs the `slab` crate uses the same idea for objects of one type.'
+      seenIn: 'In the kernel: `kernel::alloc`. For programs: `slab`, `bumpalo`, `jemalloc`.'
+
+walk:
+  - text: "A program asks for the attributes of a file. The kernel remembers the name in a small object, a dentry, so that the next lookup is quick. It needs about 192 bytes."
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: "The slab layer keeps one cache per kind of object. If a page with room exists, the object goes there. If not, it needs a new page."
+    nodes: [context, buddy]
+    edges: [buddy>context]
+    role: buddy
+  - text: "The page allocator hands out blocks of 1, 2, 4 or more pages. The page now belongs to the dentry cache. No process shows it as its own."
+    nodes: [context, slab]
+    edges: [context>slab]
+    role: slab
+  - text: "The report asks the slab layer and finds the dentry cache at the top, with 8 GiB. That is the memory nobody could explain."
+    nodes: [slab, report]
+    edges: [slab>report]
+    role: report
+
+checks:
+  overview:
+    question: A host has 16 GiB. The processes together use 5 GiB, the page cache 2 GiB, and nearly nothing is free. Where do you look next?
+    options:
+      - text: At the memory of the kernel itself, in the lines Slab and SUnreclaim of /proc/meminfo, and then with slabtop.
+        correct: true
+        why: Right. Objects of the kernel belong to no process, so a list of processes cannot show them.
+      - text: At the largest process again, since it must be hiding memory.
+        why: The kernel counts the pages of each process. What is missing does not belong to one.
+      - text: At the disk, since memory that is full moves there.
+        why: Swapped memory is out of RAM. It cannot be what fills it.
+  engineer:
+    question: "SReclaimable is 8 GiB and SUnreclaim is 0.3 GiB. Is this a leak?"
+    options:
+      - text: Not by itself. Reclaimable objects such as dentries are a cache, and the kernel frees them when it needs memory.
+        correct: true
+        why: Right. It is worth a look if it slows the host down or counts against a container. A growing SUnreclaim is the alarming one.
+      - text: Yes. The kernel should never need so much.
+        why: Unused memory is of no use to anybody. The kernel fills it with things that may be needed again.
+      - text: Yes, and only a restart helps.
+        why: Writing 2 to /proc/sys/vm/drop_caches frees such objects. It is a test, and not something for every night.
+  deep:
+    question: "A driver asks for 64 pages in a row and gets nothing, although 2 GiB are free. Why?"
+    options:
+      - text: The free pages lie scattered. A block of 64 needs 64 free neighbours, and one page in use between them is enough to prevent it.
+        correct: true
+        why: Right. The kernel then tries to move pages together. If the driver does not need them in a row, vmalloc takes single pages.
+      - text: Drivers may use only the first gigabyte.
+        why: Some old devices can address only a part of the memory. In general this is not the reason.
+      - text: The free memory is reserved for processes.
+        why: The kernel keeps a small reserve, and that one is for itself. Two gigabytes are far more than this.
+
+reference:
+  roles:
+    - role: Page allocator
+      example: { go: "FreeBlocks", python: "free_blocks", typescript: "freeBlocks", rust: "free_blocks" }
+      job: Hands out blocks of 2^n pages in a row, and joins free neighbours again.
+    - role: Slab layer
+      example: { go: "Caches", python: "caches", typescript: "caches", rust: "caches" }
+      job: Cuts pages into objects of one size and uses freed places again.
+    - role: Report
+      example: { go: "Cache", python: "Cache", typescript: "Cache", rust: "Cache" }
+      job: Says which kind of object holds the memory, and how much of it is in use.
+  useWhen:
+    - Memory is missing on a host, and the processes do not explain it.
+    - The kernel log says "page allocation failure" with an order above 0.
+    - A container reaches its limit although its processes are small.
+  avoidWhen:
+    - One process is clearly the large one. Then start with its heap.
+    - The large part is the page cache. That is normal, see the lesson on it.
+  tradeoffs:
+    - Reading /proc/slabinfo needs root and takes locks. Once a minute is fine, ten times a second is not.
+    - Dropping caches makes the numbers look good and the next minutes slow.
+    - Large blocks in a row make the page tables small and are the first to run out.
+  lookalikes:
+    - name: malloc
+      how: Does the same inside a process, with pages from the kernel. A full slab of the kernel does not show up there.
+    - name: Page cache
+      how: Holds the contents of files. The slab holds what the kernel knows about them, such as names and sizes.
+    - name: Memory leak in a program
+      how: One process grows without end. With a leak in the kernel, or a cache that grows, no process does.
+---
+
+## [concept] Memory that belongs to no process
+
+**The kernel stores its own notes in memory too. When a host is full, look at them as well.**
+
+For each open file, each connection and each process the kernel keeps a small object. It also remembers file names it has seen. All this takes memory, and it does not appear in any process.
+
+Two allocators provide it. The <Term id="buddy-allocator">page allocator</Term> hands out whole pages. The slab layer cuts them into small objects.
+
+<Depth level={2}>
+A <Term id="slab-cache">slab cache</Term> holds objects of one kind, for example all sockets. A freed place is used for the next object of the same size. That is quick and leaves no small gaps between objects.
+</Depth>
+
+<Depth level={3}>
+Code in the kernel calls `kmalloc` for a few bytes and gets a place from a cache of a fitting size: 8, 16, 32 and so on, with 96 and 192 in between. For its own kind of object it creates a cache with `kmem_cache_create`. Today there is one implementation, SLUB. The older ones, SLOB and SLAB, were removed in Linux 6.4 and 6.8.
+</Depth>
+
+## [problem] A sum over all processes
+
+A check on each host adds up the memory of all processes. If the host gets full, the check tells which process is to blame.
+
+So far it has always been a process.
+
+<Depth level={2}>
+The check uses `Pss`. It splits a page that several processes share among them. A sum of `Rss` would count such pages more than once.
+</Depth>
+
+<Depth level={3}>
+Not even all memory that processes cause is in there. Page tables, kernel stacks and the buffers of sockets belong to the kernel. `/proc/meminfo` has lines for some of them, such as `PageTables` and `KernelStack`.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the host is out of memory again, and all processes together use only a third of it. Find the rest.
+
+The marked lines print the free memory as well: 200 MB of 16 GiB. Now the report says that memory is missing, and still not where it is. A nightly job walks through millions of files, and the kernel remembers every name.
+
+<Depth level={2}>
+Before you search, look at `free -m`. The column "available" says how much can be had without swapping. It counts most of what the kernel can give back, so a host with little free memory may be fine.
+</Depth>
+
+<Depth level={3}>
+Containers have the same riddle in small. The cgroup is charged for kernel objects its processes cause, among them dentries. So a container can come close to its limit with small processes. The line `slab` in its `memory.stat` shows it.
+</Depth>
+
+## [morph] Ask the allocators
+
+Drag the slider. The report no longer asks the processes. It asks the slab layer, which knows for each kind of object how many there are and how many pages they take.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The <Term id="dentry-cache">dentry</Term> is the memory of the kernel for a file name. It also remembers names that do not exist, which saves the next search. A job that looks for millions of missing files fills it as well.
+</Depth>
+
+<Depth level={3}>
+Several kinds of object of the same size may share a cache. SLUB merges them to save space, and the name in the list is then only one of several. The boot option `slab_nomerge` turns this off when you are hunting a leak.
+</Depth>
+
+## [walk] From a file name to a page
+
+Follow one lookup with the numbered buttons.
+
+<Depth level={2}>
+Each allocation in the kernel says what it is allowed to do, with <Term id="gfp-flags">GFP flags</Term>. `GFP_KERNEL` may wait until memory has been freed. `GFP_ATOMIC` may not wait. It is used in interrupt handlers, and it can fail more easily.
+</Depth>
+
+<Depth level={3}>
+The caches of SLUB have a current page for each CPU, or in the newest kernels a small stock of objects. The common case needs no lock at all. Only when that is used up does the CPU turn to a list that others use too.
+</Depth>
+
+## [again] The same riddle on another host
+
+Another host is short of memory. This time the first line says `sock_inode_cache`, and it only grows. A service opens connections and never closes them. One look, and you know which team to ask.
+
+<Depth level={2}>
+What to do depends on the kind. For a cache such as `dentry`, often nothing. If the kernel should let go of it sooner, raise `vm.vfs_cache_pressure`. For objects that a program causes, repair the program.
+</Depth>
+
+<Depth level={3}>
+If a cache grows and no program explains it, a driver may be leaking. The tracepoints `kmem:kmalloc` and `kmem:kfree` show where objects are requested, and `kmemleak` finds lost ones on a test kernel.
+</Depth>
+
+## [play] Sixteen pages
+
+A small memory with 16 pages. Objects come and go, and then someone needs 8 pages in a row.
+
+## [lens] How each language does it
+
+The numbers come from the kernel, so all versions read the same files. More interesting is that every language has an allocator of the same kind inside.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-kernel-memory-allocators" />
+
+### The commands
+
+```bash
+grep -E 'MemAvailable|Slab|SReclaimable|SUnreclaim|KernelStack|PageTables|VmallocUsed' /proc/meminfo
+sudo slabtop -o -s c | head -15        # caches by size
+cat /proc/buddyinfo                    # free blocks of 1, 2, 4 ... pages in each zone
+grep slab /sys/fs/cgroup/system.slice/cron.service/memory.stat
+```
+
+### Which call for what
+
+| In the kernel | Gives you | Use |
+|---|---|---|
+| `kmalloc` | up to some pages, in a row in physical memory | small buffers, the usual choice |
+| `kmem_cache_alloc` | one object of a fixed kind | many objects of the same type |
+| `alloc_pages(order)` | 2^order pages in a row | page tables, large buffers for devices |
+| `vmalloc` | any size, in a row only by its virtual addresses | large tables that no device reads |
+| `kvmalloc` | tries `kmalloc`, then `vmalloc` | size not known beforehand |
+
+How splitting and joining works in general is the subject of [Free space and allocators](/operating-systems/free-space-and-allocators/).
