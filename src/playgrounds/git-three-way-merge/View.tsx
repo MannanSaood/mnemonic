@@ -81,7 +81,7 @@ export default function MergePlayground() {
 
 const CSS = `
 .gmerge-table { display: grid; gap: 3px; }
-.gmerge-table > div { display: grid; grid-template-columns: 4.6em 4.2em 3em 4.2em minmax(0, 1fr); gap: 6px; align-items: center; border-bottom: 1px solid var(--line); padding: 3px 0; font-size: .86rem; }
+.gmerge-table > div { display: grid; grid-template-columns: 4rem 3.7rem 2.6rem 3.7rem minmax(0, 1fr); gap: 6px; align-items: center; border-bottom: 1px solid var(--line); padding: 3px 0; font-size: .86rem; }
 .gmerge-table .head { font-family: var(--f-code); font-size: .64rem; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-2); }
 .gmerge-table b { font-family: var(--f-code); font-size: .76rem; }
 .gmerge-table button { width: 100%; border: 1px solid var(--line); background: var(--surface); font-family: var(--f-code); font-size: .76rem; padding: 5px 2px; }
@@ -96,5 +96,5 @@ const CSS = `
 .gmerge-prog code, .gmerge-out code { font-size: .72rem; overflow-wrap: anywhere; padding: 2px 6px; }
 .gmerge-out code { background: var(--good-bg); }
 .gmerge-out code.bad { background: var(--pain-bg); color: var(--pain); }
-@media (max-width: 620px) { .gmerge-prog { grid-template-columns: 1fr; } .gmerge-table > div { grid-template-columns: 3.9em 3.4em 2.4em 3.4em minmax(0, 1fr); gap: 4px; } }
+@media (max-width: 620px) { .gmerge-prog { grid-template-columns: 1fr; } .gmerge-table > div { grid-template-columns: 3.5rem 3rem 2.3rem 3rem minmax(0, 1fr); gap: 4px; } }
 `;
