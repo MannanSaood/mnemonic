@@ -1,0 +1,572 @@
+---
+title: "Windows, joins and what must be remembered"
+track: data-engineering
+group: Streams
+order: 16
+summary: "Each open window or waiting join is memory that someone must clear."
+intent: "Decide how long a stream job has to remember, and let it forget the rest."
+changeRequest: "The job that matches ad clicks to purchases has run well for three months. Since Sunday it runs out of memory every few hours."
+languages: [go, python, typescript, rust]
+glossary: [stream-state, interval-join, session-window, stream-watermark, event-time]
+
+prerequisites: [data-engineering/event-time-and-watermarks, algorithms/bloom-filters-and-sketches]
+skills: [streaming]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-windows-and-state
+  scenarios:
+    - try: "Predict, then let the job run for a year without a limit."
+      notice: "The line only goes up. The job works well until the day on which it reaches the memory of the machine."
+    - try: "Set the wait to 7 days."
+      notice: "The line rises for a week and then stays flat. The job now needs the same memory on day 8 and on day 800."
+    - try: "Compare 1 day, 7 days and 30 days in your list."
+      notice: "Most matches come in the first hours. The last few percent take most of the memory. Whether they are worth it is not a technical question."
+    - try: "Set your own number of clicks and look at the day on which memory ends."
+      notice: "Without a limit there is always such a day. More memory only moves it."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: clicks
+      kind: client
+      before: { x: 12, y: 24, w: 116, h: 56, title: clicks, sub: 1 million a day }
+      after:  { x: 12, y: 24, w: 116, h: 56, title: clicks, sub: 1 million a day }
+    - id: buys
+      kind: client
+      before: { x: 12, y: 190, w: 116, h: 56, title: purchases, sub: hours or days later }
+      after:  { x: 12, y: 190, w: 116, h: 56, title: purchases, sub: hours or days later }
+    - id: state
+      kind: context
+      before: { x: 214, y: 24, w: 136, h: 56, title: clicks kept, sub: "all of them, ever" }
+      after:  { x: 214, y: 24, w: 136, h: 56, title: clicks kept, sub: the last 7 days }
+    - id: clean
+      kind: strategy
+      appears: after
+      before: { x: 428, y: 24, w: 120, h: 56, title: "" }
+      after:  { x: 428, y: 24, w: 120, h: 56, title: forget, sub: older than 7 days }
+    - id: match
+      kind: concrete
+      before: { x: 214, y: 190, w: 136, h: 56, title: match, sub: click and purchase }
+      after:  { x: 214, y: 190, w: 136, h: 56, title: match, sub: at most 7 days apart }
+  edges:
+    - { from: clicks, to: state, label: add }
+    - { from: buys, to: match }
+    - { from: state, to: match }
+    - { from: clean, to: state }
+
+code:
+  go:
+    before:
+      file: match.go
+      source: |
+        // match.go: which ad led to this purchase?
+        type Click struct {
+            Ad string
+            At int // hours since the start
+        }
+
+        type Matcher struct {
+            clicks map[string][]Click // by user
+        }
+
+        func (m *Matcher) Click(user string, c Click) {
+            m.clicks[user] = append(m.clicks[user], c)
+        }
+
+        func (m *Matcher) Buy(user string) (ad string, ok bool) {
+            seen := m.clicks[user]
+            if len(seen) == 0 {
+                return "", false
+            }
+            return seen[len(seen)-1].Ad, true
+        }
+      roles: { clicks: [2, 5], state: [8, 12], match: [15, 20], buys: [15, 15] }
+      change:
+        - {"after": 12, "add": ["    // nothing ever takes a click out again"]}
+    after:
+      file: match.go
+      source: |
+        // match.go: which ad led to this purchase, if it was at most `keep` hours ago?
+        type Click struct {
+            Ad string
+            At int // hours since the start
+        }
+
+        type Matcher struct {
+            keep   int                // hours that a click counts
+            clicks map[string][]Click // by user
+        }
+
+        func (m *Matcher) Click(user string, c Click) {
+            m.clicks[user] = append(m.clicks[user], c)
+        }
+
+        func (m *Matcher) Buy(user string, at int) (ad string, ok bool) {
+            newest := -1
+            for _, c := range m.clicks[user] {
+                if c.At <= at && c.At >= at-m.keep && c.At > newest {
+                    ad, newest, ok = c.Ad, c.At, true
+                }
+            }
+            return ad, ok
+        }
+
+        // Forget is called when the watermark moves: no older purchase is expected any more.
+        func (m *Matcher) Forget(mark int) {
+            for user, clicks := range m.clicks {
+                rest := slices.DeleteFunc(clicks, func(c Click) bool { return c.At < mark-m.keep })
+                if len(rest) == 0 {
+                    delete(m.clicks, user)
+                } else {
+                    m.clicks[user] = rest
+                }
+            }
+        }
+      roles: { clicks: [2, 5], limit: [8, 19], state: [9, 13], add: [12, 14], match: [16, 16], buys: [16, 16], find: [16, 22], clean: [27, 36], clear: [27, 36] }
+    again:
+      file: session.go
+      source: |
+        // session.go: a visit ends after a pause, and also when it has lasted too long
+        type Session struct{ Start, Last, Events int }
+
+        // Next adds an event and says whether it belongs to a new session.
+        func Next(s Session, at, pause, longest int) (Session, bool) {
+            if s.Events == 0 || at-s.Last > pause || at-s.Start > longest {
+                return Session{Start: at, Last: at, Events: 1}, true
+            }
+            return Session{Start: s.Start, Last: at, Events: s.Events + 1}, false
+        }
+    cost:
+      before: { text: "200 MB more every day", value: 0.9 }
+      after: { text: "1.4 GB, always", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: "In every long-running job"
+      note: "The empty entry has to be deleted as well. A map with a key for every user who ever clicked grows too, even if all lists are empty. A Go map also does not give memory back to the system when you delete from it, so after a peak the process stays large. The walk over all users is fine once a minute and too slow for every event."
+      seenIn: "Caches with a time limit, `slices.DeleteFunc`, and `runtime/metrics` to watch the heap of a consumer."
+
+  python:
+    before:
+      file: match.py
+      source: |
+        # match.py: which ad led to this purchase?
+        @dataclass
+        class Click:
+            ad: str
+            at: int  # hours since the start
+
+
+        class Matcher:
+            def __init__(self) -> None:
+                self.clicks: defaultdict[str, list[Click]] = defaultdict(list)  # by user
+
+            def click(self, user: str, click: Click) -> None:
+                self.clicks[user].append(click)
+
+            def buy(self, user: str) -> str | None:
+                seen = self.clicks[user]
+                return seen[-1].ad if seen else None
+      roles: { clicks: [3, 5], state: [10, 13], match: [15, 17], buys: [15, 15] }
+      change:
+        - {"after": 13, "add": ["        # nothing ever takes a click out again"]}
+    after:
+      file: match.py
+      source: |
+        # match.py: which ad led to this purchase, if it was at most `keep` hours ago?
+        @dataclass
+        class Click:
+            ad: str
+            at: int  # hours since the start
+
+
+        class Matcher:
+            def __init__(self, keep: int) -> None:
+                self.keep = keep  # hours that a click counts
+                self.clicks: dict[str, list[Click]] = {}  # by user
+
+            def click(self, user: str, click: Click) -> None:
+                self.clicks.setdefault(user, []).append(click)
+
+            def buy(self, user: str, at: int) -> str | None:
+                in_time = [c for c in self.clicks.get(user, []) if at - self.keep <= c.at <= at]
+                return max(in_time, key=lambda c: c.at).ad if in_time else None
+
+            def forget(self, mark: int) -> None:
+                """Called when the watermark moves: no older purchase is expected any more."""
+                for user, clicks in list(self.clicks.items()):
+                    rest = [c for c in clicks if c.at >= mark - self.keep]
+                    if rest:
+                        self.clicks[user] = rest
+                    else:
+                        del self.clicks[user]
+      roles: { clicks: [3, 5], limit: [10, 17], state: [11, 14], add: [13, 14], match: [16, 18], buys: [16, 16], find: [16, 18], clean: [20, 27], clear: [20, 27] }
+    again:
+      file: session.py
+      source: |
+        # session.py: a visit ends after a pause, and also when it has lasted too long
+        @dataclass
+        class Session:
+            start: int
+            last: int
+            events: int = 1
+
+
+        def add(session: Session | None, at: int, pause: int, longest: int) -> tuple[Session, bool]:
+            """Adds an event and says whether it belongs to a new session."""
+            if session is None or at - session.last > pause or at - session.start > longest:
+                return Session(at, at), True
+            return Session(session.start, at, session.events + 1), False
+    cost:
+      before: { text: "200 MB more every day", value: 0.9 }
+      after: { text: "1.4 GB, always", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: "In every long-running job"
+      note: "The first version has a second leak. Reading `self.clicks[user]` on a `defaultdict` creates an empty list for every buyer who never clicked. Use `.get()` for reading. In Spark Structured Streaming, a join of two streams without a watermark and a time condition keeps everything, just like this one."
+      seenIn: "`cachetools.TTLCache`, Flink's state time-to-live, and `withWatermark` in Spark."
+
+  typescript:
+    before:
+      file: match.ts
+      source: |
+        // match.ts: which ad led to this purchase?
+        interface Click { ad: string; at: number } // `at` in hours since the start
+
+        export class Matcher {
+          private clicks = new Map<string, Click[]>(); // by user
+
+          click(user: string, click: Click): void {
+            this.clicks.set(user, [...(this.clicks.get(user) ?? []), click]);
+          }
+
+          buy(user: string): string | undefined {
+            return this.clicks.get(user)?.at(-1)?.ad;
+          }
+        }
+      roles: { clicks: [2, 2], state: [5, 8], match: [11, 13], buys: [11, 11] }
+      change:
+        - {"after": 8, "add": ["    // nothing ever takes a click out again"]}
+    after:
+      file: match.ts
+      source: |
+        // match.ts: which ad led to this purchase, if it was at most `keep` hours ago?
+        interface Click { ad: string; at: number } // `at` in hours since the start
+
+        export class Matcher {
+          readonly clicks = new Map<string, Click[]>(); // by user
+          private readonly keep: number; // hours that a click counts
+
+          constructor(keep: number) {
+            this.keep = keep;
+          }
+
+          click(user: string, click: Click): void {
+            this.clicks.set(user, [...(this.clicks.get(user) ?? []), click]);
+          }
+
+          buy(user: string, at: number): string | undefined {
+            const inTime = (c: Click) => c.at <= at && c.at >= at - this.keep;
+            const seen = (this.clicks.get(user) ?? []).filter(inTime);
+            return seen.sort((a, b) => b.at - a.at)[0]?.ad;
+          }
+
+          /** Called when the watermark moves: no older purchase is expected any more. */
+          forget(mark: number): void {
+            for (const [user, clicks] of this.clicks) {
+              const rest = clicks.filter((c) => c.at >= mark - this.keep);
+              if (rest.length) this.clicks.set(user, rest);
+              else this.clicks.delete(user);
+            }
+          }
+        }
+      roles: { clicks: [2, 2], state: [5, 13], limit: [6, 17], add: [12, 14], match: [16, 20], buys: [16, 16], find: [16, 20], clean: [23, 29], clear: [23, 29] }
+    again:
+      file: session.ts
+      source: |
+        // session.ts: a visit ends after a pause, and also when it has lasted too long
+        interface Session { start: number; last: number; events: number }
+
+        /** Adds an event. If a new session begins, the old one is complete. */
+        export function add(old: Session | undefined, at: number, pause: number, longest: number): Session {
+          if (!old || at - old.last > pause || at - old.start > longest) {
+            return { start: at, last: at, events: 1 };
+          }
+          return { ...old, last: at, events: old.events + 1 };
+        }
+    cost:
+      before: { text: "200 MB more every day", value: 0.9 }
+      after: { text: "1.4 GB, always", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: "In every long-running process"
+      note: "A `Map` at the top of a module that only ever gets `set` is the most common leak in Node.js services, and it is this lesson in small. Deleting entries while you go through a `Map` with `for...of` is allowed. A `WeakMap` does not help here, because its keys must be objects and nothing holds on to them."
+      seenIn: "The `lru-cache` package with a `ttl`, session stores, and `process.memoryUsage()` in a health check."
+
+  rust:
+    before:
+      file: match.rs
+      source: |
+        // match.rs: which ad led to this purchase?
+        pub struct Click { pub ad: String, pub at: i64 } // `at` in hours since the start
+
+        #[derive(Default)]
+        pub struct Matcher { clicks: HashMap<String, Vec<Click>> } // by user
+
+        impl Matcher {
+            pub fn click(&mut self, user: &str, click: Click) {
+                self.clicks.entry(user.to_string()).or_default().push(click);
+            }
+
+            pub fn buy(&self, user: &str) -> Option<&str> {
+                self.clicks.get(user)?.last().map(|c| c.ad.as_str())
+            }
+        }
+      roles: { clicks: [2, 2], state: [5, 9], match: [12, 14], buys: [12, 12] }
+      change:
+        - {"after": 9, "add": ["        // nothing ever takes a click out again"]}
+    after:
+      file: match.rs
+      source: |
+        // match.rs: which ad led to this purchase, if it was at most `keep` hours ago?
+        pub struct Click { pub ad: String, pub at: i64 } // `at` in hours since the start
+
+        pub struct Matcher {
+            pub keep: i64,                           // hours that a click counts
+            pub clicks: HashMap<String, Vec<Click>>, // by user
+        }
+
+        impl Matcher {
+            pub fn click(&mut self, user: &str, click: Click) {
+                self.clicks.entry(user.to_string()).or_default().push(click);
+            }
+
+            pub fn buy(&self, user: &str, at: i64) -> Option<&str> {
+                self.clicks.get(user)?
+                    .iter()
+                    .filter(|c| c.at <= at && c.at >= at - self.keep)
+                    .max_by_key(|c| c.at)
+                    .map(|c| c.ad.as_str())
+            }
+
+            /// Called when the watermark moves: no older purchase is expected any more.
+            pub fn forget(&mut self, mark: i64) {
+                let oldest = mark - self.keep;
+                self.clicks.retain(|_, clicks| {
+                    clicks.retain(|c| c.at >= oldest);
+                    !clicks.is_empty()
+                });
+            }
+        }
+      roles: { clicks: [2, 2], limit: [5, 17], state: [6, 11], add: [10, 12], match: [14, 20], buys: [14, 14], find: [14, 20], clean: [23, 29], clear: [23, 29] }
+    again:
+      file: session.rs
+      source: |
+        // session.rs: a visit ends after a pause, and also when it has lasted too long
+        #[derive(Clone, Copy, Debug)]
+        pub struct Session { pub start: i64, pub last: i64, pub events: u32 }
+
+        /// Adds an event. If a new session begins, the old one is complete.
+        pub fn add(old: Option<Session>, at: i64, pause: i64, longest: i64) -> Session {
+            match old {
+                Some(s) if at - s.last <= pause && at - s.start <= longest => {
+                    Session { last: at, events: s.events + 1, ..s }
+                }
+                _ => Session { start: at, last: at, events: 1 },
+            }
+        }
+    cost:
+      before: { text: "200 MB more every day", value: 0.9 }
+      after: { text: "1.4 GB, always", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: "Ownership does not help"
+      note: "The compiler frees what nobody owns. The map owns every click, so as far as Rust is concerned they are all still needed. `retain` inside `retain` drops old clicks and empty users in one pass. After a peak, `shrink_to_fit` gives unused room in the map back."
+      seenIn: "`HashMap::retain`, the `moka` cache with `time_to_live`, and RocksDB, in which several stream engines keep their state."
+
+walk:
+  - text: "A click comes in and is stored under its user. It has to wait there, because the purchase may come later or never."
+    nodes: [clicks, state]
+    edges: [clicks>state]
+    role: add
+  - text: "A purchase comes in. The job looks for clicks of the same user in the 7 days before it and takes the newest one."
+    nodes: [buys, match, state]
+    edges: [buys>match, state>match]
+    role: find
+  - text: "The limit of 7 days is part of the question and not of the machine. Someone has to say after which time an ad no longer counts."
+    nodes: [state, match]
+    edges: []
+    role: limit
+  - text: "When the watermark moves on, clicks that no purchase can match any more are deleted. This is what keeps the memory level."
+    nodes: [clean, state]
+    edges: [clean>state]
+    role: clear
+
+checks:
+  overview:
+    question: "A stream job matches clicks to purchases and has no time limit. It gets a million clicks a day. What happens to its memory?"
+    options:
+      - text: "It grows every day, for as long as the job runs"
+        correct: true
+        why: "Right. Any old click could still be matched, so none may be dropped."
+      - text: "It stays level, since matched clicks are removed"
+        why: "Most clicks never lead to a purchase. They wait for ever."
+      - text: "It grows on the first day and then stays level"
+        why: "That is what happens with a limit of one day. Without one nothing leaves."
+  engineer:
+    question: "Who should decide whether the job waits one day or thirty days for a purchase?"
+    options:
+      - text: "The people who use the numbers, after they have seen what each choice finds and costs"
+        correct: true
+        why: "Right. The limit changes the result. Show them matches and memory for a few values."
+      - text: "The team that runs the job, by the memory it has"
+        why: "Then a change of machine changes the meaning of the report."
+      - text: "Nobody, the default of the tool is fine"
+        why: "Some tools demand a limit and others keep everything by default. Neither knows your business."
+  deep:
+    question: "The job counts visits. A visit ends after 30 minutes without an event. One user has had an open visit for nine days. What is likely?"
+    options:
+      - text: "A program sends an event at least every 30 minutes, so the pause never comes"
+        correct: true
+        why: "Right. Such a visit has no natural end. Set a longest duration as well."
+      - text: "The watermark is stuck, so no visit can end"
+        why: "Then all visits would be open and not only this one."
+      - text: "The pause of 30 minutes is too long"
+        why: "With a pause of 10 minutes, a program that calls every 5 has the same endless visit."
+
+reference:
+  roles:
+    - role: State
+      example: "clicks of the last 7 days, by user"
+      job: "Holds what a later event may need."
+    - role: Limit
+      example: "7 days"
+      job: "Says from when on it is not needed any more."
+    - role: Clean-up
+      example: "when the watermark moves"
+      job: "Deletes what is past the limit, also for users who never come back."
+  useWhen:
+    - "Two streams have to be matched, such as orders and payments."
+    - "You count for each hour, each user or each visit."
+    - "You remove repeated events by their id."
+  avoidWhen:
+    - "The other side is a table that is already in a database. Look it up, or keep a copy of the table."
+    - "The wait is weeks and nobody needs the match within the hour. A daily join in the warehouse has no such memory."
+  tradeoffs:
+    - "A long limit finds more and costs memory, longer restarts and larger checkpoints."
+    - "A short limit is cheap and leaves the slow buyers without a match."
+    - "Exact counts of different users need all their ids. An estimate needs a few kilobytes."
+  lookalikes:
+    - name: "Cache"
+      how: "May forget anything at any time, since it can be fetched again. State is the only copy."
+    - name: "Retention of a log"
+      how: "Says how long events can be read again. State is what one job has made from them."
+    - name: "Look-back window"
+      how: "Batch jobs read old rows again and keep nothing in between."
+---
+
+## [concept] To wait is to remember
+
+**A stream job that waits for something must keep what it waits with. Give every wait an end, or the memory of the job grows for as long as it runs.**
+
+A click may be followed by a purchase. Until then the job has to keep the click. The same is true for the sum of an hour that is still open and for a visit that has not ended.
+
+All of this is called the <Term id="stream-state">state</Term> of the job. The code that adds to it is easy to write. The question is what takes things out again.
+
+<Depth level={2}>
+There are three common forms. Windows of fixed length, such as one hour, end by themselves when the [watermark](/data-engineering/event-time-and-watermarks/) passes. A match between two streams needs a limit that you set, and is then called an <Term id="interval-join">interval join</Term>. A <Term id="session-window">session window</Term> ends after a pause, and that is the dangerous one, because the pause may never come.
+</Depth>
+
+<Depth level={3}>
+State is more than memory. After a crash the job must have it again, so stream processors save it to storage at regular intervals. Large state makes these saves longer, and it makes a restart longer, since all of it has to come back first. Many engines keep state in a store on the local disk. That moves the limit from memory to disk and does not remove it.
+</Depth>
+
+## [problem] Which ad led to this purchase?
+
+Clicks on ads come in on one stream and purchases on another. The job keeps the clicks for each user. When a user buys something, the last click is the answer.
+
+The tests are good. For three months the job is one of the quietest that the team has.
+
+<Depth level={2}>
+A test sends a thousand events and ends. The fault in this job is not visible in any test of that kind, because it is a slope and not a wrong value. Look at the memory of a long-running job as a line over weeks. It must be level.
+</Depth>
+
+## [pain] It works until Sunday
+
+**Change request:** the job has run well for three months. Since Sunday it runs out of memory every few hours.
+
+A click takes about 200 bytes, and there are a million a day. That is 200 MB more each day. After 80 days it is 16 GB, which is what the machine has.
+
+A larger machine helps for another 80 days. A restart helps not at all, because the job loads its state again.
+
+<Depth level={2}>
+Most of what fills the memory is useless. Out of a hundred clicks, perhaps two lead to a purchase. The others wait for something that will not come. The job cannot know which ones, and that is why only a rule about time can help.
+</Depth>
+
+## [morph] Give the wait an end
+
+Drag the slider. A click now counts for 7 days. After that it is deleted.
+
+The memory rises for a week and then stays at 1.4 GB. The question has changed a little too. It is now "which ad, in the last 7 days, led to this purchase?" That is a question that the marketing team can answer.
+
+<Depth level={2}>
+Delete by the time of the events and not by the clock. If the job stops for a day and then catches up, clicks and purchases of the pause are read within minutes. By the watermark, a click is dropped when no purchase in its range can still come. By the clock, some would be dropped before their purchase was read.
+</Depth>
+
+<Depth level={3}>
+The purchase can also come first. Its stream may be faster, and the click arrives a minute after it. A correct join keeps both sides: clicks for 7 days, and purchases for as long as clicks can be late. If you want to report purchases without any click, you must wait too, until the watermark says that no click can come any more. In Flink an interval join gives you only the pairs that matched. For the others you write a small function of your own.
+</Depth>
+
+## [walk] Follow one click
+
+It comes in, it is found, the limit, and the end. Use the numbered buttons.
+
+<Depth level={2}>
+Notice that the clean-up has nothing to do with new events of that user. Someone who clicks once and never returns causes no event that could delete the click. Clean-up has to run over all users, by a timer. Stream processors offer timers for each key or a time-to-live for state.
+</Depth>
+
+## [again] A visit that never ends
+
+The next report is about visits. A visit ends when a user has done nothing for 30 minutes. For people this works well.
+
+Then a monitoring program loads the shop page every minute. Its visit never ends. It collects events for days, and nothing is ever published for it.
+
+One more rule solves this: a visit also ends after a longest duration, for example a day. The function on the right has both.
+
+<Depth level={2}>
+Ask the same of every rule that waits: what if it never happens? A payment that is never confirmed, an order that is never sent, a sensor that is never switched off. Each needs a longest time and something to do when it is over.
+</Depth>
+
+## [play] A year of clicks
+
+Set how many clicks come in and how long each one counts. The line shows the memory of the job over a year.
+
+Predict first. Then compare what a longer wait finds with what it needs.
+
+## [lens] How each language does it
+
+A map by user, a filter by time, and a clean-up that also removes empty users. In each language the garbage collector or the owner rules are no help, because the map still holds everything.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-windows-and-state" />
+
+### What each kind of question must remember
+
+| Question | What is kept | Until |
+|---|---|---|
+| Revenue for each hour | One sum for each open hour | The watermark passes the hour |
+| Average for each hour | A sum and a count | The same |
+| Middle value for each hour | All values, or a [sketch](/algorithms/bloom-filters-and-sketches/) | The same |
+| Different users for each day | All ids, or a sketch | The day is over |
+| Clicks matched to purchases | Every click | Your limit |
+| Repeated events removed by id | Every id | The longest time after which a repeat can come |
