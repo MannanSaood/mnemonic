@@ -1,0 +1,640 @@
+---
+title: Spin locks and the cache
+track: concurrency
+group: Synchronisation
+order: 11
+summary: "A spin lock makes a thread wait in a loop. That pays off only when the lock is held for less time than a sleep and a wake-up cost, and the holder is running on another core. Waiters that keep writing to the lock slow the holder down as well."
+intent: Decide whether a thread may wait in a loop, write a loop that does not disturb the holder, and know when it has to give up and sleep.
+changeRequest: The gateway moves from a large machine into a container with 4 cores and keeps its 8 worker threads. Most requests are as fast as before, and some now wait for many milliseconds.
+languages: [go, python, typescript, rust]
+glossary: [spin-lock, test-and-test-and-set, adaptive-lock, test-and-set, exponential-backoff, cache-line, critical-section, preemption, futex, context-switch]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/mutual-exclusion, computer-architecture/multicore-coherence-and-memory-models]
+skills: [concurrency, os, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-spin-locks
+  scenarios:
+    - try: "Predict, then run 4 workers on 4 cores, and 16 on 16."
+      notice: "Four workers take the lock 3,378 times. Sixteen take it 1,216 times, because every try is a write to the line that the holder needs."
+    - try: "Keep 16 workers and choose read, then swap. Then add the back-off."
+      notice: "1,902 takes, then 4,049. The writes per take fall from 16 to 9 to 3."
+    - try: "Run 8 workers on 4 cores with the lock held for 1 µs, first with a swap loop and then with + then sleep."
+      notice: "With the loop, the holder loses its core while the others burn theirs. 509 takes against 797."
+    - try: "Go back to 4 on 4 and 0.1 µs, and choose sleep at once."
+      notice: "2,416 takes against 3,378. The lock is free again long before a sleeper is awake. This is the case for a loop."
+
+# ---------------------------------------------------------------- diagram
+# before: every waiter writes to the lock all the time. after: look, pause, and sleep when it takes too long.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: waiter
+      kind: client
+      before: { x: 12, y: 36, w: 130, h: 52, title: waiter, sub: wants the lock }
+      after:  { x: 12, y: 36, w: 130, h: 52, title: waiter, sub: wants the lock }
+    - id: holder
+      kind: client
+      before: { x: 12, y: 196, w: 130, h: 52, title: holder, sub: has to free it }
+      after:  { x: 12, y: 196, w: 130, h: 52, title: holder, sub: has to free it }
+    - id: lock
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: lock, sub: one cache line, written by all }
+      after:  { x: 424, y: 116, w: 124, h: 52, title: lock, sub: one cache line }
+    - id: look
+      kind: strategy
+      appears: after
+      before: { x: 224, y: 36, w: 126, h: 52, title: "" }
+      after:  { x: 224, y: 36, w: 126, h: 52, title: { go: look, python: one try, typescript: look, rust: look }, sub: { go: "read, then pause", python: no loop, typescript: read first, rust: "read, then pause" } }
+    - id: nap
+      kind: concrete
+      appears: after
+      before: { x: 224, y: 116, w: 126, h: 52, title: "" }
+      after:  { x: 224, y: 116, w: 126, h: 52, title: sleep, sub: leaves the core }
+  edges:
+    - { from: waiter, to: look }
+    - { from: look, to: lock, label: swap }
+    - { from: waiter, to: nap }
+    - { from: holder, to: lock, label: free }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: bucket.go
+      source: |
+        // bucket.go: one token bucket per customer, used by every request
+        type SpinLock struct{ held atomic.Bool }
+
+        func (l *SpinLock) Lock() {
+            for l.held.Swap(true) {
+                // somebody has it: try again
+            }
+        }
+
+        func (l *SpinLock) Unlock() { l.held.Store(false) }
+
+        type Bucket struct {
+            lock   SpinLock
+            tokens int64
+        }
+
+        // Take uses up one token, if there is one.
+        func (b *Bucket) Take() bool {
+            b.lock.Lock()
+            defer b.lock.Unlock()
+            if b.tokens == 0 {
+                return false
+            }
+            b.tokens--
+            return true
+        }
+      roles: { waiter: [4, 8], holder: [17, 25], lock: [2, 2] }
+      change:
+        - { line: 5, replace: "    for l.held.Swap(true) { // a write, again and again, by every waiter" }
+        - { line: 6, replace: "        // and it uses the core that the holder may need" }
+    after:
+      file: spinlock.go
+      source: |
+        // spinlock.go: look before you swap, back off, and do not wait here for ever
+        type SpinLock struct{ held atomic.Bool }
+
+        func (l *SpinLock) Lock() {
+            for round := 0; !l.tryLock(); round++ {
+                if round < 8 {
+                    pause(1 << round) // 1, 2, 4 ... 128 short steps
+                } else {
+                    time.Sleep(50 * time.Microsecond) // give the core away
+                }
+            }
+        }
+
+        // tryLock reads first. Only a lock that looks free is worth a write.
+        func (l *SpinLock) tryLock() bool {
+            return !l.held.Load() && l.held.CompareAndSwap(false, true)
+        }
+
+        func (l *SpinLock) Unlock() { l.held.Store(false) }
+
+        func pause(steps int) {
+            for range steps {
+            }
+        }
+      roles: { waiter: [4, 12], holder: [19, 19], lock: [2, 2], look: [14, 17], nap: [8, 10], read: [14, 17], wait: [6, 7], free: [19, 19], swap: [16, 16], sleep: [8, 10] }
+    again:
+      file: the one to ship
+      source: |
+        // sync.Mutex spins for a moment when that makes sense, then sleeps until it is woken.
+        type Bucket struct {
+            mu     sync.Mutex
+            tokens int64
+        }
+
+        // Take uses up one token, if there is one.
+        func (b *Bucket) Take() bool {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            if b.tokens == 0 {
+                return false
+            }
+            b.tokens--
+            return true
+        }
+    cost:
+      before: { text: "8 workers, 4 cores · 4 loops, and the holder waits for a core", value: 0.92 }
+      after: { text: "a short look, then the core goes to the holder", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Use `sync.Mutex`. Its slow path spins for up to four short rounds, and only if there is more than one core, another processor of the scheduler is running, and nothing else is waiting to run on this one. Then the goroutine sleeps, and the thread runs another goroutine.'
+      seenIn: 'The slow path of `sync.Mutex` in `internal/sync/mutex.go`, with the spinning rules in `runtime/proc.go`.'
+
+  python:
+    before:
+      file: bucket.py
+      source: |
+        # bucket.py: one token bucket per customer, used by every request
+        class Bucket:
+            def __init__(self, tokens: int) -> None:
+                self._lock = threading.Lock()
+                self._tokens = tokens
+
+            def take(self) -> bool:
+                """Use up one token, if there is one."""
+                while not self._lock.acquire(blocking=False):
+                    pass  # somebody has it: try again
+                try:
+                    if self._tokens == 0:
+                        return False
+                    self._tokens -= 1
+                    return True
+                finally:
+                    self._lock.release()
+      roles: { waiter: [9, 10], holder: [11, 17], lock: [4, 4] }
+      change:
+        - { line: 9, replace: "        while not self._lock.acquire(blocking=False):  # runs, and so keeps the GIL" }
+        - { line: 10, replace: "            pass  # the holder needs the GIL to finish" }
+    after:
+      file: bucket.py
+      source: |
+        # bucket.py: one token bucket per customer, used by every request
+        class Bucket:
+            def __init__(self, tokens: int) -> None:
+                self._lock = threading.Lock()
+                self._tokens = tokens
+
+            def take(self) -> bool:
+                """Use up one token, if there is one."""
+                with self._lock:  # sleeps if the lock is taken
+                    if self._tokens == 0:
+                        return False
+                    self._tokens -= 1
+                    return True
+      roles: { waiter: [9, 9], holder: [10, 13], lock: [4, 4], look: [9, 9], nap: [9, 9], read: [9, 9], wait: [9, 9], free: [13, 13], swap: [9, 9], sleep: [9, 9] }
+    again:
+      file: with a limit on the wait
+      source: |
+        # Sleep, but not for ever: refuse the request if the lock stays taken.
+        def take(self) -> bool:
+            if not self._lock.acquire(timeout=0.05):
+                raise TimeoutError("token bucket is busy")
+            try:
+                if self._tokens == 0:
+                    return False
+                self._tokens -= 1
+                return True
+            finally:
+                self._lock.release()
+    cost:
+      before: { text: "the loop holds the GIL that the holder needs", value: 0.95 }
+      after: { text: "a waiter sleeps and lets the holder run", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Never by hand
+      note: 'On the default build one thread runs Python code at a time, so the holder can never run while a waiter loops. The loop only delays the end of its own wait. `with lock:` sleeps in the operating system and leaves the GIL to others.'
+      seenIn: 'A `while not done: pass` that waits for another thread is the same mistake. `threading.Event` and `threading.Condition` wait without a loop.'
+
+  typescript:
+    before:
+      file: spinlock.ts
+      source: |
+        // spinlock.ts: cell 0 is the lock, cell 1 the tokens. Used by worker_threads.
+        export class Bucket {
+          /** `cells` is a view of a SharedArrayBuffer. */
+          constructor(private readonly cells: Int32Array) {}
+
+          private lock(): void {
+            while (Atomics.exchange(this.cells, 0, 1) === 1) {
+              // somebody has it: try again
+            }
+          }
+
+          private unlock(): void {
+            Atomics.store(this.cells, 0, 0);
+          }
+
+          /** Uses up one token, if there is one. */
+          take(): boolean {
+            this.lock();
+            try {
+              if (this.cells[1] === 0) return false;
+              this.cells[1]--;
+              return true;
+            } finally {
+              this.unlock();
+            }
+          }
+        }
+      roles: { waiter: [6, 10], holder: [16, 26], lock: [2, 4] }
+      change:
+        - { line: 7, replace: "    while (Atomics.exchange(this.cells, 0, 1) === 1) { // a write, by every waiter" }
+        - { line: 8, replace: "      // and it uses the core that the holder may need" }
+    after:
+      file: lock.ts
+      source: |
+        // lock.ts: 0 is free, 1 is taken, 2 is taken and somebody may be asleep
+        export class Lock {
+          /** `cells` is a view of a SharedArrayBuffer. Cell 0 is the lock. */
+          constructor(private readonly cells: Int32Array) {}
+
+          lock(): void {
+            for (let look = 0; look < 100; look++) {
+              if (Atomics.load(this.cells, 0) !== 0) continue; // taken: a read is enough
+              if (Atomics.compareExchange(this.cells, 0, 0, 1) === 0) return;
+            }
+            while (Atomics.exchange(this.cells, 0, 2) !== 0) {
+              Atomics.wait(this.cells, 0, 2); // sleeps if the cell still holds 2
+            }
+          }
+
+          unlock(): void {
+            if (Atomics.exchange(this.cells, 0, 0) === 2) Atomics.notify(this.cells, 0, 1);
+          }
+        }
+      roles: { waiter: [6, 14], holder: [16, 18], lock: [1, 4], look: [7, 10], nap: [11, 13], read: [7, 8], wait: [7, 8], free: [16, 18], swap: [9, 9], sleep: [11, 13] }
+    again:
+      file: or share nothing
+      source: |
+        // The bucket lives in one thread. The others ask by message, and nobody needs a lock.
+        import { parentPort, type Worker } from "node:worker_threads";
+
+        /** Main thread: owns the tokens. */
+        export function serve(workers: Worker[], tokens: number): void {
+          for (const worker of workers) {
+            worker.on("message", (id: number) => {
+              const ok = tokens > 0;
+              if (ok) tokens--;
+              worker.postMessage({ id, ok });
+            });
+          }
+        }
+
+        /** Worker: ask, and go on with other requests until the answer comes. */
+        export const ask = (id: number): void => parentPort?.postMessage(id);
+    cost:
+      before: { text: "8 workers, 4 cores · 4 loops, and the holder waits for a core", value: 0.92 }
+      after: { text: "a short look, then the core goes to the holder", value: 0.15 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Only `worker_threads` with a `SharedArrayBuffer` can have a lock at all. `Atomics.wait` puts the whole thread to sleep, event loop included. A page in the browser may not call it on its main thread. Newer engines have `Atomics.pause`, a hint for the processor inside such loops. Node.js 22 does not have it.'
+      seenIn: 'The three-state lock is the classic use of `Atomics.wait` and `Atomics.notify`, which work like a futex on Linux.'
+
+  rust:
+    before:
+      file: spinlock.rs
+      source: |
+        // spinlock.rs: guards one token bucket per customer
+        pub struct SpinLock<T> {
+            held: AtomicBool,
+            data: UnsafeCell<T>,
+        }
+
+        // One thread at a time gets at `data`, so sharing is fine.
+        unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+        impl<T> SpinLock<T> {
+            pub fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> R {
+                while self.held.swap(true, Acquire) {
+                    // somebody has it: try again
+                }
+                // SAFETY: we hold the lock, so nobody else has a reference.
+                let result = work(unsafe { &mut *self.data.get() });
+                self.held.store(false, Release);
+                result
+            }
+        }
+
+        /// Uses up one token, if there is one.
+        pub fn take(bucket: &SpinLock<u64>) -> bool {
+            bucket.with(|tokens| {
+                let some = *tokens > 0;
+                if some { *tokens -= 1 }
+                some
+            })
+        }
+      roles: { waiter: [12, 14], holder: [15, 18], lock: [2, 5] }
+      change:
+        - { line: 12, replace: "        while self.held.swap(true, Acquire) { // a write, again and again, by every waiter" }
+        - { line: 13, replace: "            // and it uses the core that the holder may need" }
+    after:
+      file: spinlock.rs
+      source: |
+        // spinlock.rs: look before you swap, back off, and do not wait here for ever
+        impl<T> SpinLock<T> {
+            /// Reads first. Only a lock that looks free is worth a write.
+            fn try_lock(&self) -> bool {
+                !self.held.load(Relaxed)
+                    && self.held.compare_exchange(false, true, Acquire, Relaxed).is_ok()
+            }
+
+            pub fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> R {
+                let mut round = 0;
+                while !self.try_lock() {
+                    if round < 8 {
+                        (0..1 << round).for_each(|_| hint::spin_loop()); // 1, 2, 4 ... 128 hints
+                        round += 1;
+                    } else {
+                        thread::sleep(Duration::from_micros(50)); // give the core away
+                    }
+                }
+                // SAFETY: we hold the lock, so nobody else has a reference.
+                let result = work(unsafe { &mut *self.data.get() });
+                self.held.store(false, Release);
+                result
+            }
+        }
+      roles: { waiter: [10, 18], holder: [19, 22], lock: [4, 7], look: [3, 7], nap: [15, 17], read: [3, 7], wait: [12, 14], free: [21, 21], swap: [6, 6], sleep: [15, 17] }
+    again:
+      file: the one to ship
+      source: |
+        // std::sync::Mutex looks a few times, then sleeps until it is woken.
+        pub fn take(bucket: &Mutex<u64>) -> bool {
+            let mut tokens = bucket.lock().unwrap();
+            let some = *tokens > 0;
+            if some { *tokens -= 1 }
+            some
+        }
+    cost:
+      before: { text: "8 workers, 4 cores · 4 loops, and the holder waits for a core", value: 0.92 }
+      after: { text: "a short look, then the core goes to the holder", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Without an OS
+      note: 'Use `std::sync::Mutex`. On Linux, the version in Rust 1.90 looks at the lock up to 100 times and then sleeps on a futex. Spin locks are for `no_std` code in kernels and firmware. The documentation of `hint::spin_loop` recommends ending a spin loop after a limited number of rounds and making a blocking system call.'
+      seenIn: '`std::hint::spin_loop` gives the processor the hint. The `spin` crate has spin locks for code that has no operating system to sleep in.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text:
+      go: The holder has the lock. A waiter looks at it with a read. The answer stays in its own cache, so looking again disturbs nobody.
+      python: The holder has the lock. A waiter calls `acquire` through `with`, which tries once.
+      typescript: The holder has the lock. A waiter looks at it with a read. The answer stays in its own cache, so looking again disturbs nobody.
+      rust: The holder has the lock. A waiter looks at it with a read. The answer stays in its own cache, so looking again disturbs nobody.
+    nodes: [waiter, look]
+    edges: [waiter>look]
+    role: read
+  - text:
+      go: It is taken, so the waiter pauses, each time twice as long. The waiters spread out and do not all try at the same moment.
+      python: It is taken, so the thread goes to sleep in the operating system. It gives up the GIL first, and the holder can run.
+      typescript: It is taken, so the waiter looks again, 100 times at most. That takes far less time than going to sleep.
+      rust: It is taken, so the waiter pauses, each time twice as long. The waiters spread out and do not all try at the same moment.
+    nodes: [waiter, look]
+    edges: [waiter>look]
+    role: wait
+  - text: The holder is done and frees the lock. That is a write to the same cache line, and it goes through at once because nobody else is writing there.
+    nodes: [holder, lock]
+    edges: [holder>lock]
+    role: free
+  - text:
+      go: The waiter's next look says free. Now one write is worth it. If two waiters see that at the same time, one of them wins the swap and the other goes back to looking.
+      python: The operating system wakes one sleeper, and it takes the lock.
+      typescript: The waiter's next look says free. Now one write is worth it. If two waiters see that at the same time, one of them wins the swap and the other goes back to looking.
+      rust: The waiter's next look says free. Now one write is worth it. If two waiters see that at the same time, one of them wins the swap and the other goes back to looking.
+    nodes: [look, lock]
+    edges: [look>lock]
+    role: swap
+  - text:
+      go: Another time the holder has lost its core. Eight rounds pass, and the waiter sleeps. That frees a core, and the holder can finish.
+      python: However long the holder takes, the waiter costs nothing. It does not run at all.
+      typescript: Another time the holder has lost its core. The looks run out, the waiter marks the lock with a 2 and sleeps. That frees a core, and the holder can finish.
+      rust: Another time the holder has lost its core. Eight rounds pass, and the waiter sleeps. That frees a core, and the holder can finish.
+    nodes: [waiter, nap]
+    edges: [waiter>nap]
+    role: sleep
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: When is it cheaper to wait for a lock in a loop than to sleep?
+    options:
+      - text: When the lock is held for less time than a sleep and a wake-up cost, and the holder is running on another core.
+        correct: true
+        why: Right. Both parts are needed. If the holder has no core, the loop keeps it from getting one.
+      - text: Whenever the machine has more than one core.
+        why: That is needed and not enough. A lock that is held during a disk write makes the loop burn a core for milliseconds.
+      - text: When many threads are waiting for the lock.
+        why: The opposite. More waiters mean more cores in loops and more traffic on the lock's cache line.
+  engineer:
+    question: 32 threads swap in a loop on one lock. The code under the lock is only a few instructions. Why does each turn take so long?
+    options:
+      - text: The holder's write that frees the lock has to wait for the cache line, which the waiters keep writing to.
+        correct: true
+        why: Right. A failed swap is still a write. Reading first lets all waiters watch their own copy until the lock changes.
+      - text: The operating system switches between the threads on every swap.
+        why: A swap is one instruction and involves no system call. That is why the loop looks cheap.
+      - text: The swap fails more often when the lock is held for a short time.
+        why: Failed swaps are the problem, but because of the writes that they make, not because of the short hold.
+  deep:
+    question: The Linux kernel uses spin locks in many places. Why is that safer there than in a user program?
+    options:
+      - text: Taking such a lock turns off preemption, so the holder cannot lose its core to another task while it has the lock.
+        correct: true
+        why: Right. A user program cannot do that. On kernels built with PREEMPT_RT, the ordinary spinlock becomes a sleeping lock, and only the raw kind still works this way.
+      - text: The kernel runs on one core only.
+        why: It runs on all cores at once. That is why it needs the locks.
+      - text: Kernel memory is not cached.
+        why: It is cached like any other memory, and contended kernel locks have the same problem with cache lines.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Look
+      example: { go: "held.Load()", python: "inside Lock.acquire", typescript: "Atomics.load", rust: "held.load(Relaxed)" }
+      job: Watches the lock in the waiter's own cache, without a write.
+    - role: Swap
+      example: { go: CompareAndSwap, python: "inside Lock.acquire", typescript: "Atomics.compareExchange", rust: compare_exchange }
+      job: Takes the lock. Worth trying only when the look says free.
+    - role: Pause
+      example: { go: a short loop, python: none, typescript: "Atomics.pause, where present", rust: "hint::spin_loop" }
+      job: Spreads the waiters out, and tells the processor that this is a waiting loop.
+    - role: Sleep
+      example: { go: "time.Sleep, or a mutex", python: "with lock", typescript: "Atomics.wait", rust: "thread::sleep, or a mutex" }
+      job: Gives the core away when the wait takes too long.
+  useWhen:
+    - You cannot sleep, as in a kernel, an interrupt handler or firmware.
+    - The threads are pinned to cores of their own, the lock is held for a few instructions, and you have measured it.
+  avoidWhen:
+    - There can be more running threads than cores. In a container that is easy to get by accident.
+    - The code under the lock can block, allocate, log or call somebody else's code.
+    - Your language has a mutex that spins for a moment by itself. Most have.
+  tradeoffs:
+    - A loop reacts sooner than a sleeper. It pays with a core for the whole wait.
+    - A longer back-off means less traffic, and a lock that stays free for a moment without anybody noticing.
+    - Nothing keeps the waiters in order. One of them can lose again and again.
+  lookalikes:
+    - name: Retry loop with compare-and-swap
+      how: It goes round again because somebody else made progress. A spin lock goes round because somebody else has not finished yet.
+    - name: Polling with a sleep in between
+      how: Costs little and reacts late. A real sleeping lock is woken by the one who frees it.
+    - name: Queue lock
+      how: Each waiter spins on a cache line of its own and is let in by the one before it. That solves the traffic, not the lost core.
+---
+
+## [concept] Waiting without sleeping
+
+**A spin lock makes a thread wait in a loop until the lock is free. That is cheap only when the lock is held for less time than a sleep and a wake-up cost, and the holder is running on another core.**
+
+There is a second catch. If every waiter keeps trying to take the lock, they all write to the cache line that the holder needs in order to free it. So the waiters slow down the thread they are waiting for. Look first, try only when the lock seems free, and pause between tries.
+
+<Depth level={2}>
+The other way to wait is to sleep. The thread asks the operating system to stop it and to wake it later. That takes a system call, a <Term id="context-switch">context switch</Term> and a wake-up, which together cost some microseconds. If the lock is free again after a tenth of that, sleeping is the expensive choice.
+
+Most library locks do both. They look at the lock for a moment and then sleep. Such an <Term id="adaptive-lock">adaptive lock</Term> is nearly always the right one to use.
+</Depth>
+
+<Depth level={3}>
+The simplest <Term id="spin-lock">spin lock</Term> is a <Term id="test-and-set">test-and-set</Term> in a loop. Set the flag and look at what was there before. If it was false, the lock is yours. A failed attempt writes true over true, which changes nothing and still counts as a write for the cache.
+</Depth>
+
+## [problem] A lock for a handful of instructions
+
+An API gateway limits each customer with a token bucket. Every request takes a token, which means a check and a subtraction. The code under the lock runs for well under a microsecond.
+
+A mutex may put a thread to sleep, somebody argued, and that costs more than the whole <Term id="critical-section">critical section</Term>. So the bucket got a lock that just tries again. On the author's machine it was a little faster.
+
+<Depth level={2}>
+The argument is sound, and its conditions were true on that machine. It had more cores than the gateway had threads, so the holder was always running, and there was rarely more than one waiter.
+</Depth>
+
+<Depth level={3}>
+A common mutex does not sleep at once either. If the lock is free, taking it is one atomic operation without a system call. Compare a hand-made spin lock with that, and there is little left to win.
+</Depth>
+
+## [pain] Four cores, eight threads
+
+**What happened:** the gateway now runs in a container with 4 cores, and it still has 8 worker threads. Most requests are fine. Some wait for many milliseconds, and the CPU is busy the whole time.
+
+The marked lines explain it. A thread that holds the lock can lose its core at any moment, because other threads want to run too. Until it gets one back, nobody can take the lock. The others do not step aside, though. They loop, and each loop uses a core that the holder needs.
+
+<Depth level={2}>
+The operating system cannot help. A thread in a waiting loop looks like a thread that is computing something, so it gets its full turn. Turns last from under a millisecond to some milliseconds, while the lock was meant to be held for a fraction of a microsecond.
+
+<Lang only="python">In Python it does not even take a lack of cores. The loop holds the GIL, and the holder cannot run a single line without it. We had a holder give up the GIL four times inside the lock. With two threads looping, it held the lock for 70 ms in the median. With two sleeping threads it was 0.1 ms. These are one laptop's numbers.</Lang>
+<Lang only="go">Two schedulers are at work in Go. The operating system can take the core from a thread, and the Go scheduler can stop a goroutine that has run for about 10 ms.</Lang>
+<Lang only="typescript">In a Node.js worker there is one more victim. While the thread loops, its event loop stands still, and every other request of that worker waits as well.</Lang>
+<Lang only="rust">The thread that holds the lock can also be stopped by a page fault, or by a signal handler that runs in the middle.</Lang>
+</Depth>
+
+<Depth level={3}>
+With thread priorities it can become permanent. A low-priority thread holds the lock, and high-priority threads loop on every core. A strict priority scheduler then never runs the holder. A sleeping lock at least frees the core, and some of them lend the holder the priority of the waiter.
+</Depth>
+
+## [morph] Look, pause, sleep
+
+Drag the slider. The waiter no longer writes to the lock all the time. It looks, pauses, and leaves the core when it takes too long.
+
+<Lang only="go">The loop reads the flag first, and swaps only if the flag says free. After each failure it waits twice as long. After eight rounds it sleeps.</Lang>
+<Lang only="python">`with self._lock` replaces the loop. The thread tries once and then sleeps in the operating system until the lock is free.</Lang>
+<Lang only="typescript">The loop reads first, and swaps only if the cell says free. After 100 looks the worker sleeps with `Atomics.wait` until the holder wakes it.</Lang>
+<Lang only="rust">The loop reads the flag first, and swaps only if the flag says free. After each failure it waits twice as long. After eight rounds it sleeps.</Lang>
+
+<Depth level={2}>
+Each part answers one problem:
+
+| Part | What it cures |
+|---|---|
+| Read before you swap | Waiters write all the time, and the holder waits for its own lock |
+| Pause, twice as long each time | All waiters see the lock free at once and all try |
+| Sleep after a while | The holder has no core, or it takes long |
+
+How long should the loop go on? A good rule is about as long as a sleep and a wake-up cost. Then you never wait for much more than twice the time of the better choice, whichever that was.
+</Depth>
+
+<Depth level={3}>
+Reading first is called <Term id="test-and-test-and-set">test-and-test-and-set</Term>. It works because of how [cores share a line](/computer-architecture/multicore-coherence-and-memory-models/). Many cores can keep a copy for reading, and only one can write. While the lock is taken, every waiter reads its own copy, and nothing travels between the cores.
+
+The moment of release is still rough. The write takes all copies away, every waiter reads again, sees free, and swaps. One wins. The others have written for nothing, and the new holder may have to wait behind them to free the lock. A back-off makes most of them miss that moment.
+
+<Lang only="go">The standard library does not export the processor's pause hint, so this version runs an empty loop, which the Go compiler keeps. `sync.Mutex` uses the real `PAUSE` instruction on x86, 30 of them in each round.</Lang>
+<Lang only="python">CPython's lock is a lock of the operating system or built on one. There is nothing to tune from Python.</Lang>
+<Lang only="typescript">The 2 is there so that `unlock` can skip the wake-up call when nobody sleeps. `Atomics.wait` compares the cell once more before it sleeps, so a release that happens in between is not missed.</Lang>
+<Lang only="rust">`hint::spin_loop` becomes a `PAUSE` on x86. It saves power, gives more room to the other hardware thread on the same core, and never talks to the operating system. The read can be `Relaxed`, because it decides nothing. The swap that takes the lock is `Acquire`.</Lang>
+</Depth>
+
+## [walk] Follow one waiter
+
+One thread holds the lock and one wants it. Step through a short wait, and then through a long one.
+
+<Depth level={3}>
+<Lang only="go">A sleeper here wakes on its own after 50 µs, whether the lock is free or not. `sync.Mutex` does better, because `Unlock` wakes a waiter.</Lang>
+<Lang only="python">`with` also releases the lock when the body raises, so a failed request cannot leave it taken.</Lang>
+<Lang only="typescript">After a sleep, the worker takes the lock with a 2, not a 1. It cannot know whether others are asleep, so it stays on the safe side. The price is a wake-up call that may find nobody.</Lang>
+<Lang only="rust">If `work` panics, the lock stays taken for ever. A real lock returns a guard whose `Drop` frees it, also during a panic. `std::sync::Mutex` marks itself as poisoned then.</Lang>
+</Depth>
+
+## [again] Eight threads, four cores, again
+
+The holder loses its core. The others look for a moment and go to sleep. A core is free, the holder gets it, finishes, and the next one goes in.
+
+<Lang only="go">The added code is what you should ship. The library's mutex does all of this, and it is woken by the one who unlocks.</Lang><Lang only="python">The added code puts a limit on the wait. A request that cannot get the lock in 50 ms is refused, and nobody hangs.</Lang><Lang only="typescript">The added code needs no lock. One thread owns the tokens, and the others ask it.</Lang><Lang only="rust">The added code is what you should ship. The library's mutex does all of this, and it is woken by the one who unlocks.</Lang>
+
+<Depth level={2}>
+Look at the lock itself too. If threads often wait for it, a better way of waiting only makes the queue more comfortable. Hold it for a shorter time, take it less often, or [split it](/concurrency/locking-granularity/). A bucket could hand out ten tokens at once to a worker, and the lock would be taken a tenth as often.
+
+When a lock is busy all the time, no kind of waiting makes it faster. In the playground, 16 workers on 16 cores do best when most of them sleep, because fewer of them get in the holder's way.
+</Depth>
+
+<Depth level={3}>
+The Linux kernel spins a lot, and it can afford to. Taking a `spinlock_t` turns off <Term id="preemption">preemption</Term> on that core, so the holder keeps running until it is done. The code inside must never sleep. With the PREEMPT_RT option the same type becomes a sleeping lock, and only `raw_spinlock_t` still spins.
+
+A user program has no such switch. That is the difference to remember when you copy a design from the kernel. If you really need many waiting cores, queue locks give each of them a line of its own to watch.
+</Depth>
+
+## [play] Pick a way to wait
+
+Workers take one lock again and again. Predict what happens with four times as many of them, then run it.
+
+Change how they wait until 16 workers run well. Then take the cores away, 8 workers on 4, and see which way of waiting still works.
+
+## [lens] Who spins for you
+
+Go, Rust and the usual mutexes in C libraries look for a moment before they sleep, or can be told to. In Python and Node.js a loop costs more than elsewhere, because it also blocks the interpreter or the event loop.
+
+<Depth level={2}>
+Loops that wait are easy to write without noticing. A `while (!ready) {}`, a retry without a pause, a queue that is polled when it is empty. Ask the same two questions each time. How long can this take, and what else needs this core?
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-spin-locks" />
+
+### Loop or sleep?
+
+| Situation | Wait how |
+|---|---|
+| Held for a few instructions, a core for every thread | A loop is fine, with a look before each swap |
+| Held for longer than a sleep and wake-up | Sleep |
+| More running threads than cores | Sleep, after a short look at most |
+| You do not know | The library's mutex. It looks briefly, then sleeps |
+| Kernel or firmware, where you cannot sleep | A loop, with preemption or interrupts off |
