@@ -1,0 +1,539 @@
+---
+title: "Cheaper calls: caching and routing"
+track: ai-engineering
+group: Running it
+order: 19
+summary: Keep the shared start of the prompt stable so it can be reused, and send easy requests to a small model that you have tested.
+intent: You pay full price only for what is new in a request, and the expensive model works only on questions that need it.
+changeRequest: We switched on prompt caching, and the bill did not move. Find out why, and bring it down by half.
+languages: [go, python, typescript, rust]
+glossary: [ai-prompt-caching, ai-prompt-prefix, ai-model-routing, ai-model-cascade, ai-token, ai-evaluation-set]
+
+prerequisites: [ai-engineering/latency-and-throughput, ai-engineering/first-eval-set, system-design/caching-strategies]
+skills: [llm-operations, caching]
+depths: [overview, engineer, deep]
+
+playground:
+  model: ai-engineering-caching-and-routing
+  scenarios:
+    - try: "Predict, then send a thousand calls with the time on the first line."
+      notice: "Not one token comes from the cache, although 9,000 of 9,130 are the same in every call."
+    - try: "Move the time down, block by block, until the bill stops falling."
+      notice: "The cache reuses the text up to the first difference. What changes belongs at the end."
+    - try: "Lower the number of calls in an hour to 5."
+      notice: "The cache forgets between calls, and storing costs extra. For rare calls it brings little or nothing."
+    - try: "Move the line between the small and the large model."
+      notice: "The bill falls quickly at first with few extra mistakes. Then the mistakes rise."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: clients
+      kind: client
+      before: { x: 12, y: 104, w: 110, h: 56, title: Question, sub: from a customer }
+      after:  { x: 12, y: 104, w: 110, h: 56, title: Question, sub: from a customer }
+    - id: context
+      kind: context
+      before: { x: 200, y: 14, w: 348, h: 242, title: One prompt, sub: read in full each time }
+      after:  { x: 200, y: 104, w: 120, h: 56, title: Router, sub: "which kind is it?" }
+    - id: strategy
+      kind: strategy
+      before: { x: 270, y: 80, w: 210, h: 50, title: Time and name, sub: on the first line }
+      after:  { x: 200, y: 14, w: 120, h: 50, title: Fixed start, sub: rules and handbook }
+    - id: small
+      kind: concrete
+      appears: after
+      before: { x: 418, y: 14, w: 130, h: 50, title: "" }
+      after:  { x: 418, y: 14, w: 130, h: 50, title: Small model, sub: tested easy kinds }
+    - id: large
+      kind: concrete
+      before: { x: 270, y: 170, w: 210, h: 50, title: Large model, sub: for every question }
+      after:  { x: 418, y: 104, w: 130, h: 56, title: Large model, sub: all the others }
+    - id: tail
+      kind: concrete
+      appears: change
+      before: { x: 200, y: 204, w: 120, h: 50, title: Changing end, sub: "name, time, question" }
+      after:  { x: 200, y: 204, w: 120, h: 50, title: Changing end, sub: "name, time" }
+  edges:
+    - { from: clients, to: context, label: asks }
+    - { from: strategy, to: context }
+    - { from: context, to: small }
+    - { from: context, to: large, label: rest }
+    - { from: tail, to: context }
+
+code:
+  go:
+    before:
+      file: prompt.go
+      source: |
+        // prompt.go
+        const rules = "You answer questions of our customers. Use the handbook."
+
+        func answer(ctx context.Context, m Model, customer string, now time.Time, question string) (Reply, error) {
+            system := fmt.Sprintf("Time: %s\nCustomer: %s\n%s\n%s",
+                now.Format("2006-01-02 15:04:05"), customer, rules, handbook)
+            return m.Complete(ctx, []Message{{"system", system}, {"user", question}})
+        }
+      roles: { clients: [4, 4], context: [4, 7], strategy: [5, 6], large: [7, 7] }
+      change:
+        - { line: 6, replace: '        now.Format("2006-01-02 15:04"), customer, rules, handbook) // changes only once a minute' }
+    after:
+      file: prompt.go
+      source: |
+        // prompt.go
+        const rules = "You answer questions of our customers. Use the handbook."
+
+        // messages puts first what never changes. A cache can reuse only an unbroken start.
+        func messages(customer string, now time.Time, question string) []Message {
+            return []Message{
+                {"system", rules + "\n" + handbook}, // the same bytes in every call
+                {"user", fmt.Sprintf("Customer: %s\nTime: %s\n\n%s", customer, now.Format("2006-01-02 15:04"), question)},
+            }
+        }
+
+        type Router struct {
+            Small, Large Model
+            Kind         func(ctx context.Context, question string) (string, error)
+            Easy         map[string]bool // kinds for which the small model passed our evaluation
+        }
+
+        func (r Router) Answer(ctx context.Context, customer string, now time.Time, question string) (Reply, error) {
+            prompt := messages(customer, now, question)
+            if kind, err := r.Kind(ctx, question); err == nil && r.Easy[kind] {
+                if reply, err := r.Small.Complete(ctx, prompt); err == nil && reply.Finished {
+                    return reply, nil
+                }
+            }
+            return r.Large.Complete(ctx, prompt) // unknown, hard, or the small model failed
+        }
+      roles: { clients: [18, 18], context: [20, 20], strategy: [7, 7], tail: [8, 8], small: [21, 22], large: [25, 25], easy: [15, 15] }
+    again:
+      file: prompt_test.go
+      source: |
+        // prompt_test.go: two customers, one second apart
+        func TestStartIsTheSameForEverybody(t *testing.T) {
+            now := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+            a := messages("c-71", now, "Where is my parcel?")
+            b := messages("c-88", now.Add(time.Second), "Can I return this?")
+            if a[0] != b[0] {
+                t.Error("the long start differs, so the cache cannot help")
+            }
+            small, large := &fakeModel{answers: []string{"small"}}, &fakeModel{answers: []string{"large"}}
+            kind := func(context.Context, string) (string, error) { return "complaint", nil }
+            r := Router{Small: small, Large: large, Kind: kind, Easy: map[string]bool{"delivery": true}}
+            if got, _ := r.Answer(t.Context(), "c-71", now, "I am angry"); got.Text != "large" {
+                t.Errorf("an untested kind went to the %s model", got.Text)
+            }
+        }
+    cost:
+      before: { text: full price for the same text, value: 0.9 }
+      after: { text: "start reused · easy kinds cheap", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Mind the map
+      note: 'A Go map has no fixed order. If you write tool descriptions from a map, the start of the prompt differs from call to call and the cache never hits. Sort the names first. `encoding/json` sorts the keys of a map for you.'
+      seenIn: '`slices.Sorted(maps.Keys(m))`. A test that compares two prompts byte by byte.'
+
+  python:
+    before:
+      file: prompt.py
+      source: |
+        # prompt.py
+        RULES = "You answer questions of our customers. Use the handbook."
+
+
+        def answer(model: Model, customer: str, now: datetime, question: str) -> Reply:
+            system = f"Time: {now:%Y-%m-%d %H:%M:%S}\nCustomer: {customer}\n{RULES}\n{HANDBOOK}"
+            return model.complete([Message("system", system), Message("user", question)])
+      roles: { clients: [5, 5], context: [5, 7], strategy: [6, 6], large: [7, 7] }
+      change:
+        - { line: 6, replace: '    system = f"Time: {now:%Y-%m-%d %H:%M}\nCustomer: {customer}\n{RULES}\n{HANDBOOK}"  # changes only once a minute' }
+    after:
+      file: prompt.py
+      source: |
+        # prompt.py
+        RULES = "You answer questions of our customers. Use the handbook."
+
+
+        def messages(customer: str, now: datetime, question: str) -> list[Message]:
+            """Puts first what never changes. A cache can reuse only an unbroken start."""
+            return [
+                Message("system", f"{RULES}\n{HANDBOOK}"),  # the same bytes in every call
+                Message("user", f"Customer: {customer}\nTime: {now:%Y-%m-%d %H:%M}\n\n{question}"),
+            ]
+
+
+        @dataclass
+        class Router:
+            small: Model
+            large: Model
+            kind: Callable[[str], str]
+            easy: frozenset[str]  # kinds for which the small model passed our evaluation
+
+            def answer(self, customer: str, now: datetime, question: str) -> Reply:
+                prompt = messages(customer, now, question)
+                if self.kind(question) in self.easy:
+                    reply = self.small.complete(prompt)
+                    if reply.finished:
+                        return reply
+                return self.large.complete(prompt)  # unknown, hard, or the small model failed
+      roles: { clients: [20, 20], context: [22, 22], strategy: [8, 8], tail: [9, 9], small: [23, 25], large: [26, 26], easy: [18, 18] }
+    again:
+      file: test_prompt.py
+      source: |
+        # test_prompt.py: two customers, one second apart
+        def test_start_is_the_same_for_everybody():
+            first = messages("c-71", datetime(2026, 3, 1, 9, 0, 0), "Where is my parcel?")
+            second = messages("c-88", datetime(2026, 3, 1, 9, 0, 1), "Can I return this?")
+            assert first[0] == second[0]  # otherwise the cache cannot help
+
+            router = Router(FakeModel("small"), FakeModel("large"), lambda q: "complaint", frozenset({"delivery"}))
+            got = router.answer("c-71", datetime(2026, 3, 1), "I am angry")
+            assert got.text == "large"  # an untested kind
+    cost:
+      before: { text: full price for the same text, value: 0.9 }
+      after: { text: "start reused · easy kinds cheap", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Mind the sets
+      note: 'A `set` of strings comes out in a different order in each process. Use a list or `sorted()` for everything that goes into the start of a prompt. For JSON, `json.dumps(x, sort_keys=True)` gives the same text for the same data.'
+      seenIn: '`json.dumps(sort_keys=True)`. The usage numbers in the reply of each SDK.'
+
+  typescript:
+    before:
+      file: prompt.ts
+      source: |
+        // prompt.ts
+        const RULES = "You answer questions of our customers. Use the handbook.";
+
+        export async function answer(model: Model, customer: string, now: Date, question: string): Promise<Reply> {
+          const system = `Time: ${now.toISOString()}\nCustomer: ${customer}\n${RULES}\n${HANDBOOK}`;
+          return model.complete([{ role: "system", text: system }, { role: "user", text: question }]);
+        }
+      roles: { clients: [4, 4], context: [4, 6], strategy: [5, 5], large: [6, 6] }
+      change:
+        - { line: 5, replace: '  const system = `Time: ${now.toISOString().slice(0, 16)}\nCustomer: ${customer}\n${RULES}\n${HANDBOOK}`; // changes only once a minute' }
+    after:
+      file: prompt.ts
+      source: |
+        // prompt.ts
+        const RULES = "You answer questions of our customers. Use the handbook.";
+
+        /** Puts first what never changes. A cache can reuse only an unbroken start. */
+        export function messages(customer: string, now: Date, question: string): Message[] {
+          const time = now.toISOString().slice(0, 16);
+          return [
+            { role: "system", text: `${RULES}\n${HANDBOOK}` }, // the same bytes in every call
+            { role: "user", text: `Customer: ${customer}\nTime: ${time}\n\n${question}` },
+          ];
+        }
+
+        export interface Router {
+          small: Model;
+          large: Model;
+          kind(question: string): Promise<string>;
+          easy: Set<string>; // kinds for which the small model passed our evaluation
+        }
+
+        export async function answer(r: Router, customer: string, now: Date, question: string): Promise<Reply> {
+          const prompt = messages(customer, now, question);
+          if (r.easy.has(await r.kind(question))) {
+            const reply = await r.small.complete(prompt);
+            if (reply.finished) return reply;
+          }
+          return r.large.complete(prompt); // unknown, hard, or the small model failed
+        }
+      roles: { clients: [20, 20], context: [22, 22], strategy: [8, 8], tail: [9, 9], small: [23, 24], large: [26, 26], easy: [17, 17] }
+    again:
+      file: prompt.test.ts
+      source: |
+        // prompt.test.ts: two customers, one second apart
+        test("the start is the same for everybody", async () => {
+          const a = messages("c-71", new Date("2026-03-01T09:00:00Z"), "Where is my parcel?");
+          const b = messages("c-88", new Date("2026-03-01T09:00:01Z"), "Can I return this?");
+          assert.deepEqual(a[0], b[0]); // otherwise the cache cannot help
+
+          const router = { small: new FakeModel("small"), large: new FakeModel("large"), kind: async () => "complaint", easy: new Set(["delivery"]) };
+          const got = await answer(router, "c-71", new Date(), "I am angry");
+          assert.equal(got.text, "large"); // an untested kind
+        });
+    cost:
+      before: { text: full price for the same text, value: 0.9 }
+      after: { text: "start reused · easy kinds cheap", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Order is stable here
+      note: 'Objects keep the order in which keys were added, so `JSON.stringify` gives the same text as long as you build the object in the same way. The danger is a random id or a date somewhere in the start. Compare two real requests with a diff tool.'
+      seenIn: '`JSON.stringify`. The usage numbers in the reply of each SDK.'
+
+  rust:
+    before:
+      file: prompt.rs
+      source: |
+        // prompt.rs
+        const RULES: &str = "You answer questions of our customers. Use the handbook.";
+
+        pub fn answer(model: &impl Model, customer: &str, now: &str, question: &str) -> Result<Reply, Error> {
+            // now holds date, hour, minute and second
+            let system = format!("Time: {now}\nCustomer: {customer}\n{RULES}\n{HANDBOOK}");
+            model.complete(&[Message::new("system", system), Message::new("user", question)])
+        }
+      roles: { clients: [4, 4], context: [4, 7], strategy: [6, 6], large: [7, 7] }
+      change:
+        - { line: 5, replace: '    // now holds date, hour and minute, so it changes only once a minute' }
+    after:
+      file: prompt.rs
+      source: |
+        // prompt.rs
+        const RULES: &str = "You answer questions of our customers. Use the handbook.";
+
+        /// Puts first what never changes. A cache can reuse only an unbroken start.
+        pub fn messages(customer: &str, now: &str, question: &str) -> [Message; 2] {
+            [
+                Message::new("system", format!("{RULES}\n{HANDBOOK}")), // the same bytes in every call
+                Message::new("user", format!("Customer: {customer}\nTime: {now}\n\n{question}")),
+            ]
+        }
+
+        pub struct Router<S, L, K> {
+            pub small: S,
+            pub large: L,
+            pub kind: K,
+            pub easy: HashSet<&'static str>, // kinds for which the small model passed our evaluation
+        }
+
+        impl<S: Model, L: Model, K: Fn(&str) -> Result<String, Error>> Router<S, L, K> {
+            pub fn answer(&self, customer: &str, now: &str, question: &str) -> Result<Reply, Error> {
+                let prompt = messages(customer, now, question);
+                if (self.kind)(question).is_ok_and(|kind| self.easy.contains(kind.as_str())) {
+                    if let Ok(reply) = self.small.complete(&prompt) {
+                        if reply.finished {
+                            return Ok(reply);
+                        }
+                    }
+                }
+                self.large.complete(&prompt) // unknown, hard, or the small model failed
+            }
+        }
+      roles: { clients: [20, 20], context: [22, 22], strategy: [7, 7], tail: [8, 8], small: [23, 25], large: [29, 29], easy: [16, 16] }
+    again:
+      file: tests/prompt.rs
+      source: |
+        // two customers, one second apart
+        #[test]
+        fn start_is_the_same_for_everybody() {
+            let a = messages("c-71", "2026-03-01 09:00:00", "Where is my parcel?");
+            let b = messages("c-88", "2026-03-01 09:00:01", "Can I return this?");
+            assert_eq!(a[0], b[0]); // otherwise the cache cannot help
+
+            let router = Router {
+                small: FakeModel::new(&["small"]),
+                large: FakeModel::new(&["large"]),
+                kind: |_: &str| Ok("complaint".to_string()),
+                easy: HashSet::from(["delivery"]),
+            };
+            let got = router.answer("c-71", "2026-03-01 09:00", "I am angry").unwrap();
+            assert_eq!(got.text, "large"); // an untested kind
+        }
+    cost:
+      before: { text: full price for the same text, value: 0.9 }
+      after: { text: "start reused · easy kinds cheap", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Mind the hash map
+      note: 'A `HashMap` lists its entries in a different order in every run. Use a `BTreeMap` or a `Vec` for everything that goes into the start of a prompt, above all for tool descriptions.'
+      seenIn: '`std::collections::BTreeMap`. `serde_json` with structs, which keeps the order of the fields.'
+
+walk:
+  - text: The prompt begins with the rules and the handbook, 9,000 tokens that are the same for everybody. After the first call the service has them in its cache.
+    nodes: [strategy]
+    edges: [strategy>context]
+    role: strategy
+  - text: Customer, time and question come last. Here the requests begin to differ, and from here on every token is read anew at the full price.
+    nodes: [tail]
+    edges: [tail>context]
+    role: tail
+  - text: A short first step finds out which kind of question it is. It can be a rule, a small classifier or a very short model call.
+    nodes: [clients, context]
+    edges: [clients>context]
+    role: context
+  - text: Questions about delivery go to the small model, because it passed the evaluation for this kind.
+    nodes: [context, small]
+    edges: [context>small]
+    role: small
+  - text: Everything else goes to the large model, also when the small one fails or stops in the middle.
+    nodes: [context, large]
+    edges: [context>large]
+    role: large
+
+checks:
+  overview:
+    question: Prompt caching is on, and nothing comes from the cache. What is the most likely reason?
+    options:
+      - text: Something near the start of the prompt changes with every call, such as the time.
+        correct: true
+        why: Right. The cache reuses the text from the beginning up to the first difference. A change on the first line leaves nothing to reuse.
+      - text: The questions of the customers are all different.
+        why: They may be. When they stand at the end, the long start before them is still reused.
+      - text: The cache stores answers, and nobody asks twice.
+        why: A prompt cache stores the work of reading the prompt. The answer is written anew each time.
+  engineer:
+    question: A small model costs a tenth. When may you send a kind of question to it?
+    options:
+      - text: When an evaluation of this kind of question shows that its answers are good enough.
+        correct: true
+        why: Right. Look at each kind on its own. An average over all questions hides the kinds where it fails.
+      - text: When the question is short.
+        why: Short questions can be hard. "Am I still insured?" has four words.
+      - text: Always, because users can ask again.
+        why: A wrong answer that sounds right is not noticed. Repeated questions also cost money.
+  deep:
+    question: "Storing in the cache costs 1.25 times the normal price, reading from it 0.1 times. A long start is used by two calls within the lifetime. Is caching cheaper than not caching?"
+    options:
+      - text: "Yes. It costs 1.25 + 0.1 = 1.35 instead of 2."
+        correct: true
+        why: Right. With these prices the second call already pays for the storing. If the second call comes too late, you pay 1.25 twice.
+      - text: No, it pays off only after about ten calls.
+        why: The extra cost for storing is a quarter, and each hit saves nine tenths.
+      - text: It costs the same.
+        why: "Without a cache the start is paid twice in full: 2 instead of 1.35."
+
+reference:
+  roles:
+    - role: Fixed start
+      example: rules and handbook
+      job: Stays the same byte for byte, so its reading can be reused.
+    - role: Changing end
+      example: "customer, time, question"
+      job: Holds everything that differs between calls.
+    - role: Router
+      example: "Kind and Easy"
+      job: Decides which model sees the question.
+    - role: Evaluation for each kind
+      example: "delivery, passed"
+      job: Gives the small model its permission.
+  useWhen:
+    - "Caching: many calls share a long start and follow each other within the lifetime of the cache."
+    - "Routing: you have many calls, clear kinds of questions and an evaluation set."
+  avoidWhen:
+    - The prompt is short. Services have a lowest length for caching, below which nothing is stored.
+    - You have few calls a day. A router and its upkeep cost more than they save.
+  tradeoffs:
+    - Each change to the rules empties the cache once. Several small edits a day add up.
+    - Storing can cost more than normal reading, so a start that is used once gets dearer.
+    - A cache belongs to one model. Two models need two warm caches.
+    - A router adds a step, some waiting time and a new kind of mistake.
+  lookalikes:
+    - name: Cache of whole answers
+      how: Returns a stored answer for the same question. Saves the whole call. An answer for one customer must never be shown to another.
+    - name: Cascade
+      how: Always asks the small model first and the large one when a check is not content. No sorting needed, but some questions are paid twice.
+    - name: Batch mode
+      how: Many providers take less for calls that may wait for hours. Good for nightly work.
+---
+
+## [concept] Pay for what is new, and for what is hard
+
+**A <Term id="ai-prompt-caching">prompt cache</Term> reuses the work of reading the beginning of a prompt, up to the first character that differs. <Term id="ai-model-routing">Routing</Term> sends each question to the cheapest model that is good enough for it. Both cut the bill without cutting the answer.**
+
+The order of your prompt decides whether the cache helps. Text that is the same in all calls goes first, text that changes goes last. One line with the current time at the top makes every call a miss.
+
+<Depth level={2}>
+Routing needs proof. "Easy" is not a property that you can see in a question. A kind of question is easy when the small model passes your evaluation for it, and only then.
+</Depth>
+
+<Depth level={3}>
+Why must the start be unbroken? While reading, the model computes [values for each token](/ai-engineering/latency-and-throughput/) that depend on all the tokens before it. Change the first token, and all values after it change as well. The stored work is right only for exactly the same <Term id="ai-prompt-prefix">start</Term>.
+</Depth>
+
+## [problem] The time on the first line
+
+An assistant answers questions with a long handbook in the prompt. Somebody added the time and the name of the customer, because the model needs them. They went to the top, like the head of a letter.
+
+<Depth level={2}>
+9,000 tokens of rules and handbook are the same in every call. About 130 tokens differ. The team pays the full price for all of them, thousands of times a day.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** we switched on prompt caching, and the bill did not move. Find out why, and bring it down by half.
+
+The marked line writes the time without seconds. Now calls within the same minute could share a start. They still do not, because the next line holds the name of the customer.
+
+<Depth level={2}>
+Nothing in the answers shows that the cache is not working. The only sign is in the usage numbers of each reply, where services report how many tokens came from the cache. Watch that number like any other.
+</Depth>
+
+## [morph] Fixed first, changing last, and two models
+
+Drag the slider. The rules and the handbook move to the top and stay the same for everybody. Customer, time and question move to the end. A router sends the kinds that were tested to a small model.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Some services cache on their own, others want a mark at the end of the part to keep. In both cases the order is your job. Tool descriptions usually count as part of the start, so keep their order fixed as well.
+</Depth>
+
+<Depth level={3}>
+Moving text can change answers. Customer data in the user message may get a little less weight than in the system message. Run your [evaluation set](/ai-engineering/first-eval-set/) after the change, as after every change of the prompt.
+</Depth>
+
+## [walk] Follow a question about a parcel
+
+It is the second question of the minute, from another customer. Step through it with the numbered buttons.
+
+<Depth level={3}>
+In a chat the whole conversation is sent again with each turn. If you only add at the end, the earlier turns are part of the unbroken start and can be reused. If you shorten or reorder old turns, the cache is lost from there on. This pulls against the [context budget](/ai-engineering/context-budget/), so shorten rarely and by a good amount.
+</Depth>
+
+## [again] The next rise of the bill
+
+A month later the bill goes up by a third. The share of tokens from the cache has dropped to zero since Tuesday. On Tuesday somebody added a random request number to the rules, for a log. The test that compares two prompts would have caught it. Now it is part of every build.
+
+<Depth level={2}>
+For the router, the same care applies. When the small model is replaced by a newer one, its permission for each kind has to be earned again.
+</Depth>
+
+<Depth level={3}>
+Instead of sorting first, a <Term id="ai-model-cascade">cascade</Term> asks the small model and goes on to the large one when a check fails. One research team matched the quality of its best single model on some data sets at a cost up to 98% lower. Such numbers depend on how large the price gap is and how many questions are truly easy. Measure your own.
+</Depth>
+
+## [play] Order the prompt, then draw the line
+
+Move the blocks of a prompt and watch what the cache can reuse. Then choose which questions the small model gets.
+
+## [lens] How each language does it
+
+Building the prompt is joining text. The trap is a collection without a fixed order, and each language has a different one.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+`Complete` is our own small interface. Behind it, the setting for the cache differs between providers. The rule about the unbroken start is the same.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="ai-engineering-caching-and-routing" />
+
+### An order that works
+
+| Place | What goes there | Changes |
+|---|---|---|
+| 1 | Tool descriptions, in a fixed order | With a release |
+| 2 | Rules and examples | With a release |
+| 3 | Documents that everybody uses | Rarely |
+| 4 | Facts about this customer | For each customer |
+| 5 | The conversation so far | Grows at the end |
+| 6 | Time and the new question | With each call |
+
+### Numbers to look up
+
+The lifetime of an entry, the shortest prompt that is stored, and the prices for storing and reading differ between services and models, and they change. Look them up in the documentation of your provider before you calculate.
