@@ -1,0 +1,602 @@
+---
+title: "Two kinds of database work"
+track: data-engineering
+group: Foundations
+order: 2
+summary: "Serving users and answering questions need different stores."
+intent: "Decide where a report should run from two numbers: how much it reads, and how old the answer may be."
+changeRequest: "Show revenue per product for the whole year, refreshed during the sale."
+languages: [go, python, typescript, rust]
+glossary: [operational-workload, analytical-workload, read-replica, data-warehouse, replication-lag, column-oriented-storage]
+
+prerequisites: [data-engineering/the-data-lifecycle, databases/row-vs-column-storage]
+skills: [data-engineering, databases]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-operational-and-analytical
+  scenarios:
+    - try: "Predict, then run the yearly report on the live database."
+      notice: "A checkout goes from 100 to 800 ms for 12 minutes. The report wrote nothing. It only wanted the same disk."
+    - try: "Run it on the replica, then move the size to 50 million orders."
+      notice: "At 20 million the replica is good enough, and it is far less work than a warehouse. At 50 million it is too slow and the warehouse earns its place."
+    - try: "Ask which items run out tonight, and run it in all three places."
+      notice: "The warehouse is now the wrong one. Its data is 13 hours old. The live database answers in a second, because the question reads one day."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: shop
+      kind: client
+      before: { x: 12, y: 44, w: 112, h: 56, title: checkouts, sub: 600 a second }
+      after:  { x: 12, y: 30, w: 112, h: 56, title: checkouts, sub: 600 a second }
+    - id: live
+      kind: context
+      before: { x: 200, y: 36, w: 180, h: 196, title: live database, sub: serves everyone }
+      after:  { x: 214, y: 30, w: 150, h: 56, title: live database, sub: serves the shop }
+    - id: copy
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 180, w: 150, h: 56, title: "" }
+      after:  { x: 214, y: 180, w: 150, h: 56, title: load, sub: finished days }
+    - id: warehouse
+      kind: concrete
+      appears: after
+      before: { x: 432, y: 180, w: 116, h: 56, title: "" }
+      after:  { x: 432, y: 180, w: 116, h: 56, title: warehouse, sub: by column }
+    - id: report
+      kind: concrete
+      before: { x: 12, y: 168, w: 112, h: 56, title: report, sub: one a day }
+      after:  { x: 432, y: 30, w: 116, h: 56, title: report, sub: one a day }
+  edges:
+    - { from: shop, to: live, label: orders }
+    - { from: live, to: copy, label: days }
+    - { from: copy, to: warehouse, label: adds }
+    - { from: report, to: warehouse, label: asks }
+
+
+code:
+  go:
+    before:
+      file: shop.go
+      source: |
+        // shop.go: the report reads the same orders that the checkout writes
+        type Shop struct {
+            mu     sync.Mutex
+            orders []Order
+        }
+
+        func (s *Shop) Checkout(o Order) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.orders = append(s.orders, o)
+        }
+
+        func (s *Shop) RevenueByProduct() map[string]int {
+            s.mu.Lock() // every checkout waits until we are done
+            defer s.mu.Unlock()
+            out := map[string]int{}
+            for _, o := range s.orders {
+                out[o.Product] += o.Cents
+            }
+            return out
+        }
+      roles: { live: [2, 5], shop: [7, 11], report: [13, 21] }
+      change:
+        - {"after": 14, "add": ["    // now: 20 million orders, asked for in the middle of the sale"]}
+    after:
+      file: reports.go
+      source: |
+        // reports.go: finished days move to a store of their own
+        type Shop struct {
+            mu    sync.Mutex
+            byDay map[string][]Order
+        }
+
+        func (s *Shop) Checkout(o Order) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.byDay[o.Day] = append(s.byDay[o.Day], o)
+        }
+
+        func (s *Shop) Day(day string) []Order {
+            s.mu.Lock() // held for one day, never for the whole table
+            defer s.mu.Unlock()
+            return append([]Order(nil), s.byDay[day]...)
+        }
+
+        type Warehouse struct {
+            mu       sync.RWMutex
+            products []string // two columns, not whole orders
+            cents    []int
+            asOf     string
+        }
+
+        func (w *Warehouse) Load(day string, orders []Order) {
+            w.mu.Lock()
+            defer w.mu.Unlock()
+            for _, o := range orders {
+                w.products = append(w.products, o.Product)
+                w.cents = append(w.cents, o.Cents)
+            }
+            w.asOf = day
+        }
+
+        func (w *Warehouse) RevenueByProduct() (out map[string]int, asOf string) {
+            w.mu.RLock() // no checkout ever waits for this lock
+            defer w.mu.RUnlock()
+            out = map[string]int{}
+            for i, p := range w.products {
+                out[p] += w.cents[i]
+            }
+            return out, w.asOf
+        }
+      roles: { live: [2, 17], shop: [7, 11], checkout: [7, 11], day: [13, 17], warehouse: [19, 44], copy: [26, 34], load: [26, 34], report: [36, 44] }
+    again:
+      file: nightly.go
+      source: |
+        // nightly.go: the live database hands over one finished day
+        func Nightly(shop *Shop, w *Warehouse, yesterday string) {
+            w.Load(yesterday, shop.Day(yesterday))
+        }
+
+        func Page(w *Warehouse) string {
+            revenue, asOf := w.RevenueByProduct()
+            return fmt.Sprintf("%d products, data up to %s", len(revenue), asOf)
+        }
+    cost:
+      before: { text: "checkout 800 ms for 12 minutes", value: 0.92 }
+      after: { text: "checkout 100 ms · report is a day old", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: "Any large report"
+      note: "A `sync.RWMutex` lets several readers in at once, and a checkout still waits for all of them, since it needs the write lock. The cure is to hold the lock for less time: copy one day and let go. With a real database, give the report its own `*sql.DB` that points at the replica, with its own small limit from `SetMaxOpenConns`, so reports cannot use up the connections of the shop."
+      seenIn: "`sql.DB.SetMaxOpenConns`, a second `*sql.DB` for a replica, and `context.WithTimeout` around report queries."
+
+  python:
+    before:
+      file: shop.py
+      source: |
+        # shop.py: the report runs in the process that serves the checkout
+        class Shop:
+            def __init__(self) -> None:
+                self.orders: list[Order] = []
+
+            async def checkout(self, o: Order) -> None:
+                self.orders.append(o)
+
+            async def revenue_by_product(self) -> dict[str, int]:
+                out: Counter[str] = Counter()
+                for o in self.orders:  # no await in here: every checkout waits until we are done
+                    out[o.product] += o.cents
+                return dict(out)
+      roles: { live: [2, 4], shop: [6, 7], report: [9, 13] }
+      change:
+        - {"after": 11, "add": ["            # now: 20 million orders, asked for in the middle of the sale"]}
+    after:
+      file: reports.py
+      source: |
+        # reports.py: finished days move to a store of their own
+        class Shop:
+            def __init__(self) -> None:
+                self.by_day: defaultdict[str, list[Order]] = defaultdict(list)
+
+            async def checkout(self, o: Order) -> None:
+                self.by_day[o.day].append(o)
+
+            def day(self, day: str) -> list[Order]:
+                return list(self.by_day[day])  # one day, never the whole table
+
+
+        class Warehouse:  # runs in another process, on another machine
+            def __init__(self) -> None:
+                self.products: list[str] = []  # two columns, not whole orders
+                self.cents: list[int] = []
+                self.as_of = ""
+
+            def load(self, day: str, orders: list[Order]) -> None:
+                self.products += [o.product for o in orders]
+                self.cents += [o.cents for o in orders]
+                self.as_of = day
+
+            def revenue_by_product(self) -> tuple[dict[str, int], str]:
+                out: Counter[str] = Counter()
+                for product, cents in zip(self.products, self.cents, strict=True):
+                    out[product] += cents
+                return dict(out), self.as_of
+      roles: { live: [2, 10], shop: [6, 7], checkout: [6, 7], day: [9, 10], warehouse: [13, 28], copy: [19, 22], load: [19, 22], report: [24, 28] }
+    again:
+      file: nightly.py
+      source: |
+        # nightly.py: the live database hands over one finished day
+        def nightly(shop: Shop, w: Warehouse, yesterday: str) -> None:
+            w.load(yesterday, shop.day(yesterday))
+
+
+        def page(w: Warehouse) -> str:
+            revenue, as_of = w.revenue_by_product()
+            return f"{len(revenue)} products, data up to {as_of}"
+    cost:
+      before: { text: "checkout 800 ms for 12 minutes", value: 0.92 }
+      after: { text: "checkout 100 ms · report is a day old", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: "Any large report"
+      note: "In an asyncio service, a loop without `await` stops every other request in the process. A thread helps less than you hope, because in the standard build only one thread runs Python code at a time. A separate process, or a query engine that works outside the interpreter, keeps the service free. In Django, `DATABASE_ROUTERS` can send reports to a replica."
+      seenIn: "`ProcessPoolExecutor`, Django's database routers, and `.using(\"replica\")` on a query set."
+
+  typescript:
+    before:
+      file: shop.ts
+      source: |
+        // shop.ts: the report runs in the process that serves the checkout
+        export class Shop {
+          private orders: Order[] = [];
+
+          async checkout(o: Order): Promise<void> {
+            this.orders.push(o);
+          }
+
+          async revenueByProduct(): Promise<Map<string, number>> {
+            const out = new Map<string, number>();
+            for (const o of this.orders) { // no await in here: every checkout waits until we are done
+              out.set(o.product, (out.get(o.product) ?? 0) + o.cents);
+            }
+            return out;
+          }
+        }
+      roles: { live: [2, 3], shop: [5, 7], report: [9, 15] }
+      change:
+        - {"after": 11, "add": ["      // now: 20 million orders, asked for in the middle of the sale"]}
+    after:
+      file: reports.ts
+      source: |
+        // reports.ts: finished days move to a store of their own
+        export class Shop {
+          private byDay = new Map<string, Order[]>();
+
+          async checkout(o: Order): Promise<void> {
+            const day = this.byDay.get(o.day);
+            if (day) day.push(o);
+            else this.byDay.set(o.day, [o]);
+          }
+
+          day(day: string): Order[] {
+            return [...(this.byDay.get(day) ?? [])]; // one day, never the whole table
+          }
+        }
+
+        export class Warehouse { // runs in another process, on another machine
+          private products: string[] = []; // two columns, not whole orders
+          private cents: number[] = [];
+          asOf = "";
+
+          load(day: string, orders: Order[]): void {
+            for (const o of orders) {
+              this.products.push(o.product);
+              this.cents.push(o.cents);
+            }
+            this.asOf = day;
+          }
+
+          revenueByProduct(): { revenue: Map<string, number>; asOf: string } {
+            const revenue = new Map<string, number>();
+            this.products.forEach((p, i) => {
+              revenue.set(p, (revenue.get(p) ?? 0) + this.cents[i]);
+            });
+            return { revenue, asOf: this.asOf };
+          }
+        }
+      roles: { live: [2, 14], shop: [5, 9], checkout: [5, 9], day: [11, 13], warehouse: [16, 36], copy: [21, 27], load: [21, 27], report: [29, 35] }
+    again:
+      file: nightly.ts
+      source: |
+        // nightly.ts: the live database hands over one finished day
+        export function nightly(shop: Shop, w: Warehouse, yesterday: string): void {
+          w.load(yesterday, shop.day(yesterday));
+        }
+
+        export function page(w: Warehouse): string {
+          const { revenue, asOf } = w.revenueByProduct();
+          return `${revenue.size} products, data up to ${asOf}`;
+        }
+    cost:
+      before: { text: "checkout 800 ms for 12 minutes", value: 0.92 }
+      after: { text: "checkout 100 ms · report is a day old", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: "Any large report"
+      note: "Node.js runs your JavaScript on one thread, so a long loop holds up every request. A worker thread moves the loop away. The better answer is to let a database do the adding up and to fetch only the totals. Use a second connection pool for the replica with a small `max`, so that reports cannot take all connections."
+      seenIn: "`node:worker_threads`, a second `pg.Pool` with its own `max`, and `statement_timeout` in the pool's settings."
+
+  rust:
+    before:
+      file: shop.rs
+      source: |
+        // shop.rs: the report reads the same orders that the checkout writes
+        #[derive(Default)]
+        pub struct Shop {
+            orders: Mutex<Vec<Order>>,
+        }
+
+        impl Shop {
+            pub fn checkout(&self, o: Order) {
+                self.orders.lock().unwrap().push(o);
+            }
+
+            pub fn revenue_by_product(&self) -> HashMap<String, i64> {
+                let orders = self.orders.lock().unwrap(); // every checkout waits until we are done
+                let mut out = HashMap::new();
+                for o in orders.iter() {
+                    *out.entry(o.product.clone()).or_insert(0) += o.cents;
+                }
+                out
+            }
+        }
+      roles: { live: [2, 5], shop: [8, 10], report: [12, 19] }
+      change:
+        - {"after": 13, "add": ["        // now: 20 million orders, asked for in the middle of the sale"]}
+    after:
+      file: reports.rs
+      source: |
+        // reports.rs: finished days move to a store of their own
+        #[derive(Default)]
+        pub struct Shop {
+            by_day: Mutex<HashMap<String, Vec<Order>>>,
+        }
+
+        impl Shop {
+            pub fn checkout(&self, o: Order) {
+                let mut days = self.by_day.lock().unwrap();
+                days.entry(o.day.clone()).or_default().push(o);
+            }
+
+            pub fn day(&self, day: &str) -> Vec<Order> {
+                // one day, never the whole table
+                self.by_day.lock().unwrap().get(day).cloned().unwrap_or_default()
+            }
+        }
+
+        #[derive(Default)]
+        struct Columns {
+            products: Vec<String>, // two columns, not whole orders
+            cents: Vec<i64>,
+            as_of: String,
+        }
+
+        #[derive(Default)]
+        pub struct Warehouse(RwLock<Columns>);
+
+        impl Warehouse {
+            pub fn load(&self, day: &str, orders: Vec<Order>) {
+                let mut c = self.0.write().unwrap();
+                for o in orders {
+                    c.products.push(o.product);
+                    c.cents.push(o.cents);
+                }
+                c.as_of = day.to_string();
+            }
+
+            pub fn revenue_by_product(&self) -> (HashMap<String, i64>, String) {
+                let c = self.0.read().unwrap(); // no checkout ever waits for this lock
+                let mut out = HashMap::new();
+                for (product, cents) in c.products.iter().zip(&c.cents) {
+                    *out.entry(product.clone()).or_insert(0) += cents;
+                }
+                (out, c.as_of.clone())
+            }
+        }
+      roles: { live: [2, 17], shop: [8, 11], checkout: [8, 11], day: [13, 16], warehouse: [19, 47], copy: [30, 37], load: [30, 37], report: [39, 46] }
+    again:
+      file: nightly.rs
+      source: |
+        // nightly.rs: the live database hands over one finished day
+        pub fn nightly(shop: &Shop, w: &Warehouse, yesterday: &str) {
+            w.load(yesterday, shop.day(yesterday));
+        }
+
+        pub fn page(w: &Warehouse) -> String {
+            let (revenue, as_of) = w.revenue_by_product();
+            format!("{} products, data up to {as_of}", revenue.len())
+        }
+    cost:
+      before: { text: "checkout 800 ms for 12 minutes", value: 0.92 }
+      after: { text: "checkout 100 ms · report is a day old", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: "Any large report"
+      note: "The guard that `lock()` returns keeps the lock until it is dropped, so its scope is the time that others wait. In `day` it lives for one expression. In an async service, a long loop also blocks a worker thread of the runtime. Send it to `tokio::task::spawn_blocking`, and give the report its own pool to the replica."
+      seenIn: "`MutexGuard`, `tokio::task::spawn_blocking`, and `PgPoolOptions::max_connections` in sqlx for a separate report pool."
+
+walk:
+  - text: "The shop writes orders to the live database. Each checkout touches a few rows and is done in a moment."
+    nodes: [shop, live]
+    edges: [shop>live]
+    role: checkout
+  - text: "Once a day has ended, a job takes its orders from the live database. It reads one day, however many years there are."
+    nodes: [live, copy]
+    edges: [live>copy]
+    role: day
+  - text: "The job adds them to the warehouse, column by column, and writes down up to which day the data goes."
+    nodes: [copy, warehouse]
+    edges: [copy>warehouse]
+    role: load
+  - text: "The report reads two columns from the warehouse. It can take its time, since nobody at the checkout stands in the same queue. It also says how fresh it is."
+    nodes: [report, warehouse]
+    edges: [report>warehouse]
+    role: report
+
+checks:
+  overview:
+    question: "A large report only reads. Why can it still slow down the checkout?"
+    options:
+      - text: "Both use the same disk, memory and processor, so the small requests wait behind the big one"
+        correct: true
+        why: "Right. Reading is work too. A report over millions of rows takes all the machine can give."
+      - text: "Reading locks the rows, so nobody can buy until it ends"
+        why: "In most databases a plain read does not block writes. The queue is for the hardware."
+      - text: "The report changes the order of the rows on disk"
+        why: "A read changes nothing about the rows. It can push useful pages out of memory, which is another reason why others become slower."
+  engineer:
+    question: "The yearly report takes 5 minutes on a table of 20 million rows and hurts the shop. It may be a few minutes old. What do you do first?"
+    options:
+      - text: "Run it on a read replica"
+        correct: true
+        why: "Right. The shop is free again and there is no new system to look after. Build more when this is no longer enough."
+      - text: "Build a warehouse with a nightly load"
+        why: "This works too, and it is a pipeline that somebody has to run for years. At this size you do not need it yet."
+      - text: "Add an index on the order date"
+        why: "The report needs every row of the year. An index helps to find a few rows, and here there is nothing to skip."
+  deep:
+    question: "On a PostgreSQL replica with standard settings, a 20 minute report is sometimes cancelled. Why?"
+    options:
+      - text: "The replica has to replay changes that remove rows the report still needs, and it waits only for a limited time"
+        correct: true
+        why: "Right. max_standby_streaming_delay sets that time, and the default is 30 seconds. You can raise it, and then the replica falls behind while the report runs."
+      - text: "A replica allows only short queries"
+        why: "There is no such rule. A long query runs to the end if nothing on the main database conflicts with it."
+      - text: "The replica was promoted to be the main database"
+        why: "That happens after a failure. It would not happen now and then during a report."
+
+reference:
+  roles:
+    - role: Live database
+      example: "orders, stock, customers"
+      job: "Serves users. Few rows at a time, many requests, always the newest state."
+    - role: Read replica
+      example: "a PostgreSQL standby"
+      job: "Takes reads away from the live database. Same tables, a little behind."
+    - role: Warehouse
+      example: "a column store, loaded each night"
+      job: "Answers questions over many rows. Newest data as of the last load."
+  useWhen:
+    - "Use the live database for questions that read a few rows and need the newest state."
+    - "Use a replica when reports hurt the shop and the tables have the right shape for the question."
+    - "Use a warehouse when a report reads most of a large table, when you join data from several systems, or when you need history that the live database does not keep."
+  avoidWhen:
+    - "A warehouse for a few million rows. A replica, or a file and a query engine on one machine, will do for years."
+    - "A warehouse as the source for the shop itself. It is not made for many small requests, and its data is from the last load."
+  tradeoffs:
+    - "Every copy is older than the original. Show the age next to the number."
+    - "A replica is little work, and it has the same row layout. A large report is as slow there as on the original."
+    - "A warehouse is quick for large questions, and you have to build and watch the load."
+  lookalikes:
+    - name: "Cache"
+      how: "Keeps answers that were asked before. A warehouse keeps the data and can answer new questions."
+    - name: "Shard"
+      how: "Splits the live data over machines so that each holds a part. A replica holds all of it again."
+---
+
+## [concept] Many small jobs, or one large one
+
+**Serving users means many tiny reads and writes. Answering a question means one read over a great many rows. A machine that is busy with the second is slow at the first.**
+
+A checkout touches ten rows and should take a tenth of a second. A yearly report touches every order of the year and nobody minds if it takes a minute. The first kind is called an <Term id="operational-workload">operational workload</Term>, the second an <Term id="analytical-workload">analytical workload</Term>.
+
+You can run both in one place while the data is small. When it grows, the report moves to a copy.
+
+<Depth level={2}>
+The lesson on [row and column storage](/databases/row-vs-column-storage/) shows why the two want different layouts on disk. This lesson is about where to run the report and when to move it. There are three places: the live database, a <Term id="read-replica">read replica</Term>, and a <Term id="data-warehouse">warehouse</Term>. Each step costs more to run and hurts the shop less.
+</Depth>
+
+<Depth level={3}>
+Think of the disk as one queue. If it is 60% busy, a new request waits a short time. At 95% it waits a long time, because waiting grows with 1 / (1 - load) and not in a straight line. A report keeps asking for the next page as fast as it gets one, so it drives the load to the top by itself. That is why one report among 600 checkouts a second can still be felt by all of them.
+</Depth>
+
+## [problem] The report lives with the shop
+
+The shop keeps its orders in one place. A report for the product team asks that same place for revenue per product. It has been there from the start, when there were five thousand orders and it took no time at all.
+
+In the code below the shared thing is a lock around the orders, or the one thread that does all the work. In a real database it is the disk, the memory and the processor. The effect is the same: while the report runs, a checkout waits.
+
+<Depth level={2}>
+Two things grow at once. The table gets longer every day, so the report takes longer. The shop gets more customers, so more of them are there while it runs.
+</Depth>
+
+<Depth level={3}>
+The damage does not stop at the disk. A database keeps the pages it uses often in memory. A scan over an old year brings in pages that nobody else wants, and hot pages can be pushed out. Databases have defences against this, and they do not help with the load on the disk itself. See [buffer pool](/databases/buffer-pool/).
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** show revenue per product for the whole year, and let the product team refresh it during the sale.
+
+The table holds 20 million orders by now. During the sale there are 600 checkouts a second. Someone presses refresh.
+
+For the next minutes every checkout is slow. Customers press the button again, which adds more load. The report did nothing wrong, and the shop looks broken.
+
+<Depth level={2}>
+The product team presses refresh most often on the busiest day, because that is when the number is interesting. Rules such as "please run reports at night" do not survive the first sale.
+</Depth>
+
+<Depth level={3}>
+An index does not save you here. An index is good at finding a few rows. This report wants all of them, so the database reads the whole table with or without one. Only fewer bytes or another machine can help.
+</Depth>
+
+## [morph] Give the report its own store
+
+Drag the slider. Once a day is over, a small job copies its orders to a second store, which keeps only what reports need. The report asks that store. The shop never meets it.
+
+The report gains one more line: the day up to which the data goes.
+
+<Depth level={2}>
+The job copies finished days only. A finished day does not change much, so the copy stays right. Today is missing, and the report says so. When someone needs today as well, that is a different question with a different answer. It reads one day, and the live database can give it in a second.
+</Depth>
+
+<Depth level={3}>
+Before you build this, try the replica. It is one setting away in most managed databases, and it holds the same tables. Know its limits. A PostgreSQL replica replays the changes of the main database, and a long query can stand in the way of the replay. With the default settings the replica waits up to 30 seconds and then cancels the query. If you let it wait longer, everybody who reads from that replica sees older data. A separate replica for reports solves this. More on the delay in [replication lag](/distributed-systems/replication-lag-and-session-guarantees/).
+</Depth>
+
+## [walk] Follow one day to the report
+
+The orders come in, the day ends, a job moves it, and a report reads it. Use the numbered buttons.
+
+<Depth level={2}>
+Notice what the live database has to do: hand over one day, once. That stays the same when the shop is ten years old. The report over ten years is the warehouse's problem.
+</Depth>
+
+## [again] Refresh it as often as you like
+
+The product team refreshes the report thirty times during the sale. Checkouts stay at 100 ms. The report reads two columns, so it is also quicker than before.
+
+It shows revenue up to yesterday. If they want to see the sale as it happens, ask them what they would do with it. If they would change a price within the hour, they need something fresher, and now you know how fresh.
+
+<Depth level={2}>
+Some questions join data from several systems: orders from the shop, visits from the web server, costs from an accounting tool. A replica of one database cannot answer those. This is often the real reason to build a warehouse, long before size is.
+</Depth>
+
+## [play] Choose a place for the report
+
+One table, three places and two questions. Set the size of your own table and see what happens to the checkout and how old the answer is.
+
+Predict first. Then look for the size at which the replica stops being enough.
+
+## [lens] How each language does it
+
+A program can have this problem inside itself, without a database. One long loop over shared data keeps everyone else waiting. The languages differ in what is shared: in Go and Rust it is the lock, in Python and Node.js it is the thread that runs the event loop.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-operational-and-analytical" />
+
+### The two kinds side by side
+
+| | Serving users | Answering questions |
+|---|---|---|
+| Rows per request | a few | most of the table |
+| Columns | all of them | a few |
+| Requests | thousands a second | a few an hour |
+| Writes | one row at a time | a whole day at once |
+| Must be | quick, always up, newest state | right, and clear about its date |
+| When it is slow | customers leave | someone fetches a coffee |
+
+What the copied tables should look like is the subject of the next lesson.
