@@ -1,0 +1,645 @@
+---
+title: "Online schema and index changes"
+track: databases
+group: Transactions
+order: 25
+summary: "A schema change can stop a site in two ways: while it waits for the table lock, and while it holds it. Give up after a second and try again, so nobody lines up behind it. Move the slow work into batches, between a small first step and a small last one."
+intent: "Change a large table while it is in use, without a queue of requests behind the change."
+changeRequest: "Store the currency of every payment. It must never be empty."
+languages: [go, python, typescript, rust]
+glossary: [schema-migration, access-exclusive-lock, db-lock-queue, db-lock-timeout, expand-and-contract, backfill, not-valid-constraint, concurrent-index-build]
+
+prerequisites: [databases/index-design-and-where-clause, databases/locking-and-deadlocks]
+skills: [databases, operations]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-online-schema-change
+  scenarios:
+    - try: "Predict, then run the migration as it is set: an empty column, no timeout, a report of 30 seconds."
+      notice: "The change takes no time, and still requests wait up to 28 seconds. The pool fills up, and 180 requests fail."
+    - try: "Choose the timeout of one second and run again."
+      notice: "The change gives up six times. No request waits longer than a second, and none fails."
+    - try: "Keep the timeout and choose Add and fill in one go."
+      notice: "The wait is short, but then the change holds the lock for 30 seconds. 200 requests fail."
+    - try: "Choose Add, fill in batches, finish. Run it with and without the timeout."
+      notice: "With the timeout nobody waits longer than a second. Without it, the small first step has the old problem."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: checkouts, sub: ten per second }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: checkouts, sub: ten per second }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: payments, sub: "one line for everybody" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: payments, sub: stays in use }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: small ALTER, sub: "1 s, then retry" }
+    - id: report
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "report", sub: "reads the table for 30 s" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: report, sub: runs to its end }
+    - id: fill
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "ALTER TABLE", sub: "waits, and all others behind it" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: backfill, sub: 5000 ids a time }
+  edges:
+    - { from: client, to: context, label: pay }
+    - { from: strategy, to: context, label: lock }
+    - { from: report, to: context, label: read }
+    - { from: fill, to: context, label: fill }
+
+code:
+  go:
+    before:
+      file: currency.go
+      source: |
+        // currency.go: every migration runs its statements in one transaction
+        var statements = []string{
+            `ALTER TABLE payments ADD COLUMN currency text`,
+        }
+
+        func Migrate(ctx context.Context, db *pgxpool.Pool) error {
+            return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+                for _, sql := range statements {
+                    if _, err := tx.Exec(ctx, sql); err != nil {
+                        return err
+                    }
+                }
+                return nil
+            })
+        }
+      roles: { context: [2, 4], fill: [3, 3], client: [6, 15], report: [6, 15] }
+      change:
+        - { after: 3, add: ["    `UPDATE payments p SET currency = a.currency FROM accounts a WHERE a.id = p.account_id`,", "    `ALTER TABLE payments ALTER COLUMN currency SET NOT NULL`,"] }
+    after:
+      file: currency.go
+      source: |
+        // currency.go: three steps, each deployed and run on its own
+        func Expand(ctx context.Context, db *pgxpool.Pool) error {
+            return quickly(ctx, db, `ALTER TABLE payments ADD COLUMN currency text`)
+        }
+
+        // Backfill runs once every running release writes the currency of new payments.
+        func Backfill(ctx context.Context, db *pgxpool.Pool, lastID int64) error {
+            for from := int64(0); from < lastID; from += 5000 {
+                if _, err := db.Exec(ctx, `UPDATE payments p SET currency = a.currency FROM accounts a
+                    WHERE a.id = p.account_id AND p.id > $1 AND p.id <= $1 + 5000 AND p.currency IS NULL`, from); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+
+        func Contract(ctx context.Context, db *pgxpool.Pool) error {
+            if err := quickly(ctx, db, `ALTER TABLE payments ADD CONSTRAINT currency_set
+                CHECK (currency IS NOT NULL) NOT VALID`); err != nil {
+                return err
+            }
+            // reads the whole table, while others read and write it
+            if _, err := db.Exec(ctx, `ALTER TABLE payments VALIDATE CONSTRAINT currency_set`); err != nil {
+                return err
+            }
+            return quickly(ctx, db, `ALTER TABLE payments ALTER COLUMN currency SET NOT NULL`)
+        }
+
+        // quickly gets the table lock within a second, or gives up and tries again later.
+        func quickly(ctx context.Context, db *pgxpool.Pool, sql string) error {
+            for attempt := 1; ; attempt++ {
+                err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+                    if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '1s'`); err != nil {
+                        return err
+                    }
+                    _, err := tx.Exec(ctx, sql)
+                    return err
+                })
+                var pgErr *pgconn.PgError
+                if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || attempt == 50 {
+                    return err
+                }
+                time.Sleep(4*time.Second + rand.N(2*time.Second))
+            }
+        }
+      roles: { expand: [2, 4], context: [2, 3], fill: [7, 15], client: [7, 15], contract: [17, 27], strategy: [30, 45], lock: [30, 45], report: [30, 45] }
+    again:
+      file: currency_index.go
+      source: |
+        // currency_index.go: finance wants to filter by currency
+        func AddIndex(ctx context.Context, db *pgxpool.Pool) error {
+            // a failed attempt leaves an invalid index behind
+            if _, err := db.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS payments_currency`); err != nil {
+                return err
+            }
+            _, err := db.Exec(ctx, `CREATE INDEX CONCURRENTLY payments_currency ON payments (currency, created_at)`)
+            return err
+        }
+    cost:
+      before: { text: "checkouts stop for the whole backfill", value: 0.95 }
+      after: { text: "waits of one second at most", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: "Every change to a large table"
+      note: "golang-migrate and goose run SQL files. goose wraps each file in a transaction unless you write `-- +goose NO TRANSACTION`, which the concurrent index build needs. Neither retries for you after a lock timeout, so put the loop into your deploy job or write the step in Go, as goose allows."
+      seenIn: "`pgconn.PgError.Code`, `pgerrcode.LockNotAvailable`, `-- +goose NO TRANSACTION`."
+
+  python:
+    before:
+      file: currency.py
+      source: |
+        # currency.py: every migration runs its statements in one transaction
+        import psycopg
+
+        STATEMENTS = [
+            "ALTER TABLE payments ADD COLUMN currency text",
+        ]
+
+
+        def migrate(conn: psycopg.Connection) -> None:
+            with conn.transaction():
+                for sql in STATEMENTS:
+                    conn.execute(sql)
+      roles: { context: [4, 6], fill: [5, 5], client: [9, 12], report: [9, 12] }
+      change:
+        - { after: 5, add: ["    \"UPDATE payments p SET currency = a.currency FROM accounts a WHERE a.id = p.account_id\",", "    \"ALTER TABLE payments ALTER COLUMN currency SET NOT NULL\","] }
+    after:
+      file: currency.py
+      source: |
+        # currency.py: three steps, each deployed and run on its own, on an autocommit connection
+        import random
+        import time
+        from typing import LiteralString
+
+        import psycopg
+
+
+        def expand(conn: psycopg.Connection) -> None:
+            quickly(conn, "ALTER TABLE payments ADD COLUMN currency text")
+
+
+        def backfill(conn: psycopg.Connection, last_id: int) -> None:
+            """Runs once every running release writes the currency of new payments."""
+            for start in range(0, last_id, 5000):
+                conn.execute(
+                    """UPDATE payments p SET currency = a.currency FROM accounts a
+                       WHERE a.id = p.account_id AND p.id > %s AND p.id <= %s AND p.currency IS NULL""",
+                    (start, start + 5000),
+                )
+
+
+        def contract(conn: psycopg.Connection) -> None:
+            quickly(conn, """ALTER TABLE payments ADD CONSTRAINT currency_set
+                             CHECK (currency IS NOT NULL) NOT VALID""")
+            # reads the whole table, while others read and write it
+            conn.execute("ALTER TABLE payments VALIDATE CONSTRAINT currency_set")
+            quickly(conn, "ALTER TABLE payments ALTER COLUMN currency SET NOT NULL")
+
+
+        def quickly(conn: psycopg.Connection, sql: LiteralString) -> None:
+            """Gets the table lock within a second, or gives up and tries again later."""
+            for attempt in range(1, 51):
+                try:
+                    with conn.transaction():
+                        conn.execute("SET LOCAL lock_timeout = '1s'")
+                        conn.execute(sql)
+                    return
+                except psycopg.errors.LockNotAvailable:
+                    if attempt == 50:
+                        raise
+                time.sleep(random.uniform(4, 6))
+      roles: { expand: [9, 10], context: [9, 10], fill: [13, 20], client: [13, 20], contract: [23, 28], strategy: [31, 42], lock: [31, 42], report: [31, 42] }
+    again:
+      file: currency_index.py
+      source: |
+        # currency_index.py: finance wants to filter by currency. Needs an autocommit connection.
+        import psycopg
+
+
+        def add_index(conn: psycopg.Connection) -> None:
+            # a failed attempt leaves an invalid index behind
+            conn.execute("DROP INDEX CONCURRENTLY IF EXISTS payments_currency")
+            conn.execute("CREATE INDEX CONCURRENTLY payments_currency ON payments (currency, created_at)")
+    cost:
+      before: { text: "checkouts stop for the whole backfill", value: 0.95 }
+      after: { text: "waits of one second at most", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: "Every change to a large table"
+      note: "The connection must be in autocommit mode. Otherwise the first `execute` opens a transaction that stays open, and all batches become one. In Alembic, `with op.get_context().autocommit_block():` leaves the migration's transaction for a concurrent index build, and `op.create_index(..., postgresql_concurrently=True)` writes the SQL."
+      seenIn: "`psycopg.errors.LockNotAvailable`, Alembic's `autocommit_block()`, `AddIndexConcurrently` in Django."
+
+  typescript:
+    before:
+      file: currency.ts
+      source: |
+        // currency.ts: every migration runs its statements in one transaction
+        import type { PoolClient } from "pg";
+
+        const STATEMENTS = [
+          "ALTER TABLE payments ADD COLUMN currency text",
+        ];
+
+        /** The caller sends BEGIN before and COMMIT after. */
+        export async function migrate(tx: PoolClient): Promise<void> {
+          for (const sql of STATEMENTS) {
+            await tx.query(sql);
+          }
+        }
+      roles: { context: [4, 6], fill: [5, 5], client: [9, 13], report: [9, 13] }
+      change:
+        - { after: 5, add: ["  \"UPDATE payments p SET currency = a.currency FROM accounts a WHERE a.id = p.account_id\",", "  \"ALTER TABLE payments ALTER COLUMN currency SET NOT NULL\","] }
+    after:
+      file: currency.ts
+      source: |
+        // currency.ts: three steps, each deployed and run on its own
+        import { setTimeout as sleep } from "node:timers/promises";
+        import { DatabaseError, type Pool } from "pg";
+
+        export async function expand(db: Pool): Promise<void> {
+          await quickly(db, "ALTER TABLE payments ADD COLUMN currency text");
+        }
+
+        /** Runs once every running release writes the currency of new payments. */
+        export async function backfill(db: Pool, lastId: number): Promise<void> {
+          for (let from = 0; from < lastId; from += 5000) {
+            await db.query(
+              `UPDATE payments p SET currency = a.currency FROM accounts a
+               WHERE a.id = p.account_id AND p.id > $1 AND p.id <= $2 AND p.currency IS NULL`,
+              [from, from + 5000],
+            );
+          }
+        }
+
+        export async function contract(db: Pool): Promise<void> {
+          await quickly(db, `ALTER TABLE payments ADD CONSTRAINT currency_set
+            CHECK (currency IS NOT NULL) NOT VALID`);
+          // reads the whole table, while others read and write it
+          await db.query("ALTER TABLE payments VALIDATE CONSTRAINT currency_set");
+          await quickly(db, "ALTER TABLE payments ALTER COLUMN currency SET NOT NULL");
+        }
+
+        /** Gets the table lock within a second, or gives up and tries again later. */
+        async function quickly(db: Pool, sql: string): Promise<void> {
+          for (let attempt = 1; ; attempt++) {
+            const tx = await db.connect();
+            try {
+              await tx.query("BEGIN");
+              await tx.query("SET LOCAL lock_timeout = '1s'");
+              await tx.query(sql);
+              await tx.query("COMMIT");
+              return;
+            } catch (err) {
+              await tx.query("ROLLBACK");
+              const busy = err instanceof DatabaseError && err.code === "55P03";
+              if (!busy || attempt === 50) throw err;
+            } finally {
+              tx.release();
+            }
+            await sleep(4000 + Math.random() * 2000);
+          }
+        }
+      roles: { expand: [5, 7], context: [5, 6], fill: [10, 18], client: [10, 18], contract: [20, 26], strategy: [29, 47], lock: [29, 47], report: [29, 47] }
+    again:
+      file: currency-index.ts
+      source: |
+        // currency-index.ts: finance wants to filter by currency
+        import type { Pool } from "pg";
+
+        export async function addIndex(db: Pool): Promise<void> {
+          // a failed attempt leaves an invalid index behind
+          await db.query("DROP INDEX CONCURRENTLY IF EXISTS payments_currency");
+          await db.query("CREATE INDEX CONCURRENTLY payments_currency ON payments (currency, created_at)");
+        }
+    cost:
+      before: { text: "checkouts stop for the whole backfill", value: 0.95 }
+      after: { text: "waits of one second at most", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: "Every change to a large table"
+      note: "A transaction needs one client from the pool for all its statements, so `quickly` calls `connect` and not `pool.query`. Migration tools that generate SQL from a model know nothing about your traffic. Read what they produce, split it by hand where it does several things, and run the slow part elsewhere."
+      seenIn: "`DatabaseError.code`, `prisma migrate dev --create-only` to edit the SQL first, `export const config = { transaction: false }` in Knex."
+
+  rust:
+    before:
+      file: currency.rs
+      source: |
+        // currency.rs: every migration runs its statements in one transaction
+        use sqlx::PgPool;
+
+        const STATEMENTS: &[&str] = &[
+            "ALTER TABLE payments ADD COLUMN currency text",
+        ];
+
+        pub async fn migrate(db: &PgPool) -> sqlx::Result<()> {
+            let mut tx = db.begin().await?;
+            for sql in STATEMENTS {
+                sqlx::query(*sql).execute(&mut *tx).await?;
+            }
+            tx.commit().await
+        }
+      roles: { context: [4, 6], fill: [5, 5], client: [8, 14], report: [8, 14] }
+      change:
+        - { after: 5, add: ["    \"UPDATE payments p SET currency = a.currency FROM accounts a WHERE a.id = p.account_id\",", "    \"ALTER TABLE payments ALTER COLUMN currency SET NOT NULL\","] }
+    after:
+      file: currency.rs
+      source: |
+        // currency.rs: three steps, each deployed and run on its own
+        use std::time::Duration;
+
+        use sqlx::PgPool;
+        use tokio::time::sleep;
+
+        pub async fn expand(db: &PgPool) -> sqlx::Result<()> {
+            quickly(db, "ALTER TABLE payments ADD COLUMN currency text").await
+        }
+
+        /// Runs once every running release writes the currency of new payments.
+        pub async fn backfill(db: &PgPool, last_id: i64) -> sqlx::Result<()> {
+            for from in (0..last_id).step_by(5000) {
+                sqlx::query(
+                    "UPDATE payments p SET currency = a.currency FROM accounts a
+                     WHERE a.id = p.account_id AND p.id > $1 AND p.id <= $1 + 5000 AND p.currency IS NULL",
+                )
+                .bind(from)
+                .execute(db)
+                .await?;
+            }
+            Ok(())
+        }
+
+        pub async fn contract(db: &PgPool) -> sqlx::Result<()> {
+            quickly(db, "ALTER TABLE payments ADD CONSTRAINT currency_set
+                CHECK (currency IS NOT NULL) NOT VALID").await?;
+            // reads the whole table, while others read and write it
+            sqlx::query("ALTER TABLE payments VALIDATE CONSTRAINT currency_set").execute(db).await?;
+            quickly(db, "ALTER TABLE payments ALTER COLUMN currency SET NOT NULL").await
+        }
+
+        /// Gets the table lock within a second, or gives up and tries again later.
+        async fn quickly(db: &PgPool, sql: &'static str) -> sqlx::Result<()> {
+            let mut attempt = 1;
+            loop {
+                let mut tx = db.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '1s'").execute(&mut *tx).await?;
+                let Err(err) = sqlx::query(sql).execute(&mut *tx).await else {
+                    return tx.commit().await;
+                };
+                tx.rollback().await?;
+                let code = err.as_database_error().and_then(|e| e.code());
+                if code.as_deref() != Some("55P03") || attempt == 50 {
+                    return Err(err);
+                }
+                attempt += 1;
+                sleep(Duration::from_secs(5)).await;
+            }
+        }
+      roles: { expand: [7, 9], context: [7, 8], fill: [12, 23], client: [12, 23], contract: [25, 31], strategy: [34, 50], lock: [34, 50], report: [34, 50] }
+    again:
+      file: currency_index.rs
+      source: |
+        // currency_index.rs: finance wants to filter by currency
+        use sqlx::PgPool;
+
+        pub async fn add_index(db: &PgPool) -> sqlx::Result<()> {
+            // a failed attempt leaves an invalid index behind
+            sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS payments_currency").execute(db).await?;
+            sqlx::query("CREATE INDEX CONCURRENTLY payments_currency ON payments (currency, created_at)")
+                .execute(db)
+                .await?;
+            Ok(())
+        }
+    cost:
+      before: { text: "checkouts stop for the whole backfill", value: 0.95 }
+      after: { text: "waits of one second at most", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: "Every change to a large table"
+      note: "`sqlx migrate run` puts each file in a transaction, unless its first line is `-- no-transaction`. A failed migration stops the run, and there is no retry after a lock timeout. A service that runs `sqlx::migrate!()` at startup does not serve until the files are done, so keep the backfill out of them."
+      seenIn: "`DatabaseError::code`, `sqlx::migrate!()`, `-- no-transaction`."
+
+walk:
+  - text: "Expand. Add the column, empty and optional. The running code does not know it and works on. This changes only the catalog, so it needs the lock for a few milliseconds."
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: expand
+  - text: "The lock is asked for politely. If the report still has the table after one second, the ALTER gives up, everyone behind it goes on, and it tries again five seconds later."
+    nodes: [strategy, context, report]
+    edges: [strategy>context, report>context]
+    role: lock
+  - text: "Now a release goes out that writes the currency of new payments. After that the old rows are filled, 5,000 ids per transaction. Each batch locks its own rows for a moment and nothing else."
+    nodes: [client, fill, context]
+    edges: [client>context, fill>context]
+    role: fill
+  - text: "Contract. The rule is added without checking old rows, then checked while the table is in use. The last ALTER finds the proof, skips its own scan, and is short as well."
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: contract
+
+checks:
+  overview:
+    question: "An ALTER TABLE that takes a few milliseconds is started while a long report reads the table. Why do other reads stop?"
+    options:
+      - text: "They line up behind the ALTER, which waits for the report"
+        correct: true
+        why: "Right. The ALTER needs the table alone. A request that would conflict with it has to wait behind it, although nothing has been changed yet."
+      - text: "Reads always lock each other out"
+        why: "Any number of reads can run at once. Without the waiting ALTER, they would all pass the report."
+      - text: "The ALTER is already working on the table"
+        why: "It has not begun. It is in line, and the damage comes from the place it takes there."
+  engineer:
+    question: "A migration sets lock_timeout to one second, adds a column, and updates 80 million rows in the same transaction. What happens?"
+    options:
+      - text: "It gets the lock quickly and keeps it until the update has finished"
+        correct: true
+        why: "Right. The timeout covers the wait only. Locks stay until the transaction ends, so the update must run outside, in batches."
+      - text: "The timeout ends the update after one second"
+        why: "That would be `statement_timeout`. lock_timeout counts only the time spent waiting for a lock."
+      - text: "The ALTER gives its lock back before the update starts"
+        why: "PostgreSQL has no early release. Everything that was locked stays locked until commit or rollback."
+  deep:
+    question: "CREATE INDEX CONCURRENTLY failed halfway. What do you find?"
+    options:
+      - text: "An invalid index that no query uses and every write still maintains"
+        correct: true
+        why: "Right. It costs and gives nothing. Drop it and build it again, or repair it with REINDEX INDEX CONCURRENTLY."
+      - text: "Nothing, because the command was rolled back"
+        why: "That holds for a plain CREATE INDEX. The concurrent one works in several transactions, and the first ones are committed."
+      - text: "A usable index over the rows that were read before the failure"
+        why: "An index with gaps would give wrong answers. It is marked invalid so that the planner ignores it."
+
+reference:
+  roles:
+    - role: Table lock
+      example: "ACCESS EXCLUSIVE"
+      job: "Most forms of ALTER TABLE take it. It conflicts with everything, a plain SELECT included."
+    - role: Lock queue
+      example: "sessions with an ungranted lock"
+      job: "Serves conflicting requests in the order they came. A waiting ALTER therefore blocks those behind it."
+    - role: Lock timeout
+      example: "SET LOCAL lock_timeout = '1s'"
+      job: "Takes the ALTER out of the line after a moment. The statement fails with 55P03 and can be repeated."
+    - role: Backfill
+      example: "UPDATE of 5,000 ids per transaction"
+      job: "Does the slow part with row locks only. It can stop and continue at any time."
+  useWhen:
+    - "The table is large or busy, and people notice when it stops for some seconds."
+    - "Old and new versions of your code run side by side during a deploy, which is nearly always."
+    - "A change rewrites rows, checks all rows, or builds an index."
+  avoidWhen:
+    - "The table is new, small or unused. One migration in one transaction is simpler and can be rolled back whole."
+    - "There is an agreed maintenance window. Then the simple change is less work and leaves no half-done state."
+    - "The change has only one quick step. The lock timeout is enough, there is nothing to expand or contract."
+  tradeoffs:
+    - "Three steps instead of one, spread over at least two releases. Somebody has to remember the last one."
+    - "Between the steps both states are true, and the code has to cope with an empty column."
+    - "Small batches spare the site and take longer. Every updated row is also written to the log and sent to the replicas."
+    - "A migration that gives up has to be repeated. On a table that is never quiet, look for the long query first."
+  lookalikes:
+    - name: "Row lock wait"
+      how: "Two transactions want the same row. Only those two are held up. A waiting table lock holds up everyone."
+    - name: "Rolling deploy"
+      how: "Replaces the code step by step. It needs a schema that both versions can use, which is what expand and contract gives it."
+    - name: "Ghost table tools (gh-ost, pt-online-schema-change)"
+      how: "Copy a MySQL table into a new one with the new schema, follow the changes, then swap the names. The same idea for a whole table."
+---
+
+## [concept] Online schema and index changes
+
+**A schema change needs the table to itself, if only for a moment. While it waits for that moment, everyone who comes later waits behind it. So let it wait only briefly, and never let it do slow work while it has the lock.**
+
+Two separate times matter. One is how long the change waits for its lock, and that depends on other people's queries. The other is how long it keeps the lock, and that depends on the change. A site stops for the sum of both.
+
+<Depth level={2}>
+Each has its own remedy. For the wait, set a <Term id="db-lock-timeout">lock timeout</Term> of a second or so and repeat the attempt. For the holding, take the change apart: add something new and empty, fill it bit by bit, and close with a step that is short again. This is called <Term id="expand-and-contract">expand and contract</Term>.
+</Depth>
+
+<Depth level={3}>
+Most forms of `ALTER TABLE` in PostgreSQL take an <Term id="access-exclusive-lock">ACCESS EXCLUSIVE</Term> lock. It is the one mode that conflicts with a plain SELECT. Adding a foreign key, validating a constraint and building an index concurrently take weaker ones. The manual names the mode for each form, and it is worth looking up before a change on a large table.
+</Depth>
+
+## [problem] A migration that always worked
+
+A payment service keeps its schema in <Term id="schema-migration">migrations</Term>. A small runner executes the statements of a file in one transaction: all of them or none. Dozens of files have gone through it.
+
+Adding a column is quick. PostgreSQL writes the new column into its catalog and leaves the rows as they are. Existing rows simply show NULL. That is true for a thousand rows and for a hundred million.
+
+<Depth level={2}>
+A default does not change this, as long as it is a constant. The value is stored once in the catalog and shown for old rows. A default that differs per row, such as `clock_timestamp()` or a random UUID, makes PostgreSQL write the whole table anew, under the lock. So does changing `integer` to `bigint`.
+</Depth>
+
+<Depth level={3}>
+The one transaction is a comfort of PostgreSQL. DDL can be rolled back like any other statement. The price is easy to miss: a lock taken by the first statement is kept until the last one has finished. The more a file does, the longer the table is closed.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** store the currency of every payment. It must never be empty.
+
+Two more statements go into the file. One copies the currency from the account to all old payments, the other forbids NULL. On staging it takes a second. In production it is started at noon, and the checkout stops. The new lines are marked.
+
+The first ALTER takes the table lock. The UPDATE then works through 80 million rows for many minutes, and the lock is still there. Every checkout needs the table and waits. Soon all connections of the pool are waiting, and pages that never touch payments fail as well.
+
+<Depth level={2}>
+Even the old, quick file was not safe. It only had luck. Suppose a report has been reading the table for ten minutes. The ALTER cannot start and waits. A checkout that comes next would get along with the report, but it conflicts with the ALTER that is ahead of it, so it waits too. The change has done nothing yet, and the site stands still until the report is over. A forgotten session with an open transaction does the same.
+</Depth>
+
+<Depth level={3}>
+Why does PostgreSQL not let the reads pass? Because the ALTER might then wait forever on a busy table. Its <Term id="db-lock-queue">lock queue</Term> wakes a waiter only if its request conflicts neither with the locks that are held nor with those of earlier waiters. MySQL behaves alike with its metadata locks. A running autovacuum is in the way only for a moment. PostgreSQL cancels it when someone else needs the table, unless it is running to prevent transaction id wraparound.
+</Depth>
+
+## [morph] Short locks, and the work in between
+
+Drag the slider. The one line for everybody dissolves. The ALTER becomes a small step that asks briefly, and the work moves into batches beside it.
+
+The new code has three functions, and they run on different days. Expand adds the column. Then a release goes out that writes it for new payments. <Term id="backfill">Backfill</Term> fills the old ones. Contract makes the rule binding.
+
+<Depth level={2}>
+The order matters. If you fill before all running instances write the currency, they go on adding rows without one behind your back. If you set NOT NULL before that, their inserts fail. The same three steps work for renaming a column or changing its type: add the new one, write both, fill, read the new one, drop the old one. The drop comes last, when no running version names the old column any more, and it needs `quickly` as well.
+</Depth>
+
+<Depth level={3}>
+Why not `SET NOT NULL` alone? It has to look at every row, under the full lock. A constraint added as <Term id="not-valid-constraint">NOT VALID</Term> applies to new and changed rows at once and does not look at the old ones. `VALIDATE CONSTRAINT` does that later under a weak lock that lets reads and writes go on. PostgreSQL then accepts the valid CHECK as proof and skips the scan for `SET NOT NULL`. After that the CHECK is redundant and can be dropped. Since version 18 a NOT NULL constraint can be NOT VALID itself, which saves the detour.
+</Depth>
+
+## [walk] Follow the change through its steps
+
+Expand, ask for the lock, fill, contract. Use the numbered buttons.
+
+<Depth level={2}>
+How large should a batch be? Large enough to get done, small enough that nobody waits long for a row in it. Some thousand rows and well under a second is a good start. Pause between batches if the replicas fall behind. Go by ranges of the primary key, never by `OFFSET`, and keep the condition `currency IS NULL`. With it you can stop the job and start it again without harm.
+</Depth>
+
+<Depth level={3}>
+Every UPDATE in PostgreSQL writes a new version of the row. A backfill of the whole table therefore leaves as many dead versions as there are rows. With batches, autovacuum can clean up between them, and later batches use the space again. One large UPDATE would nearly double the table first. Also remember that a long transaction elsewhere keeps the dead versions alive, so look for one before you start.
+</Depth>
+
+## [again] An index on the new column
+
+Finance now wants to filter by currency. A plain `CREATE INDEX` blocks all writes to the table until it is done. A <Term id="concurrent-index-build">concurrent build</Term> lets them go on. It takes longer, and it cannot run inside a transaction, so it needs a way around the runner.
+
+<Depth level={2}>
+It can fail, for example on a deadlock, or on duplicates if the index is unique. Then an index marked INVALID stays behind. No query uses it, and every write still pays for it. The code drops such a leftover first. Do not write `CREATE INDEX CONCURRENTLY IF NOT EXISTS` without a check: it finds the invalid index and reports success.
+</Depth>
+
+<Depth level={3}>
+How does it stay correct while rows change? It enters the index into the catalog, reads the table once and builds the index. From then on every writer keeps it up to date. Then it reads the table a second time and adds the rows that were written in between. Before each pass, and before the end, it waits for older transactions. That is why one forgotten open transaction can keep a concurrent build waiting for hours. `pg_stat_progress_create_index` shows in which phase it is.
+</Depth>
+
+## [play] Run a migration at noon
+
+A table with ten requests per second, a report that is still reading, and a change that you start after two seconds. Choose how the change is made, whether it has a lock timeout, and how long the report runs.
+
+First run the quick change without a timeout. Then find the one combination in which nobody waits longer than a second, whatever the change has to do.
+
+## [lens] What the migration tools leave to you
+
+All migration tools do the same basic job. They run files in order and remember which ones are done. Most wrap each file in a transaction. None of them knows how busy your table is, so the lock timeout, the retry and the batches are up to you.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Two habits help more than any tool. Give the database role that runs migrations a default, `ALTER ROLE migrator SET lock_timeout = '2s'`, so that a forgotten line does no harm. And keep backfills out of the migration files. They are jobs that run for hours, can be stopped, and have a progress number.
+</Depth>
+
+<Depth level={3}>
+Do not set `lock_timeout` for the whole server. It would also hit ordinary transactions that wait for a row lock with good reason. A linter for migrations, such as squawk for PostgreSQL, finds the dangerous statements in review: a missing CONCURRENTLY, a changed type, a constraint without NOT VALID. It cannot see the report that will be running on the day.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-online-schema-change" />
+
+### Before you press enter
+
+Look for transactions that have been open for long. They are what your change will wait for:
+
+```sql
+SELECT pid, state, now() - xact_start AS open_for, left(query, 60) AS query
+FROM pg_stat_activity
+WHERE xact_start < now() - interval '1 minute'
+ORDER BY xact_start;
+```
+
+A rough guide to common changes in PostgreSQL:
+
+| Change | Work under the full lock | Safer way |
+|---|---|---|
+| Add a column, empty or with a constant default | none | lock timeout and retry |
+| Add a column with a default that differs per row | writes the table anew | add it empty, backfill |
+| Change `integer` to `bigint` | writes the table anew | new column, write both, backfill, switch |
+| `SET NOT NULL` | reads the whole table | CHECK with NOT VALID, validate, then set |
+| Drop a column | none | first release code that no longer names it |
+
+Adding a foreign key takes a weaker lock that still blocks writes, on both tables, while it checks every row. Add it with NOT VALID and validate it afterwards. A plain `CREATE INDEX` blocks writes until it is done. Use `CONCURRENTLY`.
