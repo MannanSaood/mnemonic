@@ -1,0 +1,604 @@
+---
+title: "CO-RE and BTF: one binary, many kernels"
+track: performance
+group: eBPF
+order: 26
+summary: The same field sits at different places in different kernels. A program that brings its own offsets reads the wrong bytes and gets a number, no error. With CO-RE the program names the field, and the loader looks up its place in the running kernel.
+intent: Ship one compiled eBPF program that reads the right field on every kernel you have, and fails loudly where it cannot.
+changeRequest: A third team brings its hosts. They run another distribution with another kernel. Add them to the table.
+languages: [go, python, typescript, rust]
+glossary: [btf, bpf-co-re, struct-offset, ebpf-bytecode]
+
+prerequisites: [performance/ebpf-program-lifecycle]
+skills: [ebpf, linux]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-ebpf-co-re-btf
+  scenarios:
+    - try: "Predict, then run the program with the fixed offset on kernel B."
+      notice: "It prints 4182. That is the thread's number, and the process has 4170. Nothing fails."
+    - try: "Switch to CO-RE and go through all three kernels."
+      notice: "The offset is 16, 20 and 12. The program says tgid, and the loader fills in the number."
+    - try: "Let it read the state too, and load it on kernel C."
+      notice: "The field has another name there. The load fails, until the program asks whether the field exists."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Kernel, sub: "its own layout" }
+      after:  { x: 12, y: 196, w: 104, h: 52, title: Kernel, sub: "its own layout" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: Agent, sub: "knows two kernels" }
+      after:  { x: 164, y: 109, w: 112, h: 52, title: Loader, sub: "patches it" }
+    - id: table
+      kind: concrete
+      before: { x: 170, y: 66, w: 220, h: 44, title: "Table of offsets", sub: "version to number" }
+      after:  { x: 164, y: 18, w: 112, h: 48, title: "Table", sub: "gone" }
+    - id: row
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 126, w: 220, h: 44, title: "One more row", sub: "third team" }
+      after:  { x: 12, y: 18, w: 104, h: 48, title: "New row", sub: "not needed" }
+    - id: program
+      kind: strategy
+      before: { x: 170, y: 192, w: 220, h: 44, title: Program, sub: "read at 2,456" }
+      after:  { x: 324, y: 18, w: 112, h: 52, title: Program, sub: "wants tgid" }
+    - id: btf
+      kind: concrete
+      appears: after
+      before: { x: 164, y: 196, w: 112, h: 52, title: "" }
+      after:  { x: 164, y: 196, w: 112, h: 52, title: BTF, sub: "tgid is at 2,460" }
+    - id: result
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: Report, sub: "a number" }
+      after:  { x: 448, y: 109, w: 100, h: 52, title: Report, sub: "right number" }
+  edges:
+    - { from: client, to: btf }
+    - { from: btf, to: context }
+    - { from: program, to: context }
+    - { from: context, to: result }
+
+code:
+  go:
+    before:
+      file: parents.go
+      source: |
+        // parents.go: records which process started which. Needs root, Linux only.
+        //go:generate go tool bpf2go -tags linux bpf parents.bpf.c
+
+        type offsets struct{ parent, tgid uint32 }
+
+        // Where the fields sit in the kernel's task_struct. Measured once on a host of each kind.
+        var layout = map[string]offsets{
+            "5.15.0-generic": {2528, 2456},
+            "6.1.0-amd64":    {2432, 2360},
+        }
+
+        func Load(release string) (*bpfObjects, error) {
+            at, ok := layout[release]
+            if !ok {
+                return nil, fmt.Errorf("unknown kernel %s", release)
+            }
+            spec, err := loadBpf()
+            if err != nil {
+                return nil, err
+            }
+            if err := errors.Join(
+                spec.Variables["parent_offset"].Set(at.parent),
+                spec.Variables["tgid_offset"].Set(at.tgid),
+            ); err != nil {
+                return nil, err
+            }
+            objs := &bpfObjects{}
+            return objs, spec.LoadAndAssign(objs, nil)
+        }
+      roles: { table: [7, 10], context: [12, 29], client: [13, 13], program: [21, 24], result: [28, 28] }
+      change:
+        - { after: 9, add: ["    \"5.14.0-el9\":     {2496, 2424}, // the third team"] }
+    after:
+      file: parents.go
+      source: |
+        // parents.go: records which process started which. Needs root and a kernel with BTF.
+        // parents.bpf.c says task->real_parent->tgid. Clang notes the names next to the instructions.
+        //go:generate go tool bpf2go -tags linux bpf parents.bpf.c
+
+        func Load() (*bpfObjects, error) {
+            if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+                return nil, fmt.Errorf("this kernel does not describe its types: %w", err)
+            }
+            objs := &bpfObjects{}
+            // Looks up each named field in the kernel's BTF and writes its offset into the program.
+            if err := loadBpfObjects(objs, nil); err != nil {
+                return nil, fmt.Errorf("load: %w", err)
+            }
+            return objs, nil
+        }
+      roles: { program: [3, 3], context: [5, 15], btf: [6, 8], client: [6, 8], patch: [11, 13], result: [14, 14] }
+    again:
+      file: parents_test.go
+      source: |
+        // parents_test.go: needs root on Linux. CI runs it on each kernel that is in use.
+        func TestFindsTheParent(t *testing.T) {
+            objs, err := Load()
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer objs.Close()
+            hook, err := link.Tracepoint("sched", "sched_process_exec", objs.OnExec, nil)
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer hook.Close()
+
+            cmd := exec.Command("true")
+            if err := cmd.Run(); err != nil {
+                t.Fatal(err)
+            }
+
+            var parent uint32
+            if err := objs.Parents.Lookup(uint32(cmd.Process.Pid), &parent); err != nil {
+                t.Fatal(err)
+            }
+            if parent != uint32(os.Getpid()) {
+                t.Fatalf("parent is %d, want %d", parent, os.Getpid())
+            }
+        }
+    cost:
+      before: { text: "one row per kernel build", value: 0.8 }
+      after: { text: "one binary, no table", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Pure Go loader
+      note: 'The Go library has its own implementation of the relocation, so the agent needs neither clang nor libbpf on the host. `bpf2go` embeds the compiled C in the binary. For kernels without BTF you can pass type information from a file in `ProgramOptions.KernelTypes`.'
+      seenIn: '`cilium/ebpf`: the packages `btf` and `cmd/bpf2go`.'
+
+  python:
+    before:
+      file: parents.py
+      source: |
+        # parents.py: records which process started which. Needs root and BCC, Linux only.
+        PROGRAM = r"""
+        BPF_HASH(parents, u32, u32, 10240);
+
+        TRACEPOINT_PROBE(sched, sched_process_exec) {
+            char *task = (char *)bpf_get_current_task(), *parent = 0;
+            u32 me = bpf_get_current_pid_tgid() >> 32, them = 0;
+            bpf_probe_read_kernel(&parent, sizeof(parent), task + PARENT_OFFSET);
+            bpf_probe_read_kernel(&them, sizeof(them), parent + TGID_OFFSET);
+            parents.update(&me, &them);
+            return 0;
+        }
+        """
+
+        # Where the fields sit in the kernel's task_struct. Measured once on a host of each kind.
+        LAYOUT = {
+            "5.15.0-generic": (2528, 2456),
+            "6.1.0-amd64": (2432, 2360),
+        }
+
+        def start() -> BPF:
+            parent, tgid = LAYOUT[platform.release()]
+            return BPF(text=PROGRAM, cflags=[f"-DPARENT_OFFSET={parent}", f"-DTGID_OFFSET={tgid}"])
+      roles: { program: [2, 13], table: [16, 19], context: [21, 23], client: [22, 22], result: [23, 23] }
+      change:
+        - { after: 18, add: ["    \"5.14.0-el9\": (2496, 2424),  # the third team"] }
+    after:
+      file: parents.py
+      source: |
+        # parents.py: records which process started which. Needs root, bpftool and a kernel with BTF.
+        # parents.bpf.o is compiled once. Its C source says task->real_parent->tgid.
+        PINS = Path("/sys/fs/bpf/parents")
+        BTF = Path("/sys/kernel/btf/vmlinux")
+
+        def bpftool(*args: str | Path) -> str:
+            return subprocess.run(["bpftool", *args], check=True, capture_output=True, text=True).stdout
+
+        def start() -> None:
+            if not BTF.exists():
+                raise RuntimeError("this kernel does not describe its types")
+            PINS.mkdir(exist_ok=True)
+            # Looks up each named field in the kernel's BTF and writes its offset into the program.
+            bpftool("prog", "load", "parents.bpf.o", PINS / "prog", "pinmaps", PINS, "autoattach")
+
+        def parents() -> dict[int, int]:
+            entries = json.loads(bpftool("-j", "map", "dump", "pinned", PINS / "parents"))
+            return {e["formatted"]["key"]: e["formatted"]["value"] for e in entries}
+      roles: { context: [9, 14], btf: [10, 11], client: [10, 11], patch: [14, 14], program: [14, 14], result: [16, 18] }
+    again:
+      file: test_parents.py
+      source: |
+        # test_parents.py: needs root on Linux. CI runs it on each kernel that is in use.
+        def test_finds_the_parent():
+            start()
+            child = subprocess.Popen(["true"])
+            child.wait()
+            assert parents()[child.pid] == os.getpid()
+    cost:
+      before: { text: "one row per kernel build", value: 0.8 }
+      after: { text: "one binary, no table", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Two ways
+      note: 'BCC has another answer to the same problem. It compiles on each host against the headers of the running kernel, so `task->real_parent->tgid` in the C text would be right there. The price is a compiler and headers on every host. The version shown here compiles once and lets `bpftool` adjust the result.'
+      seenIn: '`bcc.BPF(cflags=...)`. The newer tools of the BCC project live in `libbpf-tools` and use CO-RE.'
+
+  typescript:
+    before:
+      file: parents.ts
+      source: |
+        // parents.ts: records which process started which. Needs root, clang and bpftool, Linux only.
+        interface Offsets { parent: number; tgid: number }
+
+        // Where the fields sit in the kernel's task_struct. Measured once on a host of each kind.
+        const LAYOUT: Record<string, Offsets> = {
+          "5.15.0-generic": { parent: 2528, tgid: 2456 },
+          "6.1.0-amd64": { parent: 2432, tgid: 2360 },
+        };
+
+        export function start(): void {
+          const at = LAYOUT[os.release()];
+          if (!at) throw new Error(`unknown kernel ${os.release()}`);
+
+          // Compile for this kernel, then load.
+          execFileSync("clang", [
+            "-O2", "-g", "-target", "bpf", "-c", "parents.bpf.c", "-o", "parents.bpf.o",
+            `-DPARENT_OFFSET=${at.parent}`, `-DTGID_OFFSET=${at.tgid}`,
+          ]);
+          execFileSync("bpftool", ["prog", "load", "parents.bpf.o", `${PINS}/prog`, "pinmaps", PINS, "autoattach"]);
+        }
+      roles: { table: [5, 8], context: [10, 20], client: [11, 11], program: [14, 18], result: [19, 19] }
+      change:
+        - { after: 7, add: ["  \"5.14.0-el9\": { parent: 2496, tgid: 2424 }, // the third team"] }
+    after:
+      file: parents.ts
+      source: |
+        // parents.ts: records which process started which. Needs root, bpftool and a kernel with BTF.
+        // parents.bpf.o is compiled once. Its C source says task->real_parent->tgid.
+        const PINS = "/sys/fs/bpf/parents";
+
+        export function start(): void {
+          if (!existsSync("/sys/kernel/btf/vmlinux")) {
+            throw new Error("this kernel does not describe its types");
+          }
+          mkdirSync(PINS, { recursive: true });
+          // Looks up each named field in the kernel's BTF and writes its offset into the program.
+          execFileSync("bpftool", ["prog", "load", "parents.bpf.o", `${PINS}/prog`, "pinmaps", PINS, "autoattach"]);
+        }
+
+        export function parents(): Map<number, number> {
+          const out = execFileSync("bpftool", ["-j", "map", "dump", "pinned", `${PINS}/parents`], { encoding: "utf8" });
+          const entries = JSON.parse(out) as { formatted: { key: number; value: number } }[];
+          return new Map(entries.map((e) => [e.formatted.key, e.formatted.value]));
+        }
+      roles: { context: [5, 12], btf: [6, 8], client: [6, 8], patch: [11, 11], program: [11, 11], result: [14, 18] }
+    again:
+      file: parents.test.ts
+      source: |
+        // parents.test.ts: needs root on Linux. CI runs it on each kernel that is in use.
+        test("finds the parent", () => {
+          start();
+          const child = spawnSync("true");
+          assert.equal(parents().get(child.pid), process.pid);
+        });
+    cost:
+      before: { text: "one row per kernel build", value: 0.8 }
+      after: { text: "one binary, no table", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: The tool does it
+      note: '`bpftool` contains libbpf, and libbpf does the relocation. Node only passes on a file. `bpftrace` uses BTF as well: in a script you can write `curtask->real_parent->tgid` without any header.'
+      seenIn: '`bpftool prog load`, `bpftool btf dump`. `bpftrace` with `curtask`.'
+
+  rust:
+    before:
+      file: parents.rs
+      source: |
+        // parents.rs, kernel half (aya-ebpf): records which process started which.
+        #[no_mangle]
+        static PARENT_OFFSET: u32 = 0; // filled in by the loader
+        #[no_mangle]
+        static TGID_OFFSET: u32 = 0;
+
+        fn parent_of(task: *const u8) -> Result<u32, i32> {
+            unsafe {
+                let parent_at = core::ptr::read_volatile(&PARENT_OFFSET) as usize;
+                let tgid_at = core::ptr::read_volatile(&TGID_OFFSET) as usize;
+                let parent = bpf_probe_read_kernel(task.add(parent_at) as *const *const u8)?;
+                bpf_probe_read_kernel(parent.add(tgid_at) as *const u32)
+            }
+        }
+
+        // user half (aya). Needs root, Linux only.
+        // Where the fields sit in the kernel's task_struct. Measured once on a host of each kind.
+        fn layout(release: &str) -> Option<(u32, u32)> {
+            match release {
+                "5.15.0-generic" => Some((2528, 2456)),
+                "6.1.0-amd64" => Some((2432, 2360)),
+                _ => None,
+            }
+        }
+
+        pub fn load(object: &[u8], release: &str) -> anyhow::Result<Ebpf> {
+            let (parent, tgid) = layout(release).context("unknown kernel")?;
+            Ok(EbpfLoader::new()
+                .override_global("PARENT_OFFSET", &parent, true)
+                .override_global("TGID_OFFSET", &tgid, true)
+                .load(object)?)
+        }
+      roles: { program: [2, 14], table: [18, 24], context: [26, 32], client: [27, 27], result: [31, 31] }
+      change:
+        - { after: 21, add: ["        \"5.14.0-el9\" => Some((2496, 2424)), // the third team"] }
+    after:
+      file: parents.rs
+      source: |
+        // parents.rs, user half (aya). Needs root and a kernel with BTF.
+        // The kernel half is parents.bpf.c, compiled by build.rs with clang.
+        // It says task->real_parent->tgid, and clang notes the names next to the instructions.
+        static OBJECT: &[u8] = include_bytes_aligned!(concat!(env!("OUT_DIR"), "/parents.bpf.o"));
+
+        pub fn load() -> anyhow::Result<Ebpf> {
+            let types = Btf::from_sys_fs().context("this kernel does not describe its types")?;
+            // Looks up each named field in the kernel's BTF and writes its offset into the program.
+            let ebpf = EbpfLoader::new().btf(&types).load(OBJECT)?;
+            Ok(ebpf)
+        }
+      roles: { program: [4, 4], context: [6, 11], btf: [7, 7], client: [7, 7], patch: [9, 9], result: [10, 10] }
+    again:
+      file: parents_test.rs
+      source: |
+        // parents_test.rs: needs root on Linux. CI runs it on each kernel that is in use.
+        #[test]
+        fn finds_the_parent() -> anyhow::Result<()> {
+            let mut ebpf = load()?;
+            let hook: &mut TracePoint = ebpf.program_mut("on_exec").context("no program")?.try_into()?;
+            hook.load()?;
+            hook.attach("sched", "sched_process_exec")?;
+
+            let mut child = Command::new("true").spawn()?;
+            child.wait()?;
+
+            let parents = maps::HashMap::<_, u32, u32>::try_from(ebpf.map("parents").context("no map")?)?;
+            assert_eq!(parents.get(&child.id(), 0)?, std::process::id());
+            Ok(())
+        }
+    cost:
+      before: { text: "one row per kernel build", value: 0.8 }
+      after: { text: "one binary, no table", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: C for this part
+      note: 'The aya loader relocates. The notes that it needs come from clang, and `rustc` does not write them for a field access in Rust. Bindings made with `aya-tool generate` have the offsets of the kernel they were made on. So for fields of internal structures, a small C part is the portable way.'
+      seenIn: '`aya`: `EbpfLoader::btf`, `Btf::from_sys_fs`. `libbpf-rs` with `libbpf-cargo`.'
+
+walk:
+  - text: "At build time clang compiles the program. Next to each access to a kernel structure it writes a note: this instruction reads the field tgid of task_struct."
+    nodes: [program]
+    edges: []
+    role: program
+  - text: "On the host the loader opens the kernel's own description of its types. It says where every field sits in this very build."
+    nodes: [client, btf, context]
+    edges: [client>btf, btf>context]
+    role: btf
+  - text: "For each note the loader looks up the field and writes the number into the instruction. Only then does it hand the program to the kernel."
+    nodes: [btf, program, context]
+    edges: [btf>context, program>context]
+    role: patch
+  - text: "The program reads the right bytes. If a field does not exist here, the load fails, and nobody gets a wrong number."
+    nodes: [context, result]
+    edges: [context>result]
+    role: result
+
+checks:
+  overview:
+    question: An eBPF program reads a kernel structure at an offset that was right for another kernel. What is the most likely outcome?
+    options:
+      - text: It gets the bytes of some other field and reports them as if they were right.
+        correct: true
+        why: Right. Bytes have no names. The read succeeds, and the number may even look plausible.
+      - text: The kernel crashes.
+        why: Such reads go through a helper that copes with bad addresses. The value is wrong, and the kernel goes on.
+      - text: The verifier refuses the program, because the offset does not fit.
+        why: It would for typed pointers with BTF. For a plain read through the helper it has nothing to compare with.
+  engineer:
+    question: Your agent is one compiled file that uses CO-RE. What does a host need?
+    options:
+      - text: A kernel that describes its own types, usually in /sys/kernel/btf/vmlinux.
+        correct: true
+        why: Right. The loader compares the names in your program with that description.
+      - text: Clang and the headers of the running kernel.
+        why: That is the older way, in which each host compiles for itself.
+      - text: The same kernel version as the build machine.
+        why: The whole point is that it does not have to be the same.
+  deep:
+    question: "A field was renamed in a newer kernel. The program has: if the new field exists, read it, else read the old one. One of the two can never be found. Why does the load succeed?"
+    options:
+      - text: The existence check becomes a constant at load time. The verifier removes the branch that cannot run, together with the read that could not be resolved.
+        correct: true
+        why: Right. The unresolved instruction is replaced by an invalid one, and that does no harm if no path leads there.
+      - text: The loader skips fields that it cannot find.
+        why: It marks the instruction as invalid. If a path led to it, the verifier would refuse the program.
+      - text: Kernels keep the old name as an alias.
+        why: They do not. That is why tools broke when the field was renamed.
+
+reference:
+  roles:
+    - role: Kernel's description
+      example: { go: "/sys/kernel/btf/vmlinux", python: "/sys/kernel/btf/vmlinux", typescript: "/sys/kernel/btf/vmlinux", rust: "Btf::from_sys_fs" }
+      job: Lists all types of this kernel build, with the place of each field.
+    - role: Note in the object file
+      example: { go: "BPF_CORE_READ in the C file", python: "BPF_CORE_READ in the C file", typescript: "BPF_CORE_READ in the C file", rust: "BPF_CORE_READ in the C file" }
+      job: Says which field an instruction means.
+    - role: Loader
+      example: { go: "loadBpfObjects", python: "bpftool prog load", typescript: "bpftool prog load", rust: "EbpfLoader" }
+      job: Matches the two and patches the instructions.
+  useWhen:
+    - The program reads structures from the inside of the kernel and runs on more than one kernel build.
+    - You ship an agent and do not want a compiler on the hosts.
+    - A field was renamed or added at some point. Ask with bpf_core_field_exists and handle both cases.
+  avoidWhen:
+    - A tracepoint already gives you the value as a field. Then you need no kernel structure at all.
+    - The program only reads packets. Their layout comes from a standard and is the same everywhere.
+  tradeoffs:
+    - The program survives moved fields. It does not survive a changed meaning, such as a time that is now in other units.
+    - Kernels without BTF need a type description from elsewhere, or they are left out.
+    - A test on each kernel is still needed. CO-RE makes the reads right, and the function you attach to may still be gone.
+  lookalikes:
+    - name: Dynamic linking
+      how: Finds functions by name when a program starts. CO-RE does the same for fields of structures.
+    - name: Compile on each host
+      how: Gives right offsets too, and needs a compiler, headers and time on every machine.
+    - name: Protocol Buffers
+      how: The sender writes field numbers into the data. Kernel memory has no such marks, so the description must come from outside.
+---
+
+## [concept] One binary, many kernels
+
+**The program names the field it wants. The loader finds its place in the running kernel.**
+
+An eBPF program often reads the kernel's own structures, such as the one that describes a process. In memory such a structure is a row of bytes. The program needs a number, the <Term id="struct-offset">offset</Term> at which a field begins.
+
+That number differs between kernels. Versions differ, and so do two builds of the same version with other options. CO-RE stands for "compile once, run everywhere". It leaves the number open until the program is loaded.
+
+<Depth level={2}>
+Two things work together. <Term id="btf">BTF</Term> is a compact description of types, and most distribution kernels carry one for themselves. The compiled program carries a list of <Term id="bpf-co-re">relocations</Term>: this instruction means that field. The loader brings them together.
+</Depth>
+
+<Depth level={3}>
+In C the macro `BPF_CORE_READ(task, real_parent, tgid)` follows a chain of pointers and emits one relocation per step. It rests on a compiler feature, the attribute `preserve_access_index`. The file `vmlinux.h`, made with `bpftool btf dump`, declares all kernel types with this attribute. Your program is compiled against it, and it does not matter which kernel it came from.
+</Depth>
+
+## [problem] A table of offsets
+
+An agent records which process started which. For that it reads two fields of `task_struct`: the pointer to the parent, and the parent's process number. The team measured the offsets on its two kinds of hosts and put them into a table.
+
+It works on both.
+
+<Depth level={2}>
+The numbers in the table are examples. Your kernels will have others. You can see the real ones with `pahole task_struct`.
+</Depth>
+
+<Depth level={3}>
+`task_struct` changes a lot. Many of its fields exist only with certain build options, and each one that appears or goes moves all that follow. So the version number does not determine the layout. The complete build does.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** a third team brings its hosts. They run another distribution with another kernel. Add them to the table.
+
+The marked line is quickly written. Then that distribution ships a security update. The release name is almost the same, someone relaxes the lookup so that it matches again, and one option in the build is different. The agent now reports a wrong parent for every process. There is no error.
+
+<Depth level={2}>
+This is the worst kind of failure for a monitoring tool. The value has the right size and looks like a process number. It takes a person who knows the real answer to notice.
+</Depth>
+
+<Depth level={3}>
+The read goes through `bpf_probe_read_kernel`, which copies bytes from any kernel address and returns an error for an address that is not mapped. An offset that is a few bytes off stays inside the structure, so there is no error to return.
+</Depth>
+
+## [morph] Names instead of numbers
+
+Drag the slider. The table goes away. The program says `tgid`, and the loader asks the kernel where that is. A kernel that nobody has seen before needs no new release.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The table failed quietly. This version fails loudly. If the kernel has no type description, or no field of that name, the load ends with an error on that host.
+</Depth>
+
+<Depth level={3}>
+The loader does the work in user space: libbpf in C and in `bpftool`, and a separate implementation in the Go library and in aya. It parses both BTF descriptions, matches the types by name and the fields by name and compatible type, and rewrites the immediate values or offsets of the instructions. The kernel receives a program with plain numbers.
+</Depth>
+
+## [walk] From a name to a number
+
+Follow the field `tgid` from the build to the host with the numbered buttons.
+
+<Depth level={2}>
+The order of the fields in your own declaration does not matter. You may even declare only the two fields that you need. Name and type are what counts.
+</Depth>
+
+<Depth level={3}>
+Other questions can be answered in the same way at load time: does a type exist, how large is it, which value has an enum constant. `bpf_core_field_exists` and its relatives turn into constants. The verifier then sees `if (0)` and removes what it guards.
+</Depth>
+
+## [again] The same third team again
+
+The agent is one file. The third team installs it, and the test finds the right parent. After the security update it still does, because the numbers are looked up at each start.
+
+<Depth level={2}>
+Before you roll out, check that `/sys/kernel/btf/vmlinux` exists on all kinds of hosts. It comes from the build option `CONFIG_DEBUG_INFO_BTF`. For older kernels there are collections of BTF files, for example BTFHub, that can be shipped with the agent.
+</Depth>
+
+<Depth level={3}>
+BTF is used for more than this. It gives fentry programs typed arguments, tells `bpftool map dump` how to print a value, and lets the verifier check that a pointer to a kernel object is used as one.
+</Depth>
+
+## [play] Where is tgid?
+
+The memory of one process, on three kernels. Run the program with a fixed offset, then with names.
+
+## [lens] How each language does it
+
+The notes come from clang, whatever language your agent is written in. The languages differ in who reads the notes and patches the program.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-co-re-btf" />
+
+### The kernel half, in C
+
+`parents.bpf.c` with names. It is compiled once for all hosts.
+
+```c
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 10240);
+    __type(key, __u32);
+    __type(value, __u32);
+} parents SEC(".maps");
+
+SEC("tracepoint/sched/sched_process_exec")
+int on_exec(void *ctx) {
+    struct task_struct *task = (void *)bpf_get_current_task();
+    __u32 me = bpf_get_current_pid_tgid() >> 32;
+    __u32 parent = BPF_CORE_READ(task, real_parent, tgid);
+
+    bpf_map_update_elem(&parents, &me, &parent, BPF_ANY);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+### A field that was renamed
+
+In Linux 5.14, `state` in `task_struct` became `__state`. A program for both declares the old form under a second name. Everything after three underscores is ignored when types are matched.
+
+```c
+struct task_struct___old { long state; } __attribute__((preserve_access_index));
+
+static __u32 state_of(struct task_struct *task) {
+    if (bpf_core_field_exists(task->__state))
+        return BPF_CORE_READ(task, __state);
+    return BPF_CORE_READ((struct task_struct___old *)task, state);
+}
+```
+
+If a tracepoint gives you the value, take that. It is simpler still. See [hooks and program types](/performance/ebpf-hooks/).
