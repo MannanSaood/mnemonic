@@ -1,0 +1,588 @@
+---
+title: The allocator
+track: go-internals
+group: Memory
+order: 18
+summary: "The heap gives out slots of fixed sizes. A small object is rounded up to the next one and usually comes from a cache that belongs to the P, without a lock. So a change to a struct costs nothing or a whole step."
+intent: Know how much memory one object really takes, and tell which changes to a struct save memory and which do not.
+changeRequest: Add a Locked flag to every session, so that support can block an account.
+languages: [go, python, typescript, rust]
+glossary: [allocation-size-class, go-heap-span, go-p-cache, go-tiny-block, struct-padding, internal-fragmentation, gogc]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/escape-analysis, go-internals/gmp-scheduler]
+skills: [memory-management, go-runtime]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-allocator
+  scenarios:
+    - try: "Create 5 million sessions as shipped. Predict, press Add Locked bool, and create them again."
+      notice: "Sizeof goes from 64 to 72, and the slot from 64 to 80. One bool costs 80 MB."
+    - try: "Move Locked up one place, below Region, and create them again."
+      notice: "It fits into padding that was there anyway. The struct is 64 bytes again, and the bool is free."
+    - try: "Press Largest first and create them again."
+      notice: "48 bytes in a 48-byte slot. The sessions take 240 MB, less than before the new field."
+    - try: "Set Notes to 976 with the largest fields first."
+      notice: "The struct is exactly 1,024 bytes and gets a slot of 1,152. The 8-byte header pushes it past the 1,024-byte slot."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: code
+      kind: client
+      before: { x: 12, y: 109, w: 124, h: 52, title: new session, sub: one bool more }
+      after:  { x: 12, y: 36, w: 124, h: 52, title: new session, sub: { go: 72 bytes, python: 96 bytes, typescript: 11 words, rust: 56 bytes } }
+    - id: heap
+      kind: context
+      before: { x: 212, y: 22, w: 336, h: 226, title: heap, sub: "you think: one shared pile" }
+      after:  { x: 420, y: 182, w: 128, h: 52, title: { go: mheap, python: system, typescript: system, rust: system }, sub: hands out pages }
+    - id: cache
+      kind: strategy
+      appears: after
+      before: { x: 212, y: 36, w: 132, h: 52, title: "" }
+      after:  { x: 212, y: 36, w: 132, h: 52, title: { go: mcache, python: pools, typescript: new space, rust: allocator }, sub: { go: one per P, python: one size each, typescript: for young objects, rust: thread cache } }
+    - id: slot
+      kind: concrete
+      before: { x: 300, y: 118, w: 160, h: 52, title: the object, sub: as big as its fields }
+      after:  { x: 420, y: 36, w: 128, h: 52, title: slot, sub: { go: 80 bytes, python: 96 bytes, typescript: the next bytes, rust: its own rounding } }
+    - id: central
+      kind: concrete
+      appears: after
+      before: { x: 212, y: 182, w: 132, h: 52, title: "" }
+      after:  { x: 212, y: 182, w: 132, h: 52, title: { go: mcentral, python: arena, typescript: new page, rust: shared part }, sub: { go: one per class, python: 1 MiB, typescript: when full, rust: behind a lock } }
+  edges:
+    - { from: code, to: cache, label: asks }
+    - { from: cache, to: slot, label: gives }
+    - { from: cache, to: central, label: refill }
+    - { from: central, to: heap, label: pages }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: session.go
+      source: |
+        // session.go
+        type Session struct { // 64 bytes
+            Active   bool
+            UserID   int64
+            MFA      bool
+            LastSeen int64 // Unix seconds
+            Token    string
+            Region   uint16
+            Device   *Device
+        }
+
+        func (s *Store) Login(userID int64, d *Device) *Session {
+            ses := &Session{Active: true, UserID: userID, Token: rand.Text(), Device: d}
+            ses.LastSeen = time.Now().Unix()
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.byToken[ses.Token] = ses // one heap object per user
+            return ses
+        }
+      roles: { code: [12, 19], heap: [2, 10], slot: [13, 13] }
+      change:
+        - { line: 2, replace: "type Session struct { // 72 bytes, in an 80-byte slot" }
+        - { after: 9, add: ["    Locked   bool // new: 1 byte, and 7 of padding"] }
+    after:
+      file: session.go
+      source: |
+        // session.go
+        type Session struct { // 48 bytes, in a 48-byte slot
+            UserID   int64
+            LastSeen int64 // Unix seconds
+            Token    string
+            Device   *Device
+            Region   uint16
+            Active   bool
+            MFA      bool
+            Locked   bool
+        }
+
+        // Does not compile if a Session outgrows the 48-byte slot.
+        const _ = 48 - unsafe.Sizeof(Session{})
+
+        func (s *Store) Login(userID int64, d *Device) *Session {
+            ses := &Session{Active: true, UserID: userID, Token: rand.Text(), Device: d}
+            ses.LastSeen = time.Now().Unix()
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.byToken[ses.Token] = ses // one heap object per user
+            return ses
+        }
+      roles: { code: [16, 23], cache: [17, 17], slot: [2, 11], central: [17, 17], heap: [21, 21], round: [2, 14], take: [17, 17], full: [17, 17], pages: [17, 17], later: [21, 21] }
+    again:
+      file: and one more field
+      source: |
+        type Session struct { // still 48 bytes
+            UserID   int64
+            LastSeen int64
+            Token    string
+            Device   *Device
+            Region   uint16
+            Active   bool
+            MFA      bool
+            Locked   bool
+            Attempts uint8 // new: goes into the padding
+        }
+    cost:
+      before: { text: "80 MB more for 5 million bools", value: 0.7 }
+      after: { text: "80 MB less than before the new field", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: For the many
+      note: 'Order fields for the reader first. Look at the slot only for types that exist in the millions. `unsafe.Sizeof` tells you the size and the table of classes tells you the slot. A `[]Session` has no slots per element, since the whole array is one object, and only the padding counts.'
+      seenIn: '`runtime/sizeclasses.go` lists the classes. `go test -benchmem` reports B/op in slot sizes. `runtime.MemStats.BySize` counts objects per class. The `fieldalignment` analyzer in `golang.org/x/tools` finds structs that a new order would shrink.'
+
+  python:
+    before:
+      file: session.py
+      source: |
+        # session.py
+        @dataclass
+        class Session:  # about 128 bytes, plus what the fields point to
+            active: bool
+            user_id: int
+            mfa: bool
+            last_seen: int  # Unix seconds
+            token: str
+            region: int
+            device: Device
+
+        class Store:
+            def login(self, user_id: int, device: Device) -> Session:
+                now = int(time.time())
+                ses = Session(True, user_id, False, now, secrets.token_urlsafe(), 1, device)
+                self.by_token[ses.token] = ses  # one object per user
+                return ses
+      roles: { code: [12, 17], heap: [2, 10], slot: [15, 15] }
+      change:
+        - { line: 3, replace: "class Session:  # about 144 bytes, plus what the fields point to" }
+        - { after: 10, add: ["    locked: bool = False  # new: one more reference"] }
+    after:
+      file: session.py
+      source: |
+        # session.py
+        @dataclass(slots=True)
+        class Session:  # 96 bytes, plus what the fields point to
+            active: bool
+            user_id: int
+            mfa: bool
+            last_seen: int  # Unix seconds
+            token: str
+            region: int
+            device: Device
+            locked: bool = False
+
+        class Store:
+            def login(self, user_id: int, device: Device) -> Session:
+                now = int(time.time())
+                ses = Session(True, user_id, False, now, secrets.token_urlsafe(), 1, device)
+                self.by_token[ses.token] = ses  # one object per user
+                return ses
+      roles: { code: [13, 18], cache: [16, 16], slot: [2, 11], central: [16, 16], heap: [17, 17], round: [2, 11], take: [16, 16], full: [16, 16], pages: [16, 16], later: [17, 17] }
+    again:
+      file: and one more field
+      source: |
+        @dataclass(slots=True)
+        class Session:  # 104 bytes, in a block of 112
+            ...
+            locked: bool = False
+            attempts: int = 0  # new: 8 bytes for the reference
+    cost:
+      before: { text: "144 bytes per session", value: 0.7 }
+      after: { text: "96 bytes per session", value: 0.3 }
+    lens:
+      need: 2
+      needLabel: Slots, not order
+      note: 'Each field is an 8-byte reference, so the order does not matter and a bool is not smaller than an int. What helps is `slots=True`, which removes the per-instance dictionary. CPython has its own allocator for blocks of up to 512 bytes, in classes 16 bytes apart. We measured the sizes with `tracemalloc` on CPython 3.13.'
+      seenIn: '`dataclass(slots=True)`, `__slots__`, `tracemalloc`, `sys._debugmallocstats()`. For millions of plain numbers, use an `array` or a NumPy array, which hold no object per value.'
+
+  typescript:
+    before:
+      file: session.ts
+      source: |
+        // session.ts
+        class Session {
+          active = true;
+          mfa = false;
+          lastSeen = Date.now(); // too large for a small integer
+          region = 1;
+          constructor(
+            readonly userId: number,
+            readonly token: string,
+            readonly device: Device | null,
+          ) {}
+        }
+
+        class Store {
+          private byToken = new Map<string, Session>();
+
+          login(userId: number, device: Device | null): Session {
+            const ses = new Session(userId, randomUUID(), device);
+            this.byToken.set(ses.token, ses); // one object per user
+            return ses;
+          }
+        }
+      roles: { code: [17, 21], heap: [2, 12], slot: [18, 18] }
+      change:
+        - { after: 4, add: ["  locked = false; // new: 8 bytes, the same as any other field"] }
+    after:
+      file: session.ts
+      source: |
+        // session.ts
+        const ACTIVE = 1, MFA = 2, LOCKED = 4; // region starts at bit 3
+
+        class Session {
+          lastSeen = Math.floor(Date.now() / 1000); // seconds: a small integer in Node.js
+          constructor(
+            readonly userId: number,
+            readonly token: string,
+            readonly device: Device | null,
+            private bits = ACTIVE | (1 << 3),
+          ) {}
+          get locked(): boolean { return (this.bits & LOCKED) !== 0; }
+          lock(): void { this.bits |= LOCKED; }
+        }
+
+        class Store {
+          private byToken = new Map<string, Session>();
+
+          login(userId: number, device: Device | null): Session {
+            const ses = new Session(userId, randomUUID(), device);
+            this.byToken.set(ses.token, ses); // one object per user
+            return ses;
+          }
+        }
+      roles: { code: [19, 23], cache: [20, 20], slot: [4, 14], central: [20, 20], heap: [21, 21], round: [5, 11], take: [20, 20], full: [20, 20], pages: [20, 20], later: [21, 21] }
+    again:
+      file: and one more flag
+      source: |
+        const ACTIVE = 1, MFA = 2, LOCKED = 4, TRIAL = 8; // region now starts at bit 4
+        // same object size: the flag is one more bit in the same field
+    cost:
+      before: { text: "104 bytes per session", value: 0.6 }
+      after: { text: "64 bytes per session", value: 0.3 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'V8 gives each field of an object one word, 8 bytes in Node.js, whatever its type. A number that does not fit a small integer is stored in an extra object. Order does not matter, and packing flags into one number makes the code harder to read. Do it only for objects that exist in the millions. We measured the sizes on Node.js 22.'
+      seenIn: 'Heap snapshots in Chrome DevTools show the shallow size of each object. Typed arrays hold plain numbers without an object per value.'
+
+  rust:
+    before:
+      file: session.rs
+      source: |
+        // session.rs
+        pub struct Session { // 56 bytes: rustc orders the fields itself
+            pub active: bool,
+            pub user_id: i64,
+            pub mfa: bool,
+            pub last_seen: i64, // Unix seconds
+            pub token: String,
+            pub region: u16,
+            pub device: Option<Arc<Device>>,
+        }
+
+        impl Store {
+            pub fn login(&mut self, user_id: i64, token: String, device: Option<Arc<Device>>) {
+                let last_seen = unix_now();
+                let ses = Session {
+                    active: true, user_id, mfa: false, last_seen,
+                    token: token.clone(), region: 1, device,
+                };
+                self.by_token.insert(token, Arc::new(ses)); // one heap block per user
+            }
+        }
+      roles: { code: [12, 21], heap: [2, 10], slot: [19, 19] }
+      change:
+        - { after: 9, add: ["    pub locked: bool, // new: goes into the padding, still 56 bytes"] }
+        - { line: 7, replace: "    pub token: String, // pointer, length and capacity: 24 bytes" }
+    after:
+      file: session.rs
+      source: |
+        // session.rs
+        pub struct Session { // 48 bytes
+            pub active: bool,
+            pub user_id: i64,
+            pub mfa: bool,
+            pub last_seen: i64, // Unix seconds
+            pub token: Box<str>, // never grows, so no capacity: 16 bytes
+            pub region: u16,
+            pub device: Option<Arc<Device>>,
+            pub locked: bool,
+        }
+
+        const _: () = assert!(size_of::<Session>() <= 48);
+
+        impl Store {
+            pub fn login(&mut self, user_id: i64, token: String, device: Option<Arc<Device>>) {
+                let last_seen = unix_now();
+                let ses = Session {
+                    active: true, user_id, mfa: false, last_seen, locked: false,
+                    token: token.clone().into_boxed_str(), region: 1, device,
+                };
+                self.by_token.insert(token, Arc::new(ses)); // one heap block per user
+            }
+        }
+      roles: { code: [15, 24], cache: [22, 22], slot: [2, 11], central: [22, 22], heap: [22, 22], round: [2, 13], take: [22, 22], full: [22, 22], pages: [22, 22], later: [22, 22] }
+    again:
+      file: and one more field
+      source: |
+        pub struct Session { // still 48 bytes
+            // ...
+            pub locked: bool,
+            pub attempts: u8, // new: goes into the padding
+        }
+    cost:
+      before: { text: "56 bytes plus the allocator's rounding", value: 0.35 }
+      after: { text: "48 bytes plus the allocator's rounding", value: 0.25 }
+    lens:
+      need: 1
+      needLabel: Mostly done for you
+      note: 'The compiler may reorder the fields of a normal struct, and does so to save padding. Only `#[repr(C)]` keeps your order, and this struct would then take 80 bytes. The program uses the system allocator unless you choose another with `#[global_allocator]`, and each has its own size steps.'
+      seenIn: '`size_of`, `Box<str>`, `#[repr(C)]`, `#[global_allocator]`, and Clippy''s `large_enum_variant` lint.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: { go: "A Session with the new field at the end is 72 bytes. The allocator has classes of 64 and 80 bytes and nothing between them, so it takes the 80-byte class.", python: "The slotted Session is 96 bytes with its header. CPython's classes are 16 bytes apart, so 96 fits exactly.", typescript: "V8 knows the object's size from its class: a header of three words and one word per field. It does not round to classes.", rust: "The program asks for the struct's size plus the two counters of the Arc. The allocator rounds that up in its own steps." }
+    nodes: [code, cache]
+    edges: [code>cache]
+    role: round
+  - text: { go: "The P that runs the goroutine has its own cache with one span for this class. It takes the next free slot and returns its address. No other thread uses this cache, so there is no lock.", python: "A pool holds blocks of one class. The first free block is taken from a list.", typescript: "Young objects are placed one after the other. Allocating moves a pointer forward by the size of the object.", rust: "Common allocators keep a cache of free blocks per thread, and take one from there without a lock." }
+    nodes: [cache, slot]
+    edges: [cache>slot]
+    role: take
+  - text: { go: "An 8 KiB span has 102 slots of 80 bytes. When they are all taken, the P swaps the full span for one with free slots from mcentral, which all Ps share.", python: "When the pool is full, the next one comes from an arena of 1 MiB.", typescript: "When the space for young objects is full, a minor collection runs and moves the survivors out.", rust: "When the thread's cache is empty, it is filled from a part that all threads share." }
+    nodes: [cache, central]
+    edges: [cache>central]
+    role: full
+  - text: { go: "If mcentral has none, mheap provides fresh pages and cuts a new span. If that has no pages either, it asks the operating system for more. The further out, the rarer and the dearer.", python: "When no arena has room, CPython asks the system for another one.", typescript: "Pages for the heap come from the operating system.", rust: "When the shared part is empty too, the allocator asks the operating system for memory." }
+    nodes: [central, heap]
+    edges: [central>heap]
+    role: pages
+  - text: { go: "Nobody frees the slot by hand. The garbage collector marks what is still in use, and a sweep makes the other slots free again. That work, and the memory that waits for it, is the larger part of the price.", python: "When the last reference to a session goes, its block returns to the pool at once.", typescript: "Sessions that live long are copied out of the young space, and the garbage collector frees them later.", rust: "When the last Arc is dropped, the block returns to the allocator at once." }
+    nodes: [slot, cache]
+    edges: [cache>slot]
+    role: later
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A struct has 72 bytes. The heap has slots of 64 and 80 bytes. You shrink the struct to 68 bytes of fields, and its size stays a multiple of 8. How much does each object save?"
+    options:
+      - text: Nothing. It is still 72 bytes and still takes an 80-byte slot.
+        correct: true
+        why: Right. The size is rounded up to a multiple of 8, and the slot is a fixed size. The saving starts at 64.
+      - text: 4 bytes.
+        why: Neither the struct nor the heap works in steps of 4 bytes here.
+      - text: 8 bytes, because the struct drops to 64.
+        why: 68 bytes of fields do not fit into 64. The next multiple of 8 is 72.
+  engineer:
+    question: "A service creates 200,000 small objects a second. The CPU profile shows little time in mallocgc and much in the garbage collector. What do you do?"
+    options:
+      - text: Create fewer or smaller objects, or let the heap grow more before each collection. The allocation itself was cheap.
+        correct: true
+        why: Right. Taking a slot from the P's cache is quick. Every allocated byte brings the next collection closer, and each collection has to go through what is alive.
+      - text: Replace the allocator's lock with a pool per goroutine.
+        why: The usual path takes no lock. Each P already has its own cache.
+      - text: Order all struct fields by size.
+        why: That helps only types that then fit a smaller slot. Find out first which types make up the bytes.
+  deep:
+    question: "In Go 1.25, a 1,024-byte struct that contains a pointer is allocated with new. How big is its slot?"
+    options:
+      - text: 1,152 bytes. The object also needs an 8-byte header, and 1,032 bytes do not fit the 1,024-byte class.
+        correct: true
+        why: Right. Objects over 512 bytes with pointers carry a header with their type, which the garbage collector reads. Without pointers, the slot would be 1,024 bytes.
+      - text: 1,024 bytes, since there is a class of exactly that size.
+        why: There is, and an object without pointers would fit it. This one needs room for the header too.
+      - text: 8,192 bytes, a whole page.
+        why: Only objects above about 32 KB get whole pages of their own.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Size class
+      example: "48, 64, 80, 96 bytes"
+      job: One of 67 fixed slot sizes up to 32 KiB. Requests are rounded up to the next one.
+    - role: Span
+      example: "8 KiB with 102 slots of 80 bytes"
+      job: Holds slots of one class, and knows which of them are free.
+    - role: mcache
+      example: one per P
+      job: Holds a current span for each class. Most allocations end here.
+    - role: mcentral and mheap
+      example: shared by all Ps
+      job: Refill the caches with spans, and make new spans out of pages.
+  useWhen:
+    - One type accounts for much of the live heap in a heap profile.
+    - You add a field to a struct that exists in the millions.
+    - You choose the size of a buffer or a batch. A size that fills its class wastes nothing.
+  avoidWhen:
+    - There are a few thousand of them. The saving would not show.
+    - The order of the fields is a contract, for example with C code or a file format.
+    - The new order separates fields that belong together, and nobody measured a gain.
+  tradeoffs:
+    - Fixed sizes make allocating quick and let freed slots be used again. The price is the unused rest of each slot.
+    - A cache per P avoids a lock. The price is a set of partly filled spans for each P.
+    - Go does not move objects. Pointers stay valid, and one live object keeps its whole span in use.
+  lookalikes:
+    - name: Alignment and padding
+      how: Decides how large the struct is. The size class decides how large its slot is.
+    - name: Escape analysis
+      how: Decides whether the object is on the heap at all. A value on the stack needs no slot.
+    - name: sync.Pool
+      how: Keeps whole objects for reuse, also per P. The allocator reuses slots only after the collector has freed them.
+---
+
+## [concept] Slots, not bytes
+
+**The Go heap hands out slots of fixed sizes. A small object gets the smallest slot it fits in, usually from a cache that belongs to the P, without a lock.**
+
+So the memory an object takes moves in steps. Adding one byte can cost nothing, or it can cost 16.
+
+<Depth level={2}>
+The steps are called <Term id="allocation-size-class">size classes</Term>. For small objects they are 8, 16, 24, 32, 48, 64, 80, 96 bytes and so on. Slots of one class sit side by side in a <Term id="go-heap-span">span</Term>. The part of a slot that the object does not fill is lost while the object lives.
+
+Allocating is cheap because each P, the scheduler's [permit to run Go code](/go-internals/gmp-scheduler/), has its own <Term id="go-p-cache">mcache</Term>. The larger cost comes later, when the garbage collector has to find out which objects are still in use.
+</Depth>
+
+<Depth level={3}>
+Go 1.25 has 67 classes from 8 bytes to 32 KiB. The table in the source also gives the worst case for each. From 128 bytes up, no class loses more than about 17% of a span. Below that it can be more. Each class exists twice, once for objects with pointers and once for objects without. The garbage collector does not have to look inside the second kind.
+</Depth>
+
+## [problem] One session per user
+
+A login service keeps a session in memory for every user who is signed in. It has 5 million of them. The struct grew field by field, each added where it seemed to belong.
+
+<Depth level={2}>
+<Lang only="go">The fields need 44 bytes. The struct is 64, because each `int64`, string and pointer has to start at a multiple of 8, and the bools before them leave gaps. [Data layout and alignment](/computer-architecture/data-layout-and-alignment/) covers these gaps. Here the question is what happens next, when the struct goes to the heap.</Lang>
+<Lang only="python">Each field holds a reference of 8 bytes. The two bools point to the shared `True` and `False`. The ordinary class also keeps room for new attributes at run time.</Lang>
+<Lang only="typescript">Each field takes one word. The timestamp in milliseconds is too large for V8's small integers, so it lives in an extra object of 16 bytes.</Lang>
+<Lang only="rust">The compiler put the fields in a better order than the source. The `String` takes three words, although a token never grows.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">64 bytes happen to be a size class, so nothing is lost beyond the padding. An 8 KiB span holds 128 of these sessions.</Lang>
+<Lang only="python">Objects that can refer to others also carry a header of 16 bytes for the cycle collector, in front of the object. `sys.getsizeof` includes it, but not the memory of the attributes of an ordinary class.</Lang>
+<Lang only="typescript">The three words at the start of an object are its hidden class, its extra properties and its elements.</Lang>
+<Lang only="rust">An `Arc` puts two counters in front of the value, another 16 bytes in the same block.</Lang>
+</Depth>
+
+## [pain] One bool, 80 megabytes
+
+**Change request:** add a `Locked` flag to every session, so that support can block an account.
+
+<Lang only="go">The author adds one `bool` at the end. For 5 million sessions that should be 5 MB. After the deploy the live heap is 80 MB larger.</Lang>
+<Lang only="python">The author adds one `bool` at the end. Each session grows from about 128 bytes to about 144. For 5 million sessions that is 80 MB for a flag.</Lang>
+<Lang only="typescript">The author adds one `boolean`. Each session grows by 8 bytes, from 96 to 104. For 5 million sessions that is 40 MB for a flag.</Lang>
+<Lang only="rust">The author adds one `bool`, and nothing happens. The struct has 56 bytes before and after, because the compiler puts the flag into padding. But 24 of these bytes belong to a `String` that never grows.</Lang>
+
+<Depth level={2}>
+<Lang only="go">Two roundings add up. The struct's size has to be a multiple of 8, so 64 becomes 72. Then the slot has to be a size class, so 72 becomes 80. With `GOGC` at 100, the next collection starts at about twice the live heap, so the process can grow by about 160 MB.</Lang>
+<Lang only="python">A reference costs 8 bytes whatever it points to, and the class has to make room for one more attribute.</Lang>
+<Lang only="typescript">V8 has no type smaller than a word for an object's field. A flag costs as much as a pointer.</Lang>
+<Lang only="rust">Automatic order solves the padding. It cannot know that a field could be of a smaller type.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">You can see it without a deploy. Allocate the type in a benchmark with `-benchmem`. B/op shows 80 and not 72, since the runtime counts whole slots.</Lang>
+<Lang only="python">`tracemalloc` adds up what was asked for. The allocator then rounds each request up to a multiple of 16.</Lang>
+<Lang only="typescript">Chrome's builds of V8 use pointer compression and 4-byte fields. Node.js by default does not, so sizes in a browser differ from those on a server.</Lang>
+<Lang only="rust">`Arc::new` asks for the counters and the struct in one block, so the request here is 72 bytes.</Lang>
+</Depth>
+
+## [morph] From one pile to slots
+
+Drag the slider. The pile you pictured becomes a short chain. Most requests end at the first box. Only a full span sends one further.
+
+<Lang only="go">The new struct puts the large fields first. The same data plus the new flag needs 48 bytes, which is a size class. The sessions now take 240 MB, less than before the flag.</Lang>
+<Lang only="python">With `slots=True` the object has a fixed set of fields and no room for others. A session is 96 bytes, with the new flag.</Lang>
+<Lang only="typescript">Three flags and the region share one small integer, and the timestamp is in seconds. A session is 64 bytes, with the new flag.</Lang>
+<Lang only="rust">`Box<str>` keeps the pointer and the length and drops the capacity. The struct is 48 bytes, with the new flag.</Lang>
+
+<Depth level={2}>
+<Lang only="go">Order is worth nothing by itself. Going from 64 bytes to 56 would save nothing, because the class below 64 is 48. Look up the slot before and after, and leave the readable order if they are the same. The constant in the code makes the compiler complain when someone adds a field that does not fit any more.</Lang>
+<Lang only="python">You give up adding attributes at run time, and code that reads `__dict__` stops working on these objects.</Lang>
+<Lang only="typescript">The price is a struct packed by hand. Hide the bits behind methods, as here, or leave them out.</Lang>
+<Lang only="rust">The `const` assertion fails the build when someone adds a field that does not fit any more.</Lang>
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`48 - unsafe.Sizeof(Session{})` is a constant of type `uintptr`. If the size is larger than 48, the result would be negative. A constant that does not fit its type is a compile error.</Lang>
+<Lang only="python">CPython's allocator handles requests of up to 512 bytes. Larger ones go to the system's `malloc`.</Lang>
+<Lang only="typescript">A small integer in Node.js has 32 bits with its sign. Unix seconds fit until 2038.</Lang>
+<Lang only="rust">The `Option` around the `Arc` costs nothing. An `Arc` is never null, so the compiler uses that value for `None`.</Lang>
+</Depth>
+
+## [walk] The way to a slot
+
+One `new`, then the moments when the short way is not enough.
+
+<Depth level={3}>
+<Lang only="go">Two cases take another way. Objects of less than 16 bytes without pointers go through the <Term id="go-tiny-block">tiny allocator</Term>, which packs several into one 16-byte slot. Objects above about 32 KB skip the caches and get pages of their own, rounded up to 8 KiB. Since Go 1.22, an object over 512 bytes that contains pointers has an 8-byte header in its slot. It tells the garbage collector where the pointers are. Smaller objects do without, since their span keeps that information.</Lang>
+<Lang only="python">Integers and strings are separate objects with blocks of their own. The sizes here cover the session object alone.</Lang>
+<Lang only="typescript">Because survivors are moved, V8's young space has no gaps to manage. That makes allocating a pointer increment.</Lang>
+<Lang only="rust">glibc, jemalloc and mimalloc all have some cache per thread. How they round differs, so measure with the allocator you ship.</Lang>
+</Depth>
+
+## [again] The next field is free
+
+Support also wants to count failed attempts. One more byte goes in with the other small ones.
+
+<Lang only="go">There were 3 bytes of padding left at the end, and the slot stays the same.</Lang>
+<Lang only="python">In Python it is one more reference, so the object grows to 104 bytes. The block has 112, so the next field after that is free.</Lang>
+<Lang only="typescript">Another flag is one more bit in the same number.</Lang>
+<Lang only="rust">The compiler puts it into the padding, and the assertion still holds.</Lang>
+
+<Depth level={2}>
+Before you spend time on a layout, take a heap profile and find the type that fills the heap. For most types in a program, the order that reads best is the right one.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">The allocator gets faster over time without your help. Go 1.27, for example, uses special routines for some sizes below 80 bytes. The classes are an implementation detail too, so a test that checks for a size should say why.</Lang>
+<Lang only="python">Object layouts change between Python versions. Measure again after an upgrade.</Lang>
+<Lang only="typescript">Object layouts change between V8 versions. Measure again after an upgrade.</Lang>
+<Lang only="rust">The order that rustc chooses is not promised. Only the size check in your code is.</Lang>
+</Depth>
+
+## [play] Get the bool for free
+
+Add the field, look at the slot, and move fields until the sessions take less than before. The table keeps your versions side by side.
+
+## [lens] Who rounds, and by how much
+
+Go and CPython round small objects to classes of their own. Rust leaves it to the system's allocator. V8 places young objects without rounding, and moves them later. In all four, the size of a type matters only when there are very many of it.
+
+<Depth level={2}>
+The better lever is often fewer objects. A slice of structs in Go or a `Vec` in Rust is one block for all elements. So is a typed array in JavaScript, or an `array` in Python.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-allocator" />
+
+### Slots for common sizes, Go 1.25
+
+| Size of the object | Slot |
+|---|---|
+| 33 to 48 bytes | 48 |
+| 49 to 64 | 64 |
+| 65 to 80 | 80 |
+| 81 to 96 | 96 |
+| 97 to 112 | 112 |
+| 257 to 288 | 288 |
+| 1,024, without pointers | 1,024 |
+| 1,024, with a pointer | 1,152 |
+| Over 32 KiB | Whole pages of 8 KiB |
