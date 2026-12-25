@@ -1,0 +1,667 @@
+---
+title: "The agent loop, its limits and approval"
+track: ai-engineering
+group: Agents
+order: 16
+summary: An agent is a loop with tools. Limits, clear errors, safe repeats and approval in the right places keep it safe to run.
+intent: The agent always stops, a repeated step does no harm, and a person is asked only where it matters.
+changeRequest: The payment service was slow last night. The agent refunded one customer again and again until the morning. That must not happen again.
+languages: [go, python, typescript, rust]
+glossary: [ai-agent-loop, ai-agent, ai-human-approval, ai-tool-call, idempotency-key, step-budget]
+
+prerequisites: [ai-engineering/workflow-or-agent, distributed-systems/reliable-links-and-idempotency]
+skills: [ai-agents, resilience]
+depths: [overview, engineer, deep]
+
+playground:
+  model: ai-engineering-agent-loop-and-stopping
+  scenarios:
+    - try: "Predict, then run the night with a limit of 15 steps."
+      notice: "15 refunds. The limit ended the loop and did not make the steps safe."
+    - try: "Add the key for each action."
+      notice: "The agent still tries 15 times, and the customer is paid once."
+    - try: "Switch on the helpful error."
+      notice: "Three steps, one refund. The model is told what may have happened and how to find out."
+    - try: "Tick every kind of action for approval, then only the costly and final ones."
+      notice: "60 questions a day are more than anybody reads. Seven get read."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: clients
+      kind: client
+      before: { x: 12, y: 104, w: 110, h: 56, title: Task, sub: refund order 5120 }
+      after:  { x: 12, y: 104, w: 110, h: 56, title: Task, sub: refund order 5120 }
+    - id: context
+      kind: context
+      before: { x: 200, y: 14, w: 348, h: 242, title: Endless loop, sub: until the model is done }
+      after:  { x: 200, y: 104, w: 120, h: 56, title: Loop, sub: model picks a step }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 14, w: 120, h: 50, title: "" }
+      after:  { x: 200, y: 14, w: 120, h: 50, title: Limits, sub: steps and tokens }
+    - id: person
+      kind: concrete
+      appears: after
+      before: { x: 200, y: 204, w: 120, h: 50, title: "" }
+      after:  { x: 200, y: 204, w: 120, h: 50, title: Person, sub: for final steps }
+    - id: tools
+      kind: concrete
+      before: { x: 270, y: 80, w: 210, h: 50, title: Tools, sub: each call runs again }
+      after:  { x: 418, y: 104, w: 130, h: 56, title: Tools, sub: one key per action }
+    - id: errors
+      kind: concrete
+      before: { x: 270, y: 170, w: 210, h: 50, title: Error 504, sub: so it tries again }
+      after:  { x: 418, y: 14, w: 130, h: 50, title: Error text, sub: says what to do }
+    - id: stop
+      kind: concrete
+      appears: change
+      before: { x: 418, y: 204, w: 130, h: 50, title: Stopped, sub: paid once }
+      after:  { x: 418, y: 204, w: 130, h: 50, title: Stopped, sub: paid once }
+  edges:
+    - { from: clients, to: context, label: task }
+    - { from: strategy, to: context }
+    - { from: context, to: tools, label: call }
+    - { from: tools, to: errors }
+    - { from: context, to: person }
+    - { from: tools, to: stop }
+
+code:
+  go:
+    before:
+      file: agent.go
+      source: |
+        // agent.go
+        func run(ctx context.Context, m ToolModel, tools Tools, task string) (string, error) {
+            history := []Message{{"user", task}}
+            for { // until the model has an answer
+                turn, err := m.Next(ctx, history)
+                if err != nil {
+                    return "", err
+                }
+                if len(turn.Calls) == 0 {
+                    return turn.Text, nil
+                }
+                history = append(history, turn.Message())
+                for _, call := range turn.Calls {
+                    history = append(history, result(call, tools.Run(ctx, call)))
+                }
+            }
+        }
+      roles: { clients: [2, 2], context: [4, 5], tools: [13, 14], errors: [14, 14] }
+      change:
+        - { line: 4, replace: '    for range 100 { // it has to end at some point' }
+    after:
+      file: agent.go
+      source: |
+        // agent.go
+        var ErrStopped = errors.New("agent stopped at a limit")
+
+        type Agent struct {
+            Model     ToolModel
+            Run       func(ctx context.Context, call Call, key string) (string, error)
+            Final     func(call Call) bool // costly, or cannot be undone
+            Approve   func(ctx context.Context, call Call) bool
+            MaxSteps  int
+            MaxTokens int
+        }
+
+        func (a Agent) Do(ctx context.Context, runID, task string) (string, error) {
+            history := []Message{{"user", task}}
+            failed := map[string]int{}
+            tokens := 0
+            for range a.MaxSteps {
+                turn, err := a.Model.Next(ctx, history)
+                if err != nil {
+                    return "", err
+                }
+                if len(turn.Calls) == 0 {
+                    return turn.Text, nil
+                }
+                if tokens += turn.Tokens; tokens > a.MaxTokens {
+                    return "", ErrStopped
+                }
+                history = append(history, turn.Message())
+                for _, call := range turn.Calls {
+                    history = append(history, result(call, a.act(ctx, runID, call, failed)))
+                }
+            }
+            return "", ErrStopped
+        }
+
+        // act runs one call and returns text that helps the model with its next step.
+        func (a Agent) act(ctx context.Context, runID string, call Call, failed map[string]int) string {
+            key := runID + "/" + call.Name + "/" + call.Args // the same action gets the same key
+            if failed[key] >= 2 {
+                return "This failed twice. Do not call it again. Tell the user that a person will look at it."
+            }
+            if a.Final(call) && !a.Approve(ctx, call) {
+                return "A person said no. Do not try it in another way."
+            }
+            text, err := a.Run(ctx, call, key)
+            if err != nil {
+                failed[key]++
+                return "No answer. It may have happened. Check the status before you try again."
+            }
+            return text
+        }
+      roles: { clients: [13, 13], context: [17, 18], strategy: [25, 26], person: [42, 43], tools: [45, 45], errors: [19, 48], stop: [39, 40], key: [38, 38] }
+    again:
+      file: agent_test.go
+      source: |
+        // agent_test.go: the service pays, then its answer is lost, and the model never gives up
+        func TestSlowPaymentPaysOnce(t *testing.T) {
+            paid := map[string]bool{}
+            calls := 0
+            a := Agent{
+                Model: stubborn{Call{Name: "refund", Args: `{"order_id":"ORD-5120"}`}},
+                Run: func(_ context.Context, _ Call, key string) (string, error) {
+                    calls++
+                    paid[key] = true // the service pays once for each key
+                    return "", context.DeadlineExceeded
+                },
+                Final:     func(Call) bool { return false },
+                MaxSteps:  15,
+                MaxTokens: 50_000,
+            }
+            _, err := a.Do(t.Context(), "run-7", "Refund order 5120")
+            if !errors.Is(err, ErrStopped) || len(paid) != 1 || calls != 2 {
+                t.Errorf("%v, paid %d times in %d calls", err, len(paid), calls)
+            }
+        }
+    cost:
+      before: { text: no end · paid again and again, value: 0.95 }
+      after: { text: "2 tries · paid once", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Context does time
+      note: 'Go already has the limit for time: put `context.WithTimeout` around the whole run, and every call that takes the context ends with it. Steps and tokens you count yourself. Arguments compared as text can differ in spaces, so bring JSON into one form before you build the key.'
+      seenIn: '`context.WithTimeout`. `for range n` over an integer. `json.Compact`.'
+
+  python:
+    before:
+      file: agent.py
+      source: |
+        # agent.py
+        def run(model: ToolModel, tools: Tools, task: str) -> str:
+            history = [Message("user", task)]
+            while True:  # until the model has an answer
+                turn = model.next(history)
+                if not turn.calls:
+                    return turn.text
+                history.append(turn.message())
+                for call in turn.calls:
+                    history.append(result(call, tools.run(call)))
+      roles: { clients: [2, 2], context: [4, 5], tools: [9, 10], errors: [10, 10] }
+      change:
+        - { line: 4, replace: '    for _ in range(100):  # it has to end at some point' }
+    after:
+      file: agent.py
+      source: |
+        # agent.py
+        class Stopped(Exception):
+            """The agent reached a limit."""
+
+
+        @dataclass
+        class Agent:
+            model: ToolModel
+            run: Callable[[Call, str], str]
+            final: Callable[[Call], bool]  # costly, or cannot be undone
+            approve: Callable[[Call], bool]
+            max_steps: int = 15
+            max_tokens: int = 50_000
+
+            def do(self, run_id: str, task: str) -> str:
+                history = [Message("user", task)]
+                failed: Counter[str] = Counter()
+                tokens = 0
+                for _ in range(self.max_steps):
+                    turn = self.model.next(history)
+                    if not turn.calls:
+                        return turn.text
+                    tokens += turn.tokens
+                    if tokens > self.max_tokens:
+                        raise Stopped("tokens")
+                    history.append(turn.message())
+                    for call in turn.calls:
+                        history.append(result(call, self.act(run_id, call, failed)))
+                raise Stopped("steps")
+
+            def act(self, run_id: str, call: Call, failed: Counter[str]) -> str:
+                """Runs one call and returns text that helps the model with its next step."""
+                key = f"{run_id}/{call.name}/{call.args}"  # the same action gets the same key
+                if failed[key] >= 2:
+                    return "This failed twice. Do not call it again. Tell the user that a person will look at it."
+                if self.final(call) and not self.approve(call):
+                    return "A person said no. Do not try it in another way."
+                try:
+                    return self.run(call, key)
+                except TimeoutError:
+                    failed[key] += 1
+                    return "No answer. It may have happened. Check the status before you try again."
+      roles: { clients: [15, 15], context: [19, 20], strategy: [23, 29], person: [36, 37], tools: [39, 39], errors: [40, 42], stop: [34, 35], key: [33, 33] }
+    again:
+      file: test_agent.py
+      source: |
+        # test_agent.py: the service pays, then its answer is lost, and the model never gives up
+        def test_slow_payment_pays_once():
+            keys = []
+
+            def pays_then_times_out(call: Call, key: str) -> str:
+                keys.append(key)  # the service pays once for each key
+                raise TimeoutError
+
+            call = Call("1", "refund", '{"order_id":"ORD-5120"}')
+            agent = Agent(Stubborn(call), pays_then_times_out, final=lambda c: False, approve=lambda c: True)
+            try:
+                agent.do("run-7", "Refund order 5120")
+                assert False, "should have stopped"
+            except Stopped:
+                assert len(keys) == 2 and len(set(keys)) == 1
+    cost:
+      before: { text: no end · paid again and again, value: 0.95 }
+      after: { text: "2 tries · paid once", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Count everything
+      note: 'Catch only the errors you expect. A bare `except` would also hide your own mistakes and feed them to the model as if they were results. In `asyncio`, `asyncio.timeout(600)` around the run adds the limit for time.'
+      seenIn: '`asyncio.timeout`. `collections.Counter`.'
+
+  typescript:
+    before:
+      file: agent.ts
+      source: |
+        // agent.ts
+        export async function run(model: ToolModel, tools: Tools, task: string): Promise<string> {
+          const history: Entry[] = [{ role: "user", text: task }];
+          while (true) { // until the model has an answer
+            const turn = await model.next(history);
+            if (turn.calls.length === 0) return turn.text;
+            history.push(turn);
+            for (const call of turn.calls) {
+              history.push(resultOf(call, await tools.run(call)));
+            }
+          }
+        }
+      roles: { clients: [2, 2], context: [4, 5], tools: [8, 9], errors: [9, 9] }
+      change:
+        - { line: 4, replace: '  for (let i = 0; i < 100; i++) { // it has to end at some point' }
+    after:
+      file: agent.ts
+      source: |
+        // agent.ts
+        export class Stopped extends Error {}
+
+        export interface Agent {
+          model: ToolModel;
+          run(call: Call, key: string): Promise<string>;
+          final(call: Call): boolean; // costly, or cannot be undone
+          approve(call: Call): Promise<boolean>;
+          maxSteps: number;
+          maxTokens: number;
+        }
+
+        export async function runAgent(a: Agent, runId: string, task: string): Promise<string> {
+          const history: Entry[] = [{ role: "user", text: task }];
+          const failed = new Map<string, number>();
+          let tokens = 0;
+          for (let i = 0; i < a.maxSteps; i++) {
+            const turn = await a.model.next(history);
+            if (turn.calls.length === 0) return turn.text;
+            tokens += turn.tokens;
+            if (tokens > a.maxTokens) throw new Stopped("tokens");
+            history.push(turn);
+            for (const call of turn.calls) {
+              history.push(resultOf(call, await act(a, runId, call, failed)));
+            }
+          }
+          throw new Stopped("steps");
+        }
+
+        /** Runs one call and returns text that helps the model with its next step. */
+        async function act(a: Agent, runId: string, call: Call, failed: Map<string, number>): Promise<string> {
+          const key = `${runId}/${call.name}/${call.args}`; // the same action gets the same key
+          const failures = failed.get(key) ?? 0;
+          if (failures >= 2) {
+            return "This failed twice. Do not call it again. Tell the user that a person will look at it.";
+          }
+          if (a.final(call) && !(await a.approve(call))) {
+            return "A person said no. Do not try it in another way.";
+          }
+          try {
+            return await a.run(call, key);
+          } catch {
+            failed.set(key, failures + 1);
+            return "No answer. It may have happened. Check the status before you try again.";
+          }
+        }
+      roles: { clients: [13, 13], context: [17, 18], strategy: [20, 27], person: [37, 38], tools: [41, 41], errors: [42, 44], stop: [34, 35], key: [32, 32] }
+    again:
+      file: agent.test.ts
+      source: |
+        // agent.test.ts: the service pays, then its answer is lost, and the model never gives up
+        test("a slow payment pays once", async () => {
+          const keys: string[] = [];
+          const agent: Agent = {
+            model: stubborn({ id: "1", name: "refund", args: '{"order_id":"ORD-5120"}' }),
+            run: async (_, key) => {
+              keys.push(key); // the service pays once for each key
+              throw new Error("timeout");
+            },
+            final: () => false,
+            approve: async () => true,
+            maxSteps: 15,
+            maxTokens: 50_000,
+          };
+          await assert.rejects(runAgent(agent, "run-7", "Refund order 5120"), Stopped);
+          assert.equal(keys.length, 2);
+          assert.equal(new Set(keys).size, 1);
+        });
+    cost:
+      before: { text: no end · paid again and again, value: 0.95 }
+      after: { text: "2 tries · paid once", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Count everything
+      note: 'Pass one `AbortSignal` with a time limit to every call in the run, for example `AbortSignal.timeout(600_000)`. Then steps, tokens and time each have an end. An approval can take hours, so store the history and go on later. Do not keep a promise waiting in memory.'
+      seenIn: '`AbortSignal.timeout`. `Promise.all` when calls in one turn do not depend on each other.'
+
+  rust:
+    before:
+      file: agent.rs
+      source: |
+        // agent.rs
+        pub fn run(model: &impl ToolModel, tools: &impl Tools, task: &str) -> Result<String, Error> {
+            let mut history = vec![Message::new("user", task)];
+            loop { // until the model has an answer
+                let turn = model.next(&history)?;
+                if turn.calls.is_empty() {
+                    return Ok(turn.text);
+                }
+                history.push(turn.message());
+                for call in &turn.calls {
+                    history.push(result(call, tools.run(call)));
+                }
+            }
+        }
+      roles: { clients: [2, 2], context: [4, 5], tools: [10, 11], errors: [11, 11] }
+      change:
+        - { line: 4, replace: '    for _ in 0..100 { // it has to end at some point' }
+    after:
+      file: agent.rs
+      source: |
+        // agent.rs
+        pub trait Tools {
+            fn run(&self, call: &Call, key: &str) -> Result<String, Error>;
+            fn is_final(&self, call: &Call) -> bool; // costly, or cannot be undone
+            fn approve(&self, call: &Call) -> bool;
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub enum Outcome { Answer(String), OutOfSteps, OutOfTokens }
+
+        pub struct Limits { pub steps: usize, pub tokens: u64 }
+
+        pub fn run(model: &impl ToolModel, tools: &impl Tools, limits: &Limits, run_id: &str, task: &str) -> Result<Outcome, Error> {
+            let mut history = vec![Message::new("user", task)];
+            let mut failed: HashMap<String, u32> = HashMap::new();
+            let mut tokens = 0;
+            for _ in 0..limits.steps {
+                let turn = model.next(&history)?;
+                if turn.calls.is_empty() {
+                    return Ok(Outcome::Answer(turn.text));
+                }
+                tokens += turn.tokens;
+                if tokens > limits.tokens {
+                    return Ok(Outcome::OutOfTokens);
+                }
+                history.push(turn.message());
+                for call in &turn.calls {
+                    history.push(result(call, act(tools, run_id, call, &mut failed)));
+                }
+            }
+            Ok(Outcome::OutOfSteps)
+        }
+
+        /// Runs one call and returns text that helps the model with its next step.
+        fn act(tools: &impl Tools, run_id: &str, call: &Call, failed: &mut HashMap<String, u32>) -> String {
+            let key = format!("{run_id}/{}/{}", call.name, call.args); // the same action gets the same key
+            if failed.get(&key).is_some_and(|n| *n >= 2) {
+                return "This failed twice. Do not call it again. Tell the user that a person will look at it.".into();
+            }
+            if tools.is_final(call) && !tools.approve(call) {
+                return "A person said no. Do not try it in another way.".into();
+            }
+            tools.run(call, &key).unwrap_or_else(|_| {
+                *failed.entry(key).or_default() += 1;
+                "No answer. It may have happened. Check the status before you try again.".into()
+            })
+        }
+      roles: { clients: [13, 13], context: [17, 18], strategy: [22, 31], person: [40, 41], tools: [43, 43], errors: [43, 45], stop: [37, 38], key: [36, 36] }
+    again:
+      file: tests/agent.rs
+      source: |
+        // the service pays, then its answer is lost, and the model never gives up
+        struct Slow(RefCell<Vec<String>>);
+        impl Tools for Slow {
+            fn run(&self, _: &Call, key: &str) -> Result<String, Error> {
+                self.0.borrow_mut().push(key.to_string()); // the service pays once for each key
+                Err(Error("timeout".into()))
+            }
+            fn is_final(&self, _: &Call) -> bool { false }
+            fn approve(&self, _: &Call) -> bool { true }
+        }
+
+        #[test]
+        fn slow_payment_pays_once() {
+            let call = Call { id: "1".into(), name: "refund".into(), args: r#"{"order_id":"ORD-5120"}"#.into() };
+            let tools = Slow(RefCell::default());
+            let limits = Limits { steps: 15, tokens: 50_000 };
+            let end = run(&Stubborn(call), &tools, &limits, "run-7", "Refund order 5120").unwrap();
+            let keys = tools.0.borrow();
+            assert_eq!(end, Outcome::OutOfSteps);
+            assert!(keys.len() == 2 && keys[0] == keys[1]);
+        }
+    cost:
+      before: { text: no end · paid again and again, value: 0.95 }
+      after: { text: "2 tries · paid once", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Name each ending
+      note: 'An `enum` for the outcome makes the caller deal with "out of steps" as well as with an answer. Reaching a limit is an expected result here, so it is no `Err`. With tokio, put `tokio::time::timeout` around the run for the limit in time.'
+      seenIn: '`tokio::time::timeout`. `HashMap::entry`.'
+
+walk:
+  - text: The model reads the task and asks for a refund. That is one turn of the loop. The loop counts it, with its tokens, before anything else.
+    nodes: [clients, context, strategy]
+    edges: [clients>context, strategy>context]
+    role: context
+  - text: The call gets a key made of the run, the tool and the arguments. If the model asks for the same thing again, the key is the same.
+    nodes: [context]
+    edges: []
+    role: key
+  - text: A large refund is final, so a person is asked first. A small one or a lookup goes straight on.
+    nodes: [context, person]
+    edges: [context>person]
+    role: person
+  - text: The service pays and the answer gets lost. The text for the model says that it may have happened, and what to do now.
+    nodes: [tools, errors]
+    edges: [context>tools, tools>errors]
+    role: errors
+  - text: The model tries once more. The service knows the key and does not pay again. After the second failure this action is closed, and a person looks at it.
+    nodes: [tools, stop]
+    edges: [tools>stop]
+    role: stop
+
+checks:
+  overview:
+    question: What is an agent, seen from the program that runs it?
+    options:
+      - text: A loop that asks the model for a step, runs it, and shows the model the result, until it is done or a limit is reached.
+        correct: true
+        why: Right. The loop is a few lines. The limits and the checks inside it are your work.
+      - text: A model that runs on its own on a server.
+        why: The model only answers calls. The program around it keeps things going.
+      - text: A special kind of model.
+        why: Any model that can ask for tools will do. What makes it an agent is the loop.
+  engineer:
+    question: An agent has a limit of 15 steps. The refund service pays, but its answer does not arrive. What can happen without a key?
+    options:
+      - text: Up to 15 refunds. Each try pays again.
+        correct: true
+        why: Right. A limit caps the damage. A key that is the same for the same action removes it.
+      - text: One refund, because the limit stops the rest.
+        why: The limit stops the loop after 15 steps. Until then each step can pay.
+      - text: No refund, because there was an error.
+        why: The error came after the payment. A missing answer does not mean that nothing happened.
+  deep:
+    question: A team asks for approval before each of 60 actions a day, and still a wrong payment went through. What is the best change?
+    options:
+      - text: Ask only for costly or final actions, and show what exactly will happen.
+        correct: true
+        why: Right. People stop reading when almost every question is harmless. Few questions with clear details are read.
+      - text: Ask twice for each action.
+        why: 120 questions are read even less than 60.
+      - text: Let a second agent approve.
+        why: It can help to filter, but it can be wrong in the same way, and nobody is responsible for the payment.
+
+reference:
+  roles:
+    - role: Loop
+      example: "for range a.MaxSteps"
+      job: Asks, acts and shows the result, again and again.
+    - role: Limits
+      example: "15 steps, 50,000 tokens"
+      job: End the run, whatever the model wants.
+    - role: Key
+      example: "run-7/refund/ORD-5120"
+      job: Makes the second try of the same action harmless.
+    - role: Error text
+      example: "It may have happened. Check the status."
+      job: Tells the model how to go on.
+    - role: Approval
+      example: refunds above 50 euros
+      job: Puts a person in front of costly and final actions.
+  useWhen:
+    - You run any loop in which a model chooses the actions.
+    - A tool has effects outside, such as money, messages or deleted data.
+  avoidWhen:
+    - The steps are known. A fixed flow needs no limits on its freedom, because it has none.
+    - The agent only reads. Then a limit on steps and tokens is enough, without approval and keys.
+  tradeoffs:
+    - A low limit cuts off long tasks that were going well. Store the history, so that a person can let it continue.
+    - A key per action also blocks a second refund that was really wanted in the same run. Put a reason or a number into the arguments when that can happen.
+    - Each approval costs waiting time and attention. Spend them where a mistake is expensive.
+    - Undo is often better than approval. A draft, a trash folder or a delay of ten minutes lets the agent work and people repair.
+  lookalikes:
+    - name: Retry loop
+      how: Repeats the same call. The agent loop asks for a new decision each time, and that decision may be the same call.
+    - name: Circuit breaker
+      how: Stops calls to a sick service for everybody. The failure count here works within one run.
+    - name: Job queue
+      how: Also needs limits and keys, for the same reason. A step may be done more than once.
+---
+
+## [concept] A small loop with sharp edges
+
+**The <Term id="ai-agent-loop">agent loop</Term> asks the model for a next step, runs it, shows the result, and asks again. Writing it takes ten lines. Making it safe means answering three questions: when does it stop, what if a step runs twice, and who may say no?**
+
+The model cannot answer them. It does not feel time passing and it does not see the bill. It wants to finish the task, and "try again" looks like a good next step.
+
+<Depth level={2}>
+Set limits for steps, tokens and time. Give each action a <Term id="idempotency-key">key</Term>, so that doing it again has no effect. Put <Term id="ai-human-approval">approval</Term> in front of actions that are costly or final, and nowhere else.
+</Depth>
+
+<Depth level={3}>
+The model has no memory between turns. The whole history goes back in with each step, so a run of `n` steps sends the early text `n` times. A long run is expensive for that reason alone, and the [context budget](/ai-engineering/context-budget/) applies to it, too.
+</Depth>
+
+## [problem] Until the model is done
+
+A support team lets an agent handle refunds. The loop runs until the model gives an answer without asking for a tool. In all tests it stopped after four or five steps.
+
+<Depth level={2}>
+The tests used services that answer. "The model is done" was the only way to end, and in the tests it always came.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the payment service was slow last night. The agent refunded one customer again and again until the morning. That must not happen again.
+
+The marked line gives the loop an end after 100 steps. That is better than none, and the customer could still be paid 100 times. The service paid each time. Only its answer came too late, and the agent read that as a failure.
+
+<Depth level={2}>
+A missing answer has two meanings: it did not happen, or it happened and nobody told us. This is the [problem of every message over a network](/distributed-systems/reliable-links-and-idempotency/). An agent makes it worse, because it never gets tired of trying.
+</Depth>
+
+## [morph] Limits, a key, better errors and a person
+
+Drag the slider. The loop counts steps and tokens. Each action gets a key. An error becomes a sentence with advice. A final action waits for a person.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The rules sit in code, around the model. You can also write them into the prompt, and it helps the model to plan. But the loop must be safe with a model that ignores every word.
+</Depth>
+
+<Depth level={3}>
+The key must be built by the program. If the model were to invent one, it might invent a new one for each try, and the protection would be gone. The key also has to reach the service that pays, because only that service can say "I have done this already".
+</Depth>
+
+## [walk] Follow the refund that got no answer
+
+The payment service pays and then takes too long to answer. Step through it with the numbered buttons.
+
+<Depth level={3}>
+What if the program itself crashes in the middle? Store the history after each step. After a restart, the run goes on with the same run id, so the keys are the same and a finished payment is not repeated. This is how engines for durable workflows work.
+</Depth>
+
+## [again] The next slow night
+
+The service is slow again. The agent tries twice, gets told to stop, and tells the customer that a person will look at it. In the morning there is one refund and one note. The test uses a model that wants the same refund for ever, because that is the worst one you can get.
+
+<Depth level={2}>
+Look at the runs that reached a limit. Each one is a case for the [evaluation set](/ai-engineering/first-eval-set/). Often a tool gave an unhelpful answer, and one better sentence repairs many runs.
+</Depth>
+
+<Depth level={3}>
+Never pass text from a model straight to a shell or a database. A tool that runs any command cannot be checked for "costly or final", because anything may be. Offer narrow tools with checked arguments, and run code only in a closed environment without access to your secrets.
+</Depth>
+
+## [play] Survive the night
+
+Run the night with the slow payment service and add protections one at a time. Then decide which of 60 actions a person should approve.
+
+## [lens] How each language does it
+
+A loop, a counter and a map are enough. The languages differ in how they end a run by time and how they name the ending.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+`Turn.Message()` and `result(call, text)` build the two messages that go into the history: what the model asked for, and what came of it. Every provider has a form for them.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="ai-engineering-agent-loop-and-stopping" />
+
+### Where to put a person
+
+| Action | Approval? |
+|---|---|
+| Look something up | No |
+| Write a draft | No, somebody reads it anyway |
+| Change something that can be undone | No, but keep a record |
+| Send a message to a customer | At first yes, later for new kinds only |
+| Pay more than a set amount | Yes, with amount and receiver on the screen |
+| Delete for good, or change rights | Yes, or do not offer the tool |
