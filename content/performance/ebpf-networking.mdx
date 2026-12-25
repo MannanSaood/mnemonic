@@ -1,0 +1,645 @@
+---
+title: "eBPF for packets: XDP and TC"
+track: performance
+group: eBPF
+order: 28
+summary: What an unwanted packet costs depends on how far it gets. XDP can drop it in the network driver, before the kernel builds anything around it. One map lookup there replaces thousands of firewall rules. The price is that the program knows only the bytes of the packet.
+intent: Drop, pass or redirect packets at the earliest place that knows enough, and pick between XDP and tc.
+changeRequest: The flood now comes from 5,000 networks. Block all of them.
+languages: [go, python, typescript, rust]
+glossary: [xdp, tc-hook, lpm-trie, sk-buff, packet-bounds-check, ebpf-map]
+
+prerequisites: [performance/ebpf-hooks, networking/packet-path-on-a-host]
+skills: [ebpf, networking]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-ebpf-networking
+  scenarios:
+    - try: "Predict, then block 5,000 networks with one firewall rule each."
+      notice: "The host answers 3% of its customers. With 10 rules it answered all of them. Each packet now walks through 5,000 rules."
+    - try: "Keep the 5,000 networks and drop in XDP."
+      notice: "The flood takes 0.4 cores, and the length of the list no longer matters."
+    - try: "Make the flood four times as large, and compare the firewall set with XDP."
+      notice: "The set is one lookup too. It comes after the kernel has built its packet structure, so it runs out of CPU, and XDP does not."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 100, h: 52, title: Flood, sub: "2 M packets/s" }
+      after:  { x: 12, y: 109, w: 100, h: 52, title: Flood, sub: "2 M packets/s" }
+    - id: context
+      kind: context
+      before: { x: 146, y: 18, w: 262, h: 234, title: Kernel, sub: "works on each packet" }
+      after:  { x: 322, y: 109, w: 104, h: 52, title: Stack, sub: "good packets" }
+    - id: build
+      kind: concrete
+      before: { x: 166, y: 66, w: 222, h: 44, title: "build sk_buff", sub: "for each packet" }
+      after:  { x: 322, y: 200, w: 104, h: 52, title: "sk_buff", sub: "good ones only" }
+    - id: rules
+      kind: concrete
+      before: { x: 166, y: 124, w: 222, h: 44, title: "10 firewall rules", sub: "one by one" }
+      after:  { x: 12, y: 200, w: 100, h: 52, title: "Rules", sub: "gone" }
+    - id: more
+      kind: concrete
+      appears: change
+      before: { x: 166, y: 182, w: 222, h: 44, title: "4,990 more rules", sub: "one by one" }
+      after:  { x: 162, y: 200, w: 110, h: 52, title: "5,000 rules", sub: "not needed" }
+    - id: xdp
+      kind: strategy
+      appears: after
+      before: { x: 162, y: 109, w: 110, h: 52, title: "" }
+      after:  { x: 162, y: 109, w: 110, h: 52, title: XDP, sub: "drop or pass" }
+    - id: list
+      kind: concrete
+      appears: after
+      before: { x: 162, y: 18, w: 110, h: 52, title: "" }
+      after:  { x: 162, y: 18, w: 110, h: 52, title: "Map", sub: "5,000 networks" }
+    - id: service
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: Checkout, sub: "starved" }
+      after:  { x: 448, y: 109, w: 100, h: 52, title: Checkout, sub: "all answered" }
+  edges:
+    - { from: client, to: xdp }
+    - { from: list, to: xdp }
+    - { from: xdp, to: context }
+    - { from: context, to: service }
+
+code:
+  go:
+    before:
+      file: block.go
+      source: |
+        // block.go: keeps unwanted networks away from the checkout host. Needs root, Linux only.
+        func Block(networks []netip.Prefix) error {
+            for _, n := range networks {
+                // One rule for each network. The kernel tries them one after another.
+                cmd := exec.Command("iptables", "-A", "INPUT", "-s", n.String(), "-j", "DROP")
+                if out, err := cmd.CombinedOutput(); err != nil {
+                    return fmt.Errorf("block %s: %w: %s", n, err, out)
+                }
+            }
+            return nil
+        }
+
+        func Protect() error {
+            networks, err := readList("blocked.txt") // 10 networks
+            if err != nil {
+                return err
+            }
+            return Block(networks)
+        }
+      roles: { context: [2, 11], rules: [3, 9], client: [13, 19], service: [13, 19], build: [13, 19] }
+      change:
+        - { line: 14, replace: "    networks, err := readList(\"attack-feed.txt\") // 5,000 networks" }
+    after:
+      file: block.go
+      source: |
+        // block.go: keeps unwanted networks away from the checkout host. Needs root, Linux only.
+        //go:generate go tool bpf2go -tags linux bpf block.bpf.c
+
+        // key is what the map compares: the first Bits bits of Addr.
+        type key struct {
+            Bits uint32
+            Addr [4]byte
+        }
+
+        type Blocker struct {
+            objs bpfObjects
+            hook link.Link
+        }
+
+        // Attach puts the program into the driver of one network interface.
+        func Attach(device string) (*Blocker, error) {
+            iface, err := net.InterfaceByName(device)
+            if err != nil {
+                return nil, err
+            }
+            b := &Blocker{}
+            if err := loadBpfObjects(&b.objs, nil); err != nil {
+                return nil, fmt.Errorf("load: %w", err)
+            }
+            b.hook, err = link.AttachXDP(link.XDPOptions{Program: b.objs.Block, Interface: iface.Index})
+            if err != nil {
+                b.objs.Close()
+                return nil, fmt.Errorf("attach to %s: %w", device, err)
+            }
+            return b, nil
+        }
+
+        // Block adds IPv4 networks to the list. The program sees each of them at once.
+        func (b *Blocker) Block(networks []netip.Prefix) error {
+            for _, n := range networks {
+                k := key{Bits: uint32(n.Bits()), Addr: n.Masked().Addr().As4()}
+                if err := b.objs.Blocked.Put(k, uint32(1)); err != nil {
+                    return fmt.Errorf("block %s: %w", n, err)
+                }
+            }
+            return nil
+        }
+      roles: { xdp: [16, 31], client: [25, 25], context: [30, 30], build: [30, 30], service: [30, 30], list: [34, 42] }
+    again:
+      file: block_test.go
+      source: |
+        // block_test.go: needs root on Linux. Run feeds packets to the program, no network needed.
+        func TestDropsBlockedNetworks(t *testing.T) {
+            b, err := Attach("lo")
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer b.objs.Close()
+            defer b.hook.Close()
+
+            networks := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}
+            for i := range 4_999 {
+                networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{100, byte(i >> 8), byte(i), 0}), 24))
+            }
+            if err := b.Block(networks); err != nil {
+                t.Fatal(err)
+            }
+
+            for from, want := range map[string]uint32{"203.0.113.7": 1 /* XDP_DROP */, "198.51.100.7": 2 /* XDP_PASS */} {
+                packet := make([]byte, 60)
+                packet[12], packet[14] = 0x08, 0x45 // IPv4
+                copy(packet[26:], netip.MustParseAddr(from).AsSlice())
+                got, err := b.objs.Block.Run(&ebpf.RunOptions{Data: packet})
+                if err != nil || got != want {
+                    t.Errorf("%s: verdict %d (%v), want %d", from, got, err, want)
+                }
+            }
+        }
+    cost:
+      before: { text: "3 of 100 customers answered", value: 0.95 }
+      after: { text: "all answered · 0.4 cores for the flood", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Control side
+      note: 'A typical split is C for the packets and Go for everything around them: reading the list, updating the map, exporting counters. The program and the map stay while the Go process holds them, or while they are pinned.'
+      seenIn: '`cilium/ebpf`: `link.AttachXDP`, `link.AttachTCX`. Cilium is written this way.'
+
+  python:
+    before:
+      file: block.py
+      source: |
+        # block.py: keeps unwanted networks away from the checkout host. Needs root, Linux only.
+        def block(networks: Iterable[IPv4Network]) -> None:
+            for n in networks:
+                # One rule for each network. The kernel tries them one after another.
+                subprocess.run(["iptables", "-A", "INPUT", "-s", str(n), "-j", "DROP"], check=True)
+
+        def protect() -> None:
+            block(read_list(Path("blocked.txt")))  # 10 networks
+      roles: { context: [2, 5], rules: [3, 5], client: [7, 8], service: [7, 8], build: [7, 8] }
+      change:
+        - { line: 8, replace: "    block(read_list(Path(\"attack-feed.txt\")))  # 5,000 networks" }
+    after:
+      file: block.py
+      source: |
+        # block.py: keeps unwanted networks away from the checkout host. Needs root and BCC, Linux only.
+        PROGRAM = r"""
+        #include <uapi/linux/bpf.h>
+        #include <linux/if_ether.h>
+        #include <linux/ip.h>
+
+        struct key { u32 bits; u32 addr; };
+        BPF_LPM_TRIE(blocked, struct key, u32, 16384);
+
+        int block(struct xdp_md *ctx) {
+            void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
+            struct ethhdr *eth = data;
+            struct iphdr *ip = data + sizeof(*eth);
+
+            if ((void *)(ip + 1) > end || eth->h_proto != htons(ETH_P_IP)) return XDP_PASS;
+            struct key from = { .bits = 32, .addr = ip->saddr };
+            return blocked.lookup(&from) ? XDP_DROP : XDP_PASS;
+        }
+        """
+
+        def attach(device: str) -> BPF:
+            bpf = BPF(text=PROGRAM)
+            bpf.attach_xdp(device, bpf.load_func("block", BPF.XDP), 0)
+            return bpf
+
+        def block(bpf: BPF, networks: Iterable[IPv4Network]) -> None:
+            """Add networks to the list. The program sees each of them at once."""
+            table = bpf["blocked"]
+            for n in networks:
+                addr = int.from_bytes(n.network_address.packed, sys.byteorder)  # as it is in the packet
+                table[table.Key(n.prefixlen, addr)] = table.Leaf(1)
+      roles: { xdp: [10, 18], context: [17, 17], build: [17, 17], service: [17, 17], client: [21, 24], list: [26, 31] }
+    again:
+      file: test_block.py
+      source: |
+        # test_block.py: needs root on Linux
+        def test_drops_blocked_networks():
+            # A pair of virtual cards, one end in a network namespace of its own. See conftest.py.
+            with veth_pair("veth0", inside="198.51.100.7/24", outside="198.51.100.1/24") as inside:
+                bpf = attach("veth0")
+                assert inside.ping("198.51.100.1")
+
+                feed = [IPv4Network((0x64000000 + i * 256, 24)) for i in range(4_999)]
+                block(bpf, [*feed, IPv4Network("198.51.100.0/24")])
+                assert not inside.ping("198.51.100.1")
+    cost:
+      before: { text: "3 of 100 customers answered", value: 0.95 }
+      after: { text: "all answered · 0.4 cores for the flood", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Good for a trial
+      note: 'Python never touches a packet. It loads the program and fills the map, and the kernel does the rest at full speed. That makes BCC fine for an experiment. Remember to call `remove_xdp`, because a program attached this way can stay on the card after the script has ended.'
+      seenIn: '`bcc`: `attach_xdp`, `remove_xdp`, `BPF_LPM_TRIE`.'
+
+  typescript:
+    before:
+      file: block.ts
+      source: |
+        // block.ts: keeps unwanted networks away from the checkout host. Needs root, Linux only.
+        export function block(networks: string[]): void {
+          for (const network of networks) {
+            // One rule for each network. The kernel tries them one after another.
+            execFileSync("iptables", ["-A", "INPUT", "-s", network, "-j", "DROP"]);
+          }
+        }
+
+        export function protect(): void {
+          block(readList("blocked.txt")); // 10 networks
+        }
+      roles: { context: [2, 7], rules: [3, 6], client: [9, 11], service: [9, 11], build: [9, 11] }
+      change:
+        - { line: 10, replace: "  block(readList(\"attack-feed.txt\")); // 5,000 networks" }
+    after:
+      file: block.ts
+      source: |
+        // block.ts: keeps unwanted networks away from the checkout host. Needs root, bpftool, Linux only.
+        // block.bpf.o is the C program, compiled once at build time.
+        const PINS = "/sys/fs/bpf/block";
+
+        /** Puts the program into the driver of one network interface. */
+        export function attach(device: string): void {
+          mkdirSync(PINS, { recursive: true });
+          execFileSync("bpftool", ["prog", "load", "block.bpf.o", `${PINS}/prog`, "pinmaps", PINS]);
+          execFileSync("bpftool", ["net", "attach", "xdp", "pinned", `${PINS}/prog`, "dev", device]);
+        }
+
+        /** Adds IPv4 networks to the list. The program sees each of them at once. */
+        export function block(networks: string[]): void {
+          const updates = networks.map((network) => {
+            const [address, bits] = network.split("/");
+            const key = [Number(bits), 0, 0, 0, ...address.split(".").map(Number)]; // little-endian length, then the address
+            return `map update pinned ${PINS}/blocked key ${key.join(" ")} value 1 0 0 0`;
+          });
+          execFileSync("bpftool", ["batch", "file", "-"], { input: updates.join("\n") });
+        }
+      roles: { xdp: [6, 10], client: [9, 9], context: [10, 10], build: [10, 10], service: [10, 10], list: [13, 20] }
+    again:
+      file: block.test.ts
+      source: |
+        // block.test.ts: needs root on Linux
+        function verdict(from: number[]): number {
+          const packet = Buffer.alloc(60);
+          packet.writeUInt16BE(0x0800, 12); // IPv4
+          packet.writeUInt8(0x45, 14);
+          packet.set(from, 26);
+          writeFileSync("packet.bin", packet);
+          const out = execFileSync("bpftool", ["-j", "prog", "run", "pinned", `${PINS}/prog`, "data_in", "packet.bin"], { encoding: "utf8" });
+          return (JSON.parse(out) as { retval: number }).retval;
+        }
+
+        test("drops blocked networks", () => {
+          attach("lo");
+          const feed = Array.from({ length: 4_999 }, (_, i) => `100.${i >> 8}.${i & 255}.0/24`);
+          block([...feed, "203.0.113.0/24"]);
+          assert.equal(verdict([203, 0, 113, 7]), 1); // XDP_DROP
+          assert.equal(verdict([198, 51, 100, 7]), 2); // XDP_PASS
+        });
+    cost:
+      before: { text: "3 of 100 customers answered", value: 0.95 }
+      after: { text: "all answered · 0.4 cores for the flood", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Fills the map
+      note: 'The packet path has no JavaScript in it. A Node service can still own the list. Send all updates in one `bpftool batch`, because starting a process for each of 5,000 entries takes long.'
+      seenIn: '`bpftool net attach xdp`, `bpftool batch file`.'
+
+  rust:
+    before:
+      file: block.rs
+      source: |
+        // block.rs: keeps unwanted networks away from the checkout host. Needs root, Linux only.
+        pub fn block(networks: &[Ipv4Net]) -> anyhow::Result<()> {
+            for network in networks {
+                // One rule for each network. The kernel tries them one after another.
+                let status = Command::new("iptables")
+                    .args(["-A", "INPUT", "-s", &network.to_string(), "-j", "DROP"])
+                    .status()?;
+                ensure!(status.success(), "block {network}: {status}");
+            }
+            Ok(())
+        }
+
+        pub fn protect() -> anyhow::Result<()> {
+            block(&read_list("blocked.txt")?) // 10 networks
+        }
+      roles: { context: [2, 11], rules: [3, 9], client: [13, 15], service: [13, 15], build: [13, 15] }
+      change:
+        - { line: 14, replace: "    block(&read_list(\"attack-feed.txt\")?) // 5,000 networks" }
+    after:
+      file: block.rs
+      source: |
+        // block.rs, kernel half (aya-ebpf): keeps unwanted networks away from the checkout host.
+        #[map]
+        static BLOCKED: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(16384, BPF_F_NO_PREALLOC);
+
+        #[xdp]
+        pub fn block(ctx: XdpContext) -> u32 {
+            let (data, end) = (ctx.data(), ctx.data_end());
+            if data + 34 > end { // Ethernet and IPv4 headers
+                return xdp_action::XDP_PASS;
+            }
+            let ether_type = unsafe { *((data + 12) as *const [u8; 2]) };
+            if ether_type != [0x08, 0x00] {
+                return xdp_action::XDP_PASS;
+            }
+            let from = Key::new(32, unsafe { *((data + 26) as *const [u8; 4]) });
+            match BLOCKED.get(&from) {
+                Some(_) => xdp_action::XDP_DROP,
+                None => xdp_action::XDP_PASS,
+            }
+        }
+
+        // user half (aya). Needs root, Linux only.
+        pub fn attach(ebpf: &mut Ebpf, device: &str) -> anyhow::Result<()> {
+            let program: &mut Xdp = ebpf.program_mut("block").context("no program")?.try_into()?;
+            program.load()?;
+            program.attach(device, XdpMode::default())?;
+            Ok(())
+        }
+
+        /// Adds networks to the list. The program sees each of them at once.
+        pub fn add(ebpf: &mut Ebpf, networks: &[Ipv4Net]) -> anyhow::Result<()> {
+            let mut blocked = maps::LpmTrie::<_, [u8; 4], u32>::try_from(ebpf.map_mut("BLOCKED").context("no map")?)?;
+            for n in networks {
+                blocked.insert(&lpm_trie::Key::new(n.prefix_len().into(), n.network().octets()), 1, 0)?;
+            }
+            Ok(())
+        }
+      roles: { list: [2, 3], xdp: [5, 20], context: [18, 18], build: [18, 18], service: [18, 18], client: [23, 28], add: [31, 37] }
+    again:
+      file: block_test.rs
+      source: |
+        // block_test.rs: needs root on Linux
+        #[test]
+        fn drops_blocked_networks() -> anyhow::Result<()> {
+            // A pair of virtual cards, one end in a network namespace of its own.
+            let pair = VethPair::new("veth0", "198.51.100.1/24", "198.51.100.7/24")?;
+            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/block")))?;
+            attach(&mut ebpf, "veth0")?;
+            assert!(pair.ping_from_inside("198.51.100.1")?);
+
+            let mut feed: Vec<Ipv4Net> = (0..4_999u32)
+                .map(|i| Ipv4Net::new_assert(Ipv4Addr::from_bits(0x6400_0000 + i * 256), 24))
+                .collect();
+            feed.push("198.51.100.0/24".parse()?);
+            add(&mut ebpf, &feed)?;
+            assert!(!pair.ping_from_inside("198.51.100.1")?);
+            Ok(())
+        }
+    cost:
+      before: { text: "3 of 100 customers answered", value: 0.95 }
+      after: { text: "all answered · 0.4 cores for the flood", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Both halves
+      note: 'With aya the packet program is Rust as well, and the types of the map keys can be shared by both halves. The checks against `data_end` are still yours to write. `XdpMode::default()` lets the kernel choose the best mode that the driver offers.'
+      seenIn: '`aya-ebpf`: `#[xdp]`, `#[classifier]` for tc. `aya`: `Xdp`, `SchedClassifier`.'
+
+walk:
+  - text: "A packet arrives. The driver calls the XDP program with a pointer to the raw bytes. Nothing has been allocated for this packet."
+    nodes: [client, xdp]
+    edges: [client>xdp]
+    role: client
+  - text: "The program checks that the headers are there, takes the source address and asks the map. The map finds the longest matching network. This takes about as long for 5,000 networks as for 10."
+    nodes: [list, xdp]
+    edges: [list>xdp]
+    role: list
+  - text: "Found: the program returns XDP_DROP, and the driver reuses the memory for the next packet. That is all this packet ever costs."
+    nodes: [xdp]
+    edges: []
+    role: xdp
+  - text: "Not found: the program returns XDP_PASS. Only now does the kernel build its packet structure, and the packet goes on to the checkout as usual."
+    nodes: [xdp, context, service]
+    edges: [xdp>context, context>service]
+    role: context
+
+checks:
+  overview:
+    question: Why is it cheaper to drop a packet with XDP than with a firewall rule?
+    options:
+      - text: It happens earlier. The kernel has not yet built its own structure around the packet or done any other work on it.
+        correct: true
+        why: Right. In a flood that work is what uses up the CPU.
+      - text: XDP programs run on the network card and use no CPU.
+        why: Normally they run on the CPU, in the driver. Some cards can run them, and that is the exception.
+      - text: XDP drops the connection, so no more packets arrive.
+        why: It decides about one packet at a time. The sender can go on.
+  engineer:
+    question: You want to limit what containers may send out. Where does the program go?
+    options:
+      - text: At a tc hook. It sees packets in both directions, and by then the kernel knows more about them.
+        correct: true
+        why: Right. XDP sees only packets that come in on an interface.
+      - text: At the XDP hook of the network card.
+        why: Outgoing packets do not pass it.
+      - text: At a tracepoint in the network stack.
+        why: It could report the packets and stop none of them.
+  deep:
+    question: A host uses XDP in generic mode, and the flood costs nearly as much CPU as before. Why?
+    options:
+      - text: In generic mode the program runs after the kernel has built the sk_buff. The expensive part is already done.
+        correct: true
+        why: Right. Generic mode works with any driver and is meant for tests. For speed the driver has to support XDP itself.
+      - text: Generic mode runs the program in user space.
+        why: It runs in the kernel, at a later point.
+      - text: Generic mode cannot use maps, so it compares addresses one by one.
+        why: Maps work in all modes.
+
+reference:
+  roles:
+    - role: Packet program
+      example: { go: "block.bpf.c", python: "PROGRAM", typescript: "block.bpf.o", rust: "#[xdp] fn block" }
+      job: Looks at one packet and returns what should happen to it.
+    - role: List
+      example: { go: "objs.Blocked", python: "BPF_LPM_TRIE(blocked, ...)", typescript: "/sys/fs/bpf/block/blocked", rust: "BLOCKED" }
+      job: The data the decision is based on. Can be changed while the program runs.
+    - role: Control program
+      example: { go: "Blocker", python: "block()", typescript: "block()", rust: "add()" }
+      job: Loads and attaches the program and keeps the list up to date. Sees no packet.
+  useWhen:
+    - "XDP: drop floods, balance load, or send packets back out, at very high packet rates."
+    - "tc: rules for both directions, for containers, or when you need what the kernel knows about the packet."
+    - A long list of addresses or Services has to be checked for each packet.
+  avoidWhen:
+    - The decision depends on the content of a TCP stream. A single packet does not hold a whole request.
+    - The rate is low and a firewall set does the job. An nftables set is one lookup as well, and easier to run.
+  tradeoffs:
+    - XDP is the earliest place and knows the least. It sees no socket, no process, and no connection.
+    - A dropped packet does not show up in the usual tools. Count drops in a map, or nobody will find out why a customer is cut off.
+    - A mistake can cut you off from the host. Test on a virtual pair of cards and have a way to detach the program.
+  lookalikes:
+    - name: Firewall rules
+      how: Easy to read and to manage. Checked later, and as a list of single rules they get slower with each one.
+    - name: Kernel bypass
+      how: A program takes over the network card and does everything itself. XDP leaves the rest to the kernel.
+    - name: Load balancer
+      how: Often a separate machine. An XDP program can do the same job on the servers.
+---
+
+## [concept] XDP and tc
+
+**The earlier you drop a packet, the less it costs.**
+
+A packet climbs through several layers before your service sees it. Each layer spends time on it. In a flood, millions of packets that nobody wants take that time from your customers.
+
+<Term id="xdp">XDP</Term> is the first place where your code can look at a packet, in the driver of the network card. It gives one of five answers. Pass it on, drop it, send it back out, redirect it elsewhere, or give up because of an error.
+
+<Depth level={2}>
+The second place is <Term id="tc-hook">tc</Term>, a little higher. There the kernel has already built its <Term id="sk-buff">packet structure</Term>, so the program knows more and starts later. Use tc for outgoing packets, because XDP sees only what comes in.
+</Depth>
+
+<Depth level={3}>
+XDP has three modes. In native mode the driver calls the program. In generic mode the kernel does, after it has built the `sk_buff`, so it works everywhere and saves little. In offload mode the card itself runs the program, which only a few cards can do. For tc there is a newer way to attach, tcx, since Linux 6.6. It uses links, and several programs can share a hook in a defined order.
+</Depth>
+
+## [problem] Ten bad networks, ten rules
+
+The checkout host is flooded now and then from the same ten networks. A script blocks them with a firewall rule each. It works well.
+
+<Depth level={2}>
+`iptables` keeps rules in a list. A packet is compared with one after another until one fits. A packet from a good customer fits none, so it always goes through the whole list.
+</Depth>
+
+<Depth level={3}>
+These rules are in the `INPUT` chain. The packet has been through the driver, has got its `sk_buff`, and has been routed by then. [The path of a packet through a host](/networking/packet-path-on-a-host/) has all the stations.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the flood now comes from 5,000 networks. Block all of them.
+
+The marked line reads the longer list. All 5,000 rules are installed, the flood is blocked, and the checkout is as good as down. The firewall itself uses all CPUs, because it goes through 5,000 rules for each of 2 million packets a second.
+
+<Depth level={2}>
+The protection has become the attack. Customers suffer most, because their packets are compared with every rule. The packets of the attackers stop at the rule that fits.
+</Depth>
+
+<Depth level={3}>
+A set would repair the list: `ipset` or an `nftables` set answers with one lookup, however many entries it has. For many hosts that is enough. What stays is the work before the lookup, and with a few million packets a second that alone fills the CPUs.
+</Depth>
+
+## [morph] One lookup, in the driver
+
+Drag the slider. The rules are gone. A small program in the driver takes the source address and looks it up in a <Term id="lpm-trie">map of networks</Term>. A packet that is found there never gets to the rest of the kernel.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The list has become data. Your program adds and removes networks while packets flow, without loading anything again. It is the same step that takes Kubernetes from long `iptables` chains to lookups in a map, for example in Cilium.
+</Depth>
+
+<Depth level={3}>
+The map type is a longest-prefix-match trie. A lookup with all 32 bits of an address finds the most specific network that contains it. The number of steps depends on the length of the address, hardly on the number of entries. Its entries are allocated one by one, so it needs the flag `BPF_F_NO_PREALLOC`.
+</Depth>
+
+## [walk] Two packets meet the program
+
+One from the flood, one from a customer. Use the numbered buttons.
+
+<Depth level={2}>
+Before the program may read the address, it has to show that the packet is long enough. That is the <Term id="packet-bounds-check">bounds check</Term> from [the lesson on the verifier](/performance/ebpf-verifier/).
+</Depth>
+
+<Depth level={3}>
+The other answers have their own uses. `XDP_TX` sends the packet out of the card it came in on, after the program has changed the addresses. That is enough for a load balancer, and Katran works on this principle. `XDP_REDIRECT` hands it to another card, another CPU, or a socket in user space.
+</Depth>
+
+## [again] The same flood again
+
+5,000 networks are blocked, and the flood goes on. It costs less than half a core in our model, and all customers get an answer. The test feeds prepared packets to the program and checks both verdicts.
+
+<Depth level={2}>
+Look at real numbers on your host before you trust ours. They depend on the card, the driver and the CPU. `bpftool prog show` gives run time and run count per program when `kernel.bpf_stats_enabled` is set to 1.
+</Depth>
+
+<Depth level={3}>
+Source addresses can be forged. For floods of forged SYN packets a list of networks is of little use, and SYN cookies are the usual answer. The list also hits everyone behind a shared address. Block for a limited time, and count what you block.
+</Depth>
+
+## [play] Where to drop
+
+A host has four cores. Choose where the flood is dropped, how long the list is, and how large the flood gets.
+
+## [lens] How each language does it
+
+No packet ever gets to your Go, Python or Node code. These languages load the program and keep the list. Only C and Rust can be the packet program.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-networking" />
+
+### The packet program, in C
+
+`block.bpf.c`, for the Go and TypeScript versions.
+
+```c
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+struct key { __u32 bits; __u32 addr; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct key);
+    __type(value, __u32);
+} blocked SEC(".maps");
+
+SEC("xdp")
+int block(struct xdp_md *ctx) {
+    void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;
+    struct iphdr *ip = data + sizeof(*eth);
+
+    if ((void *)(ip + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP))
+        return XDP_PASS;
+
+    struct key from = { .bits = 32, .addr = ip->saddr };
+    return bpf_map_lookup_elem(&blocked, &from) ? XDP_DROP : XDP_PASS;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+### XDP or tc
+
+| | XDP | tc |
+|---|---|---|
+| Direction | in | in and out |
+| Runs | in the driver, before the `sk_buff` | after the `sk_buff` is built |
+| Knows | the raw bytes and the interface | also marks, protocol data, often the socket |
+| Good for | floods, load balancing | policy for containers, limits, rewriting |
+| Answers | drop, pass, send back, redirect, abort | let through, drop, redirect |
