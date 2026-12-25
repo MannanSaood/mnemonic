@@ -1,0 +1,698 @@
+---
+title: "Priorities, nice and priority inversion"
+track: performance
+group: CPU
+order: 12
+summary: A low priority slows a thread down, and everyone who waits for something it holds. The important thread then runs at the pace of the unimportant one. The cure is to hold nothing while you do slow work, or to lend the holder your priority.
+intent: Give background work a low priority without letting it drag the important work down with it.
+changeRequest: Shipping the logs costs too much CPU at peak time. Give it the lowest priority.
+languages: [go, python, typescript, rust]
+glossary: [nice-value, sched-policy, priority-inversion, priority-inheritance, critical-section, futex]
+
+prerequisites: [performance/cpu-run-queue]
+skills: [os, concurrency, scheduling]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-priority-and-inversion
+  scenarios:
+    - try: "Predict, then run the three threads on one CPU."
+      notice: "The most important thread finishes last. It waits for a lock whose holder cannot run, because the report is in the way."
+    - try: "Turn on inheritance."
+      notice: "The log shipper runs at high priority until it lets go of the lock. The request finishes at 11 instead of 19."
+    - try: "Turn it off again and compress outside the lock."
+      notice: "The request finishes at 6. That is better than inheritance, and it works for every kind of lock."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 104, h: 52, title: "Request", sub: "important" }
+      after:  { x: 12, y: 40, w: 104, h: 52, title: "Request", sub: "important" }
+    - id: ship
+      kind: concrete
+      before: { x: 12, y: 180, w: 104, h: 52, title: "Log shipper", sub: "nice 0" }
+      after:  { x: 12, y: 180, w: 104, h: 52, title: "Log shipper", sub: "nice 19" }
+    - id: context
+      kind: context
+      before: { x: 170, y: 18, w: 240, h: 234, title: "Lock", sub: "held by the shipper" }
+      after:  { x: 184, y: 40, w: 112, h: 52, title: "Lock", sub: "for a moment" }
+    - id: low
+      kind: concrete
+      appears: change
+      before: { x: 190, y: 70, w: 200, h: 44, title: "nice 19", sub: "gets little CPU" }
+      after:  { x: 448, y: 100, w: 100, h: 48, title: "nice 19", sub: "harms nobody" }
+    - id: work
+      kind: strategy
+      before: { x: 190, y: 130, w: 200, h: 44, title: "Compress", sub: "inside the lock" }
+      after:  { x: 324, y: 180, w: 104, h: 52, title: "Compress", sub: "no lock held" }
+    - id: list
+      kind: concrete
+      before: { x: 190, y: 190, w: 200, h: 44, title: "Lines", sub: "everybody needs them" }
+      after:  { x: 184, y: 180, w: 112, h: 52, title: "Taken lines", sub: "only the shipper's" }
+    - id: other
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Report", sub: "uses the CPU" }
+      after:  { x: 448, y: 18, w: 100, h: 52, title: "Report", sub: "uses the CPU" }
+  edges:
+    - { from: client, to: context }
+    - { from: ship, to: context }
+    - { from: ship, to: list }
+    - { from: list, to: work }
+
+code:
+  go:
+    before:
+      file: logbuf.go
+      source: |
+        // logbuf.go: requests add lines, one background thread compresses and sends them.
+        type Log struct {
+            mu    sync.Mutex
+            lines [][]byte
+        }
+
+        func (l *Log) Add(line []byte) {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            l.lines = append(l.lines, line)
+        }
+
+        // Ship sends what has been collected.
+        func (l *Log) Ship(send func([][]byte) error) error {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            if err := send(l.lines); err != nil { // compresses, then writes to the network
+                return err
+            }
+            l.lines = nil
+            return nil
+        }
+
+        func (l *Log) Run(send func([][]byte) error) {
+            runtime.LockOSThread()
+            for range time.Tick(time.Second) {
+                if err := l.Ship(send); err != nil {
+                    slog.Error("ship logs", "error", err)
+                }
+            }
+        }
+      roles: { list: [2, 5], client: [7, 11], context: [7, 11], work: [14, 22], ship: [14, 22], other: [24, 31] }
+      change:
+        - { after: 25, add: ["    if err := unix.Setpriority(unix.PRIO_PROCESS, unix.Gettid(), 19); err != nil {", "        slog.Warn(\"nice\", \"error\", err)", "    }"] }
+    after:
+      file: logbuf.go
+      source: |
+        // logbuf.go: requests add lines, one background thread compresses and sends them.
+        type Log struct {
+            mu    sync.Mutex // held only to touch lines, never while anything slow happens
+            lines [][]byte
+        }
+
+        func (l *Log) Add(line []byte) {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            l.lines = append(l.lines, line)
+        }
+
+        func (l *Log) take() [][]byte {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            taken := l.lines
+            l.lines = nil
+            return taken
+        }
+
+        // Ship sends what has been collected. If that fails, the lines go back to the front.
+        func (l *Log) Ship(send func([][]byte) error) error {
+            taken := l.take()
+            err := send(taken) // compresses, then writes to the network, without the lock
+            if err != nil {
+                l.mu.Lock()
+                defer l.mu.Unlock()
+                l.lines = append(taken, l.lines...)
+            }
+            return err
+        }
+
+        func (l *Log) Run(send func([][]byte) error) {
+            runtime.LockOSThread() // the nice value belongs to this thread
+            if err := unix.Setpriority(unix.PRIO_PROCESS, unix.Gettid(), 19); err != nil {
+                slog.Warn("nice", "error", err)
+            }
+            for range time.Tick(time.Second) {
+                if err := l.Ship(send); err != nil {
+                    slog.Error("ship logs", "error", err)
+                }
+            }
+        }
+      roles: { client: [7, 11], context: [7, 11], list: [13, 19], work: [22, 31], ship: [33, 43], other: [33, 43] }
+    again:
+      file: logbuf_test.go
+      source: |
+        // logbuf_test.go
+        func TestRequestsAddLinesWhileTheShipperIsStuck(t *testing.T) {
+            l := &Log{}
+            l.Add([]byte("one"))
+
+            stuck, release := make(chan struct{}), make(chan struct{})
+            go l.Ship(func([][]byte) error {
+                close(stuck)
+                <-release // the shipper gets no CPU
+                return nil
+            })
+            <-stuck
+            defer close(release)
+
+            added := make(chan struct{})
+            go func() { l.Add([]byte("two")); close(added) }()
+            select {
+            case <-added:
+            case <-time.After(5 * time.Second):
+                t.Fatal("a request waits for the shipper")
+            }
+        }
+    cost:
+      before: { text: "request done after 19 units", value: 0.9 }
+      after: { text: "request done after 6 units", value: 0.25 }
+    lens:
+      need: 2
+      needLabel: Threads, not goroutines
+      note: 'Goroutines have no priority. A nice value belongs to a thread, so you need `runtime.LockOSThread` for it, and one thread per job. More often the background job is a process of its own, or it limits how many goroutines it uses. After waiting for 1 ms on a `sync.Mutex`, a goroutine is served first, but the holder does not get faster by that.'
+      seenIn: '`runtime.LockOSThread`, `unix.Setpriority`. `GOMAXPROCS` for a separate process.'
+
+  python:
+    before:
+      file: logbuf.py
+      source: |
+        # logbuf.py: requests add lines, one background thread compresses and sends them.
+        class Log:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._lines: list[bytes] = []
+
+            def add(self, line: bytes) -> None:
+                with self._lock:
+                    self._lines.append(line)
+
+            def ship(self, send: Callable[[list[bytes]], None]) -> None:
+                """Sends what has been collected."""
+                with self._lock:
+                    send(self._lines)  # compresses, then writes to the network
+                    self._lines = []
+
+            def run(self, send: Callable[[list[bytes]], None]) -> None:
+                """The body of the background thread."""
+                while True:
+                    time.sleep(1)
+                    try:
+                        self.ship(send)
+                    except OSError:
+                        logging.exception("ship logs")
+      roles: { list: [3, 5], client: [7, 9], context: [7, 9], work: [11, 15], ship: [11, 15], other: [17, 24] }
+      change:
+        - { line: 19, replace: "        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)" }
+        - { after: 19, add: ["        while True:"] }
+    after:
+      file: logbuf.py
+      source: |
+        # logbuf.py: requests add lines, one background thread compresses and sends them.
+        class Log:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()  # held only to touch the lines
+                self._lines: list[bytes] = []
+
+            def add(self, line: bytes) -> None:
+                with self._lock:
+                    self._lines.append(line)
+
+            def _take(self) -> list[bytes]:
+                with self._lock:
+                    taken, self._lines = self._lines, []
+                    return taken
+
+            def ship(self, send: Callable[[list[bytes]], None]) -> None:
+                """Sends what has been collected. If that fails, the lines go back to the front."""
+                taken = self._take()
+                try:
+                    send(taken)  # compresses, then writes to the network, without the lock
+                except OSError:
+                    with self._lock:
+                        self._lines[:0] = taken
+                    raise
+
+            def run(self, send: Callable[[list[bytes]], None]) -> None:
+                """The body of the background thread."""
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)  # Linux: this thread only
+                while True:
+                    time.sleep(1)
+                    try:
+                        self.ship(send)
+                    except OSError:
+                        logging.exception("ship logs")
+      roles: { client: [7, 9], context: [7, 9], list: [11, 14], work: [16, 24], ship: [26, 34], other: [26, 34] }
+    again:
+      file: test_logbuf.py
+      source: |
+        # test_logbuf.py
+        def test_requests_add_lines_while_the_shipper_is_stuck():
+            log = Log()
+            log.add(b"one")
+
+            stuck, release = threading.Event(), threading.Event()
+
+            def send(lines):
+                stuck.set()
+                release.wait()  # the shipper gets no CPU
+
+            threading.Thread(target=log.ship, args=(send,), daemon=True).start()
+            stuck.wait()
+
+            request = threading.Thread(target=log.add, args=(b"two",), daemon=True)
+            request.start()
+            request.join(timeout=5)
+            waiting = request.is_alive()
+            release.set()
+            assert not waiting
+    cost:
+      before: { text: "request done after 19 units", value: 0.9 }
+      after: { text: "request done after 6 units", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: The interpreter lock
+      note: 'In the usual build of Python all threads share one lock, the GIL. A thread with a low priority can hold it when the kernel takes the CPU away. So keep CPU-heavy background work in another process and give that process the nice value: `os.nice(19)` in its first line.'
+      seenIn: '`os.nice`, `os.setpriority`. `multiprocessing`, `ProcessPoolExecutor(initializer=...)`.'
+
+  typescript:
+    before:
+      file: logbuf.ts
+      source: |
+        // logbuf.ts: the main thread adds lines, a worker thread compresses and sends them.
+        // Both share this memory. words[0] is the lock, words[1] the number of bytes used.
+        export class Log {
+          constructor(readonly words: Int32Array<SharedArrayBuffer>, readonly bytes: Uint8Array<SharedArrayBuffer>) {}
+
+          #locked<T>(work: () => T): T {
+            while (Atomics.compareExchange(this.words, 0, 0, 1) !== 0) Atomics.wait(this.words, 0, 1);
+            try {
+              return work();
+            } finally {
+              Atomics.store(this.words, 0, 0);
+              Atomics.notify(this.words, 0);
+            }
+          }
+
+          add(line: Uint8Array): boolean {
+            return this.#locked(() => {
+              if (this.words[1] + line.length > this.bytes.length) return false; // full
+              this.bytes.set(line, this.words[1]);
+              this.words[1] += line.length;
+              return true;
+            });
+          }
+
+          /** Sends what has been collected. */
+          ship(send: (lines: Uint8Array) => void): void {
+            this.#locked(() => {
+              send(this.bytes.slice(0, this.words[1])); // compresses, then writes to the network
+              this.words[1] = 0;
+            });
+          }
+        }
+      roles: { list: [3, 4], context: [6, 14], client: [16, 23], work: [26, 31], ship: [26, 31], other: [26, 31] }
+      change:
+        - { line: 27, replace: "    os.setPriority(0, 19); // on Linux: this worker thread only" }
+        - { after: 27, add: ["    this.#locked(() => {"] }
+    after:
+      file: logbuf.ts
+      source: |
+        // logbuf.ts: the main thread adds lines, a worker thread compresses and sends them.
+        // Both share this memory. words[0] is the lock, words[1] the number of bytes used.
+        export class Log {
+          constructor(readonly words: Int32Array<SharedArrayBuffer>, readonly bytes: Uint8Array<SharedArrayBuffer>) {}
+
+          /** Held only to touch the shared bytes, never while anything slow happens. */
+          #locked<T>(work: () => T): T {
+            while (Atomics.compareExchange(this.words, 0, 0, 1) !== 0) Atomics.wait(this.words, 0, 1);
+            try {
+              return work();
+            } finally {
+              Atomics.store(this.words, 0, 0);
+              Atomics.notify(this.words, 0);
+            }
+          }
+
+          add(line: Uint8Array): boolean {
+            return this.#locked(() => {
+              if (this.words[1] + line.length > this.bytes.length) return false; // full
+              this.bytes.set(line, this.words[1]);
+              this.words[1] += line.length;
+              return true;
+            });
+          }
+
+          #take(): Uint8Array {
+            return this.#locked(() => {
+              const taken = this.bytes.slice(0, this.words[1]); // a copy
+              this.words[1] = 0;
+              return taken;
+            });
+          }
+
+          /** Sends what has been collected. If send throws, the caller has to try again with `rest`. */
+          ship(send: (lines: Uint8Array) => void, rest: Uint8Array = this.#take()): void {
+            send(rest); // compresses, then writes to the network, without the lock
+          }
+        }
+
+        /** Call this first in the worker. On Linux it changes only the calling thread. */
+        export const beNice = (): void => os.setPriority(0, 19);
+      roles: { context: [7, 15], client: [17, 24], list: [26, 32], work: [35, 37], ship: [41, 41], other: [41, 41] }
+    again:
+      file: logbuf.test.ts
+      source: |
+        // logbuf.test.ts
+        test("a request can add a line while the shipper compresses", () => {
+          const log = new Log(new Int32Array(new SharedArrayBuffer(8)), new Uint8Array(new SharedArrayBuffer(1024)));
+          log.add(Buffer.from("one"));
+
+          const sent: string[] = [];
+          log.ship((lines) => {
+            // Runs in the middle of ship(). With the lock held, this call would wait for ever.
+            assert.ok(log.add(Buffer.from("two")));
+            sent.push(Buffer.from(lines).toString());
+          });
+          log.ship((lines) => sent.push(Buffer.from(lines).toString()));
+
+          assert.deepEqual(sent, ["one", "two"]);
+        });
+    cost:
+      before: { text: "request done after 19 units", value: 0.9 }
+      after: { text: "request done after 6 units", value: 0.25 }
+    lens:
+      need: 1
+      needLabel: Rarely shared
+      note: 'Workers in Node usually send messages and share no locks, so there is nothing to invert. The trouble begins with `SharedArrayBuffer` and `Atomics.wait`, and then the main thread stands still with all requests. For a separate process use `os.setPriority(child.pid, 19)`.'
+      seenIn: '`os.setPriority`, `Atomics.wait`. libuv threads all run at the priority of the process.'
+
+  rust:
+    before:
+      file: logbuf.rs
+      source: |
+        // logbuf.rs: requests add lines, one background thread compresses and sends them.
+        #[derive(Default)]
+        pub struct Log {
+            lines: Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl Log {
+            pub fn add(&self, line: Vec<u8>) {
+                self.lines.lock().unwrap().push(line);
+            }
+
+            /// Sends what has been collected.
+            pub fn ship(&self, send: impl Fn(&[Vec<u8>]) -> io::Result<()>) -> io::Result<()> {
+                let mut lines = self.lines.lock().unwrap();
+                send(&lines)?; // compresses, then writes to the network
+                lines.clear();
+                Ok(())
+            }
+
+            pub fn run(&self, send: impl Fn(&[Vec<u8>]) -> io::Result<()>) -> ! {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    if let Err(e) = self.ship(&send) {
+                        eprintln!("ship logs: {e}");
+                    }
+                }
+            }
+        }
+      roles: { list: [3, 5], client: [8, 10], context: [8, 10], work: [13, 18], ship: [13, 18], other: [20, 27] }
+      change:
+        - { line: 21, replace: "        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) }; // 0: this thread" }
+        - { after: 21, add: ["        loop {"] }
+    after:
+      file: logbuf.rs
+      source: |
+        // logbuf.rs: requests add lines, one background thread compresses and sends them.
+        #[derive(Default)]
+        pub struct Log {
+            lines: Mutex<Vec<Vec<u8>>>, // locked only to touch the list
+        }
+
+        impl Log {
+            pub fn add(&self, line: Vec<u8>) {
+                self.lines.lock().unwrap().push(line);
+            }
+
+            fn take(&self) -> Vec<Vec<u8>> {
+                mem::take(&mut *self.lines.lock().unwrap()) // the guard is dropped here
+            }
+
+            /// Sends what has been collected. If that fails, the lines go back to the front.
+            pub fn ship(&self, send: impl Fn(&[Vec<u8>]) -> io::Result<()>) -> io::Result<()> {
+                let taken = self.take();
+                let result = send(&taken); // compresses, then writes to the network, without the lock
+                if result.is_err() {
+                    self.lines.lock().unwrap().splice(0..0, taken);
+                }
+                result
+            }
+
+            pub fn run(&self, send: impl Fn(&[Vec<u8>]) -> io::Result<()>) -> ! {
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) }; // 0: this thread, on Linux
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    if let Err(e) = self.ship(&send) {
+                        eprintln!("ship logs: {e}");
+                    }
+                }
+            }
+        }
+      roles: { client: [8, 10], context: [8, 10], list: [12, 14], work: [17, 24], ship: [26, 34], other: [26, 34] }
+    again:
+      file: logbuf_test.rs
+      source: |
+        // logbuf_test.rs
+        #[test]
+        fn requests_add_lines_while_the_shipper_is_stuck() {
+            let log = Arc::new(Log::default());
+            log.add(b"one".to_vec());
+
+            let (added, done) = mpsc::channel();
+            log.ship(|_| {
+                // The shipper is in the middle of its work. A request comes in on another thread.
+                let (log, added) = (Arc::clone(&log), added.clone());
+                thread::spawn(move || {
+                    log.add(b"two".to_vec());
+                    let _ = added.send(());
+                });
+                done.recv_timeout(Duration::from_secs(5)).expect("a request waits for the shipper");
+                Ok(())
+            })
+            .unwrap();
+        }
+    cost:
+      before: { text: "request done after 19 units", value: 0.9 }
+      after: { text: "request done after 6 units", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Watch the guard
+      note: 'A guard lives until the end of its scope, so slow work slips under a lock easily. `mem::take` in one statement keeps it short. The standard `Mutex` has no inheritance. For real-time threads there is `pthread_mutexattr_setprotocol` with `PTHREAD_PRIO_INHERIT` through `libc`.'
+      seenIn: '`std::mem::take`. `libc::setpriority`. Clippy: `significant_drop_tightening`.'
+
+walk:
+  - text: "The log shipper has a nice value of 19. It takes the lock, moves the collected lines to itself, and gives the lock back at once."
+    nodes: [ship, context, list]
+    edges: [ship>context, ship>list]
+    role: list
+  - text: "Now it compresses. The kernel may take the CPU away from it at any moment and give it to the report. It holds nothing that others need."
+    nodes: [list, work, other]
+    edges: [list>work]
+    role: work
+  - text: "A request wants to add a line. The lock is free, and it goes on without waiting."
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: "The shipper gets its turn when there is CPU left. It takes longer than before, and nobody notices."
+    nodes: [ship, low]
+    edges: []
+    role: ship
+
+checks:
+  overview:
+    question: What is priority inversion?
+    options:
+      - text: An important thread waits for something that an unimportant one holds, and so runs at the pace of the unimportant one.
+        correct: true
+        why: Right. The priority of the waiting thread is of no use while it waits.
+      - text: The scheduler mixes up the numbers, and a high nice value runs first.
+        why: A high nice value does mean less CPU, which is confusing. It has nothing to do with inversion.
+      - text: A thread lowers its own priority while it runs.
+        why: That is allowed and harmless, as long as nobody waits for it.
+  engineer:
+    question: A nightly backup makes the database on the same host slow. You give it nice 19, and the database is still slow. What do you check first?
+    options:
+      - text: Whether the two compete for something else, such as the disk or a lock. A nice value shares out only CPU time.
+        correct: true
+        why: Right. For the disk there is ionice or a limit through cgroups. Locks and memory have no nice value at all.
+      - text: Whether nice 20 would help.
+        why: 19 is the lowest priority there is.
+      - text: Whether the database could get a real-time priority.
+        why: Then it can push everything else aside, including things it needs itself. It does not help against a busy disk either.
+  deep:
+    question: The holder of a lock has a low priority, and the important thread waits for it. Why does a third thread make this much worse?
+    options:
+      - text: With a priority between the two, it takes the CPU from the holder. As long as it runs, the lock is not given back.
+        correct: true
+        why: Right. Without it the wait is as long as the critical section. With it the wait has no fixed limit.
+      - text: It takes the lock before the important thread.
+        why: It does not need the lock at all. That is what makes the case hard to see.
+      - text: It raises the priority of the holder.
+        why: That would be the cure. It is called priority inheritance.
+
+reference:
+  roles:
+    - role: Holder
+      example: { go: "Log.Ship", python: "Log.ship", typescript: "Log.ship", rust: "Log::ship" }
+      job: Has a low priority. Must hold shared things only for a moment.
+    - role: Waiter
+      example: { go: "Log.Add", python: "Log.add", typescript: "Log.add", rust: "Log::add" }
+      job: Is important, and is only as fast as the holder.
+    - role: Third thread
+      example: { go: "a report", python: "a report", typescript: "a report", rust: "a report" }
+      job: Needs no lock. It only needs the CPU that the holder would need.
+  useWhen:
+    - Background work such as backups, builds and compression competes with requests for CPU, and shares no locks with them.
+    - "Priority inheritance: threads with real-time priorities have to share a lock."
+  avoidWhen:
+    - The background job has to be done by a certain time. With a low priority there is no promise.
+    - The scarce thing is the disk, the network or memory.
+    - You reach for a real-time priority because a service is slow. A busy thread with one can keep everybody else from the CPU.
+  tradeoffs:
+    - Taking the data out costs a copy or a swap, and a rule for what happens if the work fails.
+    - Inheritance needs a special kind of lock and support for it. It also hides that the critical section is too long.
+    - In containers the CPU weight of the cgroup matters more than nice. Nice values are compared only inside the same cgroup.
+  lookalikes:
+    - name: Deadlock
+      how: Nobody ever goes on. With an inversion things go on, only very late.
+    - name: Starvation
+      how: A thread gets no CPU because others always come first. Inversion is starvation passed on through a lock.
+    - name: Lock contention
+      how: Many threads want the same lock. For an inversion two are enough.
+---
+
+## [concept] As fast as the one you wait for
+
+**A priority decides who gets the CPU. A lock decides who may go on. When the two disagree, the lock wins.**
+
+The kernel lets important threads run first. On Linux you give a thread a <Term id="nice-value">nice value</Term>. The higher the value, the more it gives way to others.
+
+But an important thread may wait for a lock that an unimportant one holds. Then it is as slow as the unimportant one. This is <Term id="priority-inversion">priority inversion</Term>.
+
+<Depth level={2}>
+Nice values work as weights. Each step changes the share by a factor of about 1.25. Two busy threads with nice 0 and nice 19 on one CPU get about 99 and 1 percent. If there is CPU to spare, the nice value makes no difference.
+</Depth>
+
+<Depth level={3}>
+Real-time <Term id="sched-policy">scheduling policies</Term> are another world. A thread with `SCHED_FIFO` runs before every normal thread, for as long as it wants. By default the kernel keeps 5 percent of the time for normal threads, so that you can still log in and stop it.
+</Depth>
+
+## [problem] Lines on their way out
+
+A service collects log lines in a list. Requests add to it. A background thread takes the lock once a second, compresses all lines, sends them, and empties the list.
+
+It takes a few milliseconds. Hardly any request notices.
+
+<Depth level={2}>
+The lock is held for as long as compression and sending take. That is already too long, and it only shows when something makes these two slow.
+</Depth>
+
+<Depth level={3}>
+Sending under a lock is a trap of its own. A slow receiver holds up all requests. The network time then becomes part of the critical section.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** shipping the logs costs too much CPU at peak time. Give it the lowest priority.
+
+The marked line does this. At peak time requests now stand still for whole seconds. Each of them wants to add one line. The lock is held by a thread that hardly ever gets the CPU, since a report is being calculated.
+
+<Depth level={2}>
+The report has nothing to do with the log. It is just more important than the shipper and less important than the requests. That is why this fault is hard to find: the profile shows a busy report, and the requests show up as sleeping.
+</Depth>
+
+<Depth level={3}>
+Look for where the threads wait and who wakes them. An off-CPU profile of the requests points at the lock. The next question is why its holder does not run, and there `/proc/<pid>/task/<tid>/schedstat` shows a growing time in the run queue.
+</Depth>
+
+## [morph] Hold nothing while you are slow
+
+Drag the slider. The shipper takes the lock only to move the lines to itself. The slow part happens afterwards, on data that belongs to it alone. Now the low priority harms nobody.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The kernel can still stop the shipper in the short moment in which it holds the lock. This is rare, since the moment is far shorter than a time slice. If you need a guarantee, you need inheritance or a design without a shared lock.
+</Depth>
+
+<Depth level={3}>
+<Term id="priority-inheritance">Priority inheritance</Term> lends the holder the priority of the most important waiter. On Linux a mutex with this protocol uses a special form of the <Term id="futex">futex</Term> call, which tells the kernel who the holder is. It takes real-time priorities into account. Among normal threads it does not lend the nice value.
+</Depth>
+
+## [walk] A request during compression
+
+Follow the numbered buttons.
+
+<Depth level={2}>
+What if sending fails? The lines go back to the front of the list. That is a decision you did not need before. Decide too what happens if they never leave, and give the list a limit.
+</Depth>
+
+<Depth level={3}>
+Two lists that are swapped are a common form of this. One is being filled, the other is being shipped. The lock protects only the swap, and memory for the lines is used again.
+</Depth>
+
+## [again] The same peak again
+
+The report runs, the shipper gets little CPU, and the logs arrive some seconds later than usual. The requests do not notice any of it.
+
+<Depth level={2}>
+Before you lower a priority, ask what the thread holds while it works. Locks are the obvious part. Database transactions, connections from a pool and places in a queue are held in the same way.
+</Depth>
+
+<Depth level={3}>
+The same goes for limits. A container that uses up its CPU quota is stopped as a whole, also with a lock on a shared file or a row in a database. [CPU limits and throttling](/performance/cpu-limits-and-throttling/) shows how long such a stop lasts.
+</Depth>
+
+## [play] Three threads, one CPU
+
+The log shipper has the lock when the request arrives. Run it, then change what helps the request.
+
+## [lens] How each language does it
+
+Priorities belong to threads of the operating system. So it depends on the language how well you can reach them. The short critical section works in all of them.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-priority-and-inversion" />
+
+### The commands
+
+| You want to | Command |
+|---|---|
+| start a job with low priority | `nice -n 19 ./backup.sh` |
+| change a running process | `renice -n 10 -p 4182` |
+| lower its disk priority, if the I/O scheduler supports it | `ionice -c 3 ./backup.sh` |
+| see nice values of all threads | `ps -eLo pid,tid,ni,cls,comm` |
+| see a real-time policy | `chrt -p 4182` |
+
+Lowering your own priority needs no rights. Raising it, even back to where it was, needs `CAP_SYS_NICE` or a limit set with `ulimit -e`.
