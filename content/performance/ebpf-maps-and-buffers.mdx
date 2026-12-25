@@ -1,0 +1,696 @@
+---
+title: "Maps, perf buffers and ring buffers"
+track: performance
+group: eBPF
+order: 25
+summary: A ring buffer passes events from the kernel to your program. It never waits. When it is full, new events are thrown away, and you only learn about that if your eBPF program counts them. A larger buffer buys time. Only a faster reader or less data solves the problem.
+intent: Size a buffer for the longest burst, make the reader keep up, and always know how many events were lost.
+changeRequest: Program starts are missing from the audit log whenever a deploy runs. Security needs every one of them.
+languages: [go, python, typescript, rust]
+glossary: [ebpf-map, bpf-ring-buffer, bpf-perf-buffer, bpf-per-cpu-map, bpf-event-loss, in-kernel-aggregation, ring-buffer]
+
+prerequisites: [performance/ebpf-program-lifecycle]
+skills: [ebpf, observability]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-ebpf-maps-and-buffers
+  scenarios:
+    - try: "Predict, then run the deploy with the small buffer."
+      notice: "About 14,000 of 20,000 events are lost. The agent's own output says that all is well."
+    - try: "Take the 4 MB buffer, run again, then make the deploy six times as long."
+      notice: "The short deploy fits. The long one loses more than 73,000 events. The buffer only moved the limit."
+    - try: "Go back to 256 KB and let the reader write in batches."
+      notice: "Nothing is lost, however long the deploy takes. The reader is now faster than the producer."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Deploy, sub: "4,000 starts/s" }
+      after:  { x: 12, y: 30, w: 104, h: 52, title: Deploy, sub: "4,000 starts/s" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "Agent", sub: "records each start" }
+      after:  { x: 160, y: 30, w: 116, h: 52, title: Program, sub: "in the kernel" }
+    - id: ring
+      kind: strategy
+      before: { x: 172, y: 70, w: 216, h: 44, title: Ring buffer, sub: "256 KB" }
+      after:  { x: 322, y: 30, w: 104, h: 52, title: Ring buffer, sub: "never waits" }
+    - id: bigger
+      kind: concrete
+      appears: change
+      before: { x: 172, y: 132, w: 216, h: 44, title: "16 MB instead", sub: "same reader" }
+      after:  { x: 160, y: 206, w: 116, h: 48, title: "16 MB", sub: "not needed" }
+    - id: reader
+      kind: concrete
+      before: { x: 172, y: 194, w: 216, h: 44, title: Reader, sub: "one insert per event" }
+      after:  { x: 322, y: 124, w: 104, h: 52, title: Reader, sub: "1,000 a time" }
+    - id: store
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: Audit log, sub: "gaps" }
+      after:  { x: 448, y: 206, w: 100, h: 48, title: Audit log, sub: "complete" }
+    - id: lost
+      kind: concrete
+      appears: after
+      before: { x: 160, y: 124, w: 116, h: 52, title: "" }
+      after:  { x: 160, y: 124, w: 116, h: 52, title: Lost counter, sub: "a map" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: ring }
+    - { from: context, to: lost }
+    - { from: ring, to: reader }
+    - { from: lost, to: reader }
+    - { from: reader, to: store }
+
+code:
+  go:
+    before:
+      file: audit.go
+      source: |
+        // audit.go: writes every program start to the audit log. Needs root, Linux only.
+        //go:generate go tool bpf2go -tags linux bpf audit.bpf.c
+
+        func Load() (*bpfObjects, error) {
+            spec, err := loadBpf()
+            if err != nil {
+                return nil, err
+            }
+            objs := &bpfObjects{}
+            return objs, spec.LoadAndAssign(objs, nil)
+        }
+
+        func Run(objs *bpfObjects, store Store) error {
+            events, err := ringbuf.NewReader(objs.Events)
+            if err != nil {
+                return err
+            }
+            defer events.Close()
+
+            for {
+                rec, err := events.Read()
+                if err != nil {
+                    return err
+                }
+                if err := store.Insert(parse(rec.RawSample)); err != nil { // one round trip per event
+                    return err
+                }
+            }
+        }
+      roles: { client: [4, 11], context: [13, 29], ring: [14, 14], reader: [21, 27], store: [25, 25] }
+      change:
+        - { after: 8, add: ["    spec.Maps[\"events\"].MaxEntries = 16 << 20 // 16 MB instead of 256 KB"] }
+    after:
+      file: audit.go
+      source: |
+        // audit.go: writes every program start to the audit log. Needs root, Linux only.
+        //go:generate go tool bpf2go -tags linux bpf audit.bpf.c
+
+        const batchSize = 1000
+
+        // Run empties the ring first and writes later, up to 1,000 events at a time.
+        func Run(objs *bpfObjects, store Store) error {
+            events, err := ringbuf.NewReader(objs.Events)
+            if err != nil {
+                return err
+            }
+            defer events.Close()
+
+            var rec ringbuf.Record
+            batch := make([]Start, 0, batchSize)
+            for {
+                events.SetDeadline(time.Now().Add(100 * time.Millisecond))
+                err := events.ReadInto(&rec)
+                idle := errors.Is(err, os.ErrDeadlineExceeded)
+                if err != nil && !idle {
+                    return err
+                }
+                if !idle {
+                    batch = append(batch, parse(rec.RawSample))
+                }
+                if len(batch) == batchSize || idle && len(batch) > 0 {
+                    if err := store.InsertAll(batch); err != nil {
+                        return err
+                    }
+                    batch = batch[:0]
+                }
+            }
+        }
+
+        // Lost reads the counter that the eBPF program keeps. Zero means that the log is complete.
+        func Lost(objs *bpfObjects) (total uint64, err error) {
+            var perCPU []uint64
+            err = objs.Lost.Lookup(uint32(0), &perCPU)
+            for _, n := range perCPU {
+                total += n
+            }
+            return total, err
+        }
+      roles: { ring: [8, 8], reader: [17, 25], store: [26, 31], lost: [36, 43], context: [36, 43] }
+    again:
+      file: audit_test.go
+      source: |
+        // audit_test.go: needs root on Linux
+        func TestADeployLosesNothing(t *testing.T) {
+            var objs bpfObjects
+            if err := loadBpfObjects(&objs, nil); err != nil {
+                t.Fatal(err)
+            }
+            defer objs.Close()
+            hook, err := link.Tracepoint("sched", "sched_process_exec", objs.OnExec, nil)
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer hook.Close()
+
+            store := &slowStore{delay: time.Millisecond} // each call takes 1 ms, as over a network
+            go Run(&objs, store)
+            for range 5_000 {
+                if err := exec.Command("true").Run(); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            if lost, err := Lost(&objs); err != nil || lost != 0 {
+                t.Fatalf("lost %d events (%v), want 0", lost, err)
+            }
+        }
+    cost:
+      before: { text: "7 in 10 lost in a deploy, silently", value: 0.9 }
+      after: { text: "0 lost, and losses are counted", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Reader in a loop
+      note: 'A `ringbuf.Reader` wraps the memory that is shared with the kernel. `ReadInto` reuses one `Record`, which saves an allocation per event. Copy what you keep, because the next read overwrites it. For per-CPU maps, `Lookup` fills a slice with one value per possible CPU.'
+      seenIn: '`cilium/ebpf`: `ringbuf.Reader`, `perf.Reader` with `Record.LostSamples`.'
+
+  python:
+    before:
+      file: audit.py
+      source: |
+        # audit.py: writes every program start to the audit log. Needs root and BCC, Linux only.
+        PROGRAM = r"""
+        struct start { u32 pid; u32 uid; char comm[16]; };
+        BPF_RINGBUF_OUTPUT(events, 64);  // 64 pages, 256 KB
+
+        TRACEPOINT_PROBE(sched, sched_process_exec) {
+            struct start s = {};
+            s.pid = bpf_get_current_pid_tgid() >> 32;
+            s.uid = bpf_get_current_uid_gid();
+            bpf_get_current_comm(&s.comm, sizeof(s.comm));
+            events.ringbuf_output(&s, sizeof(s), 0);
+            return 0;
+        }
+        """
+
+        def run(store: Store) -> None:
+            bpf = BPF(text=PROGRAM)
+
+            def on_event(ctx, data, size) -> None:
+                store.insert(to_row(bpf["events"].event(data)))  # one round trip per event
+
+            bpf["events"].open_ring_buffer(on_event)
+            while True:
+                bpf.ring_buffer_poll()
+      roles: { ring: [4, 4], client: [6, 13], context: [16, 24], reader: [19, 24], store: [20, 20] }
+      change:
+        - { line: 4, replace: "BPF_RINGBUF_OUTPUT(events, 4096);  // 4,096 pages, 16 MB" }
+    after:
+      file: audit.py
+      source: |
+        # audit.py: writes every program start to the audit log. Needs root and BCC, Linux only.
+        PROGRAM = r"""
+        struct start { u32 pid; u32 uid; char comm[16]; };
+        BPF_RINGBUF_OUTPUT(events, 64);  // 64 pages, 256 KB
+        BPF_PERCPU_ARRAY(lost, u64, 1);
+
+        TRACEPOINT_PROBE(sched, sched_process_exec) {
+            struct start *s = events.ringbuf_reserve(sizeof(*s));
+            if (!s) {  // the ring is full, and the kernel does not wait
+                int zero = 0;
+                u64 *n = lost.lookup(&zero);
+                if (n) (*n)++;
+                return 0;
+            }
+            s->pid = bpf_get_current_pid_tgid() >> 32;
+            s->uid = bpf_get_current_uid_gid();
+            bpf_get_current_comm(&s->comm, sizeof(s->comm));
+            events.ringbuf_submit(s, 0);
+            return 0;
+        }
+        """
+
+        def run(bpf: BPF, store: Store) -> None:
+            batch: list[Row] = []
+            bpf["events"].open_ring_buffer(
+                lambda ctx, data, size: batch.append(to_row(bpf["events"].event(data)))
+            )
+            while True:
+                bpf.ring_buffer_poll(timeout=100)  # empty the ring first
+                if batch:
+                    store.insert_all(batch)  # then write everything at once
+                    batch.clear()
+
+        def lost(bpf: BPF) -> int:
+            """Zero means that the log is complete."""
+            return bpf["lost"].sum(ctypes.c_int(0)).value
+      roles: { ring: [4, 4], lost: [5, 14], reader: [25, 29], store: [30, 32], context: [34, 36] }
+    again:
+      file: test_audit.py
+      source: |
+        # test_audit.py: needs root on Linux
+        def test_a_deploy_loses_nothing():
+            bpf = BPF(text=PROGRAM)
+            store = SlowStore(delay=0.001)  # each call takes 1 ms, as over a network
+            threading.Thread(target=run, args=(bpf, store), daemon=True).start()
+
+            for _ in range(5_000):
+                subprocess.run(["true"], check=True)
+
+            assert lost(bpf) == 0
+    cost:
+      before: { text: "7 in 10 lost in a deploy, silently", value: 0.9 }
+      after: { text: "0 lost, and losses are counted", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Slowest reader
+      note: 'The callback runs once per event, in Python, so keep it to a single `append`. Under a high rate even that is the limit. Then add up in the kernel and read a map, or move the reader to a compiled language. The older `BPF_PERF_OUTPUT` has a `lost_cb` that reports losses.'
+      seenIn: '`bcc`: `open_ring_buffer`, `open_perf_buffer(..., lost_cb=...)`.'
+
+  typescript:
+    before:
+      file: audit.ts
+      source: |
+        // audit.ts: writes every program start to the audit log. Needs root, Linux and bpftrace.
+        const PROGRAM = `
+          tracepoint:sched:sched_process_exec { printf("%d %d %s\\n", pid, uid, comm); }
+        `;
+
+        export async function run(store: Store): Promise<void> {
+          const env = { ...process.env };
+          const child = spawn("bpftrace", ["-f", "json", "-e", PROGRAM], { env, stdio: ["ignore", "pipe", "inherit"] });
+
+          for await (const line of createInterface({ input: child.stdout })) {
+            const message = JSON.parse(line) as { type: string; data: string };
+            if (message.type !== "printf") continue;
+            await store.insert(toRow(message.data)); // one round trip per event
+          }
+        }
+      roles: { client: [3, 3], context: [6, 15], ring: [7, 8], reader: [10, 14], store: [13, 13] }
+      change:
+        - { line: 7, replace: "  const env = { ...process.env, BPFTRACE_PERF_RB_PAGES: \"4096\" }; // 16 MB" }
+    after:
+      file: audit.ts
+      source: |
+        // audit.ts: writes every program start to the audit log. Needs root, Linux and bpftrace.
+        const PROGRAM = `
+          tracepoint:sched:sched_process_exec { printf("%d %d %s\\n", pid, uid, comm); }
+        `;
+
+        type Message = { type: "printf"; data: string } | { type: "lost_events"; data: { events: number } };
+
+        export class Audit {
+          lost = 0; // zero means that the log is complete
+          #batch: Row[] = [];
+
+          constructor(private store: Store) {}
+
+          async run(signal?: AbortSignal): Promise<void> {
+            const child = spawn("bpftrace", ["-f", "json", "-e", PROGRAM], { signal, stdio: ["ignore", "pipe", "inherit"] });
+            createInterface({ input: child.stdout }).on("line", (line) => {
+              const message = JSON.parse(line) as Message;
+              if (message.type === "printf") this.#batch.push(toRow(message.data)); // never waits
+              if (message.type === "lost_events") this.lost += message.data.events;
+            });
+
+            for await (const _ of setInterval(100, undefined, { signal })) {
+              const rows = this.#batch.splice(0);
+              if (rows.length) await this.store.insertAll(rows);
+            }
+          }
+        }
+      roles: { context: [9, 12], lost: [9, 19], ring: [15, 15], reader: [16, 18], store: [22, 25] }
+    again:
+      file: audit.test.ts
+      source: |
+        // audit.test.ts: needs root on Linux
+        test("a deploy loses nothing", async () => {
+          const stop = new AbortController();
+          const audit = new Audit(new SlowStore(1)); // each call takes 1 ms, as over a network
+          const running = audit.run(stop.signal).catch(() => {});
+
+          await setTimeout(2000); // bpftrace needs a moment to attach
+          for (let i = 0; i < 5_000; i++) execFileSync("true");
+          await setTimeout(1000);
+
+          assert.equal(audit.lost, 0);
+          stop.abort();
+          await running;
+        });
+    cost:
+      before: { text: "7 in 10 lost in a deploy, silently", value: 0.9 }
+      after: { text: "0 lost, and losses are counted", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Two buffers
+      note: 'Here a pipe sits between `bpftrace` and Node. If Node waits in every step, the pipe fills up, `bpftrace` blocks on its output and stops emptying the kernel buffer. The loss then happens in the kernel. `bpftrace` reports it as a `lost_events` message, which is easy to skip by accident.'
+      seenIn: '`bpftrace -f json`, the setting `perf_rb_pages`.'
+
+  rust:
+    before:
+      file: audit.rs
+      source: |
+        // audit.rs, kernel half (aya-ebpf): writes every program start to the audit log.
+        #[map]
+        static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+        #[tracepoint]
+        pub fn on_exec(_ctx: TracePointContext) -> u32 {
+            let start = Start {
+                pid: (bpf_get_current_pid_tgid() >> 32) as u32,
+                uid: bpf_get_current_uid_gid() as u32,
+                comm: bpf_get_current_comm().unwrap_or_default(),
+            };
+            let _ = EVENTS.output(&start, 0); // the result is thrown away
+            0
+        }
+
+        // user half (aya). Needs root, Linux only.
+        pub fn run(ebpf: &mut Ebpf, store: &mut impl Store) -> anyhow::Result<()> {
+            let mut events = maps::RingBuf::try_from(ebpf.map_mut("EVENTS").context("no map")?)?;
+            loop {
+                while let Some(event) = events.next() {
+                    store.insert(parse(&event))?; // one round trip per event
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+      roles: { ring: [3, 3], client: [6, 14], context: [17, 25], reader: [20, 22], store: [21, 21] }
+      change:
+        - { line: 3, replace: "static EVENTS: RingBuf = RingBuf::with_byte_size(16 * 1024 * 1024, 0);" }
+    after:
+      file: audit.rs
+      source: |
+        // audit.rs, kernel half (aya-ebpf): writes every program start to the audit log.
+        #[map]
+        static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+        #[map]
+        static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+        #[tracepoint]
+        pub fn on_exec(_ctx: TracePointContext) -> u32 {
+            let start = Start {
+                pid: (bpf_get_current_pid_tgid() >> 32) as u32,
+                uid: bpf_get_current_uid_gid() as u32,
+                comm: bpf_get_current_comm().unwrap_or_default(),
+            };
+            if EVENTS.output(&start, 0).is_err() { // the ring is full, and the kernel does not wait
+                if let Some(n) = LOST.get_ptr_mut(0) {
+                    unsafe { *n += 1 };
+                }
+            }
+            0
+        }
+
+        // user half (aya). Needs root, Linux only.
+        pub fn run(ebpf: &mut Ebpf, store: &mut impl Store) -> anyhow::Result<()> {
+            let mut events = maps::RingBuf::try_from(ebpf.map_mut("EVENTS").context("no map")?)?;
+            let mut batch = Vec::with_capacity(1000);
+            loop {
+                while batch.len() < 1000 {
+                    let Some(event) = events.next() else { break };
+                    batch.push(parse(&event));
+                }
+                if batch.is_empty() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                store.insert_all(&batch)?;
+                batch.clear();
+            }
+        }
+
+        /// Zero means that the log is complete.
+        pub fn lost(ebpf: &Ebpf) -> anyhow::Result<u64> {
+            let map = maps::PerCpuArray::<_, u64>::try_from(ebpf.map("LOST").context("no map")?)?;
+            Ok(map.get(&0, 0)?.iter().sum())
+        }
+      roles: { ring: [3, 3], lost: [5, 18], reader: [27, 30], store: [35, 36], context: [41, 44] }
+    again:
+      file: audit_test.rs
+      source: |
+        // audit_test.rs: needs root on Linux. `start` loads the program and runs the reader in a thread.
+        #[test]
+        fn a_deploy_loses_nothing() -> anyhow::Result<()> {
+            let agent = start(SlowStore::new(Duration::from_millis(1)))?; // 1 ms a call, as over a network
+            for _ in 0..5_000 {
+                Command::new("true").status()?;
+            }
+            assert_eq!(agent.lost()?, 0);
+            Ok(())
+        }
+    cost:
+      before: { text: "7 in 10 lost in a deploy, silently", value: 0.9 }
+      after: { text: "0 lost, and losses are counted", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: The compiler warns
+      note: '`output` returns a `Result`, so a lost event is a value that you have to handle or drop on purpose. `reserve` returns an `Option` in the same spirit. An item from `events.next()` borrows the ring and frees its space when it is dropped, so parse it and let go.'
+      seenIn: '`aya-ebpf`: `RingBuf::output`, `PerCpuArray`. `aya`: `maps::RingBuf`.'
+
+walk:
+  - text: "A program starts. The eBPF program asks the ring for room. If there is room, it gets it at once, fills in the record and submits it."
+    nodes: [client, context, ring]
+    edges: [client>context, context>ring]
+    role: ring
+  - text: "The ring is full. The kernel does not wait for a reader, because the work it interrupted has to go on. The request fails, and the program adds 1 to a counter in a map."
+    nodes: [context, lost]
+    edges: [context>lost]
+    role: lost
+  - text: "The reader takes records out as fast as it can and only collects them. Each one it takes frees room for a new one."
+    nodes: [ring, reader]
+    edges: [ring>reader]
+    role: reader
+  - text: "Up to 1,000 records go to the database in one call. The slow part now happens 1,000 times less often."
+    nodes: [reader, store]
+    edges: [reader>store]
+    role: store
+
+checks:
+  overview:
+    question: A ring buffer is full, and an eBPF program wants to add an event. What happens?
+    options:
+      - text: The event is lost. The program is told that there is no room, and goes on.
+        correct: true
+        why: Right. Waiting would stop the kernel code at which the program is attached.
+      - text: The program waits until the reader has made room.
+        why: An eBPF program at such a hook must not wait. It runs in the middle of other work.
+      - text: The oldest event is overwritten.
+        why: The BPF ring buffer keeps what is in it. The new event is the one that is lost.
+  engineer:
+    question: Events arrive at 4,000 a second, and your reader handles 1,000. Bursts last from 5 seconds to several minutes. What helps?
+    options:
+      - text: A faster reader, for example one that writes in batches, or less data from the kernel.
+        correct: true
+        why: Right. As long as the reader is slower, 3,000 events a second pile up, and every buffer fills at some point.
+      - text: A buffer that is 16 times larger.
+        why: It fills 16 times later. That is enough for a short burst and too little for a long one.
+      - text: One buffer for each CPU.
+        why: It splits the same events over more buffers. The reader is still too slow.
+  deep:
+    question: Why do people prefer the ring buffer over the perf buffer for events that must stay in order?
+    options:
+      - text: One ring is shared by all CPUs, and records come out in the order in which room was reserved.
+        correct: true
+        why: Right. A perf buffer has one buffer per CPU, so the reader has to sort events from different CPUs by time.
+      - text: The ring buffer adds a timestamp to every record.
+        why: It adds an 8-byte header with the length. A timestamp is yours to add.
+      - text: The ring buffer cannot lose events.
+        why: Both lose events when they are full.
+
+reference:
+  roles:
+    - role: Ring buffer
+      example: { go: "ringbuf.NewReader", python: "BPF_RINGBUF_OUTPUT", typescript: "bpftrace's own buffer", rust: "RingBuf" }
+      job: Passes single events to user space, in order. Has a fixed size and never waits.
+    - role: Lost counter
+      example: { go: "objs.Lost", python: "BPF_PERCPU_ARRAY(lost, ...)", typescript: "lost_events", rust: "LOST" }
+      job: Tells you whether the events you have are all of them.
+    - role: Reader
+      example: { go: "events.ReadInto", python: "ring_buffer_poll", typescript: "on('line')", rust: "events.next()" }
+      job: Empties the ring. It must be faster than the producer, averaged over a burst.
+  useWhen:
+    - "Use a ring buffer when each event matters by itself: an audit log, a list of failures, a trace."
+    - Use a hash map with a counter when you want totals. The amount of data then depends on the number of keys.
+    - Use a per-CPU map for counters that are updated very often. No CPU has to wait for another.
+  avoidWhen:
+    - Do not send every packet or every read to user space. Filter or add up in the kernel first.
+    - Do not make the reader do slow work between two reads. Collect, then hand over.
+  tradeoffs:
+    - A larger ring survives longer bursts. It takes kernel memory all day for something that happens now and then.
+    - Batches make the reader faster. If the agent crashes, the batch it had collected is gone.
+    - A map that is full refuses new keys. An LRU map throws out old keys instead, and that is a silent loss too.
+  lookalikes:
+    - name: Message queue
+      how: Can slow the producer down or store on disk. A ring buffer does neither.
+    - name: Go channel or Python queue
+      how: A full one blocks the sender by default. The kernel side of a ring buffer never blocks.
+    - name: Perf buffer
+      how: The older way, one buffer for each CPU. It reports lost records to the reader by itself, and gives no order across CPUs.
+---
+
+## [concept] Maps and ring buffers
+
+**Maps keep state. Ring buffers move events. Both have a fixed size, and what does not fit is lost.**
+
+An eBPF program has two ways to hand you data. It can keep totals in a <Term id="ebpf-map">map</Term>, which you read when you like. Or it can send each event through a <Term id="bpf-ring-buffer">ring buffer</Term>, which you have to empty in time.
+
+The kernel never waits for you. If the ring is full, the event is gone, and nothing tells you unless your program does.
+
+<Depth level={2}>
+How long a ring lasts is simple arithmetic. Take the events per second that arrive, subtract what the reader takes out, and multiply by the size of a record. At 3,000 events a second too many and 256 bytes each, a ring of 256 KB is full after a third of a second.
+</Depth>
+
+<Depth level={3}>
+The ring has two positions that only grow, one for the producer and one for the consumer. A reservation moves the producer's position forward under a spinlock. It fails if the distance to the consumer would exceed the size, which must be a power of two. Each record carries an 8-byte header. Records become visible in the order of their reservation, so one that was reserved and not yet submitted holds back those after it. The ring buffer has been in Linux since version 5.8.
+</Depth>
+
+## [problem] An audit log with one insert per event
+
+An agent records each program start on a host. The eBPF program puts a record into a 256 KB ring. The agent takes it out and inserts it into a database, which takes a millisecond.
+
+On a normal day a few programs start per second. The log is complete.
+
+<Depth level={2}>
+The eBPF program ignores the result of the output call. That one line decides whether you will ever hear of a loss. With the older <Term id="bpf-perf-buffer">perf buffer</Term>, the reader is told how many records were lost. With the ring buffer, counting is up to you.
+</Depth>
+
+<Depth level={3}>
+For Go the kernel half is written in C and shown further down. `bpf_ringbuf_output()` copies a finished record. `bpf_ringbuf_reserve()` gives you the place in the ring, so you can fill it in without a copy and without using the small eBPF stack.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** program starts are missing from the audit log whenever a deploy runs. Security needs every one of them.
+
+A deploy starts 4,000 short programs a second. The reader handles 1,000. The marked line makes the ring 64 times larger. The next deploy is fine. A longer one, two weeks later, loses events again, and still no line in any log says so.
+
+<Depth level={2}>
+The buffer is a reserve of time. 16 MB last for about 20 seconds in this case. After that, the loss is as large as before: 3 of 4 events. Nobody can say how long the longest deploy will take.
+</Depth>
+
+<Depth level={3}>
+A ring takes real kernel memory for as long as it exists. An agent with several rings of this size on each host uses it on quiet days too.
+</Depth>
+
+## [morph] Count the loss, then speed up the reader
+
+Drag the slider. The large ring is gone. The program counts what it could not deliver, in a <Term id="bpf-per-cpu-map">per-CPU map</Term>. The reader empties the ring first and writes to the database in batches.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The counter is the more important half. A log with a known gap can be judged. A log that looks complete and is not leads to wrong answers. Export the number as a metric and set an alert on it.
+</Depth>
+
+<Depth level={3}>
+The counter is an array with one entry, and each CPU has its own copy of it. No CPU waits for another, and none needs an atomic instruction. The reader adds the copies up. A plain map would work as well and cost more at high rates.
+</Depth>
+
+## [walk] One event, with and without room
+
+Step through both cases with the numbered buttons.
+
+<Depth level={2}>
+Two more measures help when batches are not enough. Send less for each event: identifiers and a few numbers, no long paths. Or send fewer events: check the condition in the eBPF program, and reserve room only for those you want.
+</Depth>
+
+<Depth level={3}>
+If a program asks for room and gets it, the <Term id="ebpf-verifier">verifier</Term> insists that every path submits or discards it. You cannot forget a record in the ring. It also insists on the test for null, because a full ring returns null.
+</Depth>
+
+## [again] The same deploy again
+
+4,000 starts a second, a ring of 256 KB and a reader that writes 1,000 rows at a time. Nothing is lost, and the counter proves it.
+
+<Depth level={2}>
+If only totals had been asked for, the ring would be the wrong tool. A map with a counter per program needs no reader that keeps up. [eBPF: ask the kernel itself](/performance/ebpf-what-and-why/) shows that case.
+</Depth>
+
+<Depth level={3}>
+The test starts programs one after another, so it does not reach 4,000 a second. Use several processes to test your real limit, and watch the counter while you raise the rate.
+</Depth>
+
+## [play] Survive the deploy
+
+Choose a ring, a record size and a reader. Then run a deploy and compare what happened with what the agent says.
+
+## [lens] How each language does it
+
+The kernel side behaves the same. What differs is how fast each reader can be, and whether a loss is hard to overlook.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-maps-and-buffers" />
+
+### The kernel half, in C
+
+`audit.bpf.c`, for the Go version.
+
+```c
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+struct start { __u32 pid, uid; char comm[16]; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} events SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} lost SEC(".maps");
+
+SEC("tracepoint/sched/sched_process_exec")
+int on_exec(void *ctx) {
+    struct start *s = bpf_ringbuf_reserve(&events, sizeof(*s), 0);
+    if (!s) {
+        __u32 zero = 0;
+        __u64 *n = bpf_map_lookup_elem(&lost, &zero);
+        if (n)
+            *n += 1;
+        return 0;
+    }
+    s->pid = bpf_get_current_pid_tgid() >> 32;
+    s->uid = bpf_get_current_uid_gid();
+    bpf_get_current_comm(s->comm, sizeof(s->comm));
+    bpf_ringbuf_submit(s, 0);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+### Which map for which job
+
+| Map type | Good for | When it is full |
+|---|---|---|
+| Hash | Totals per key, state between two events | New keys are refused |
+| LRU hash | Connections, caches | Keys not used for a while are removed |
+| Array | Settings, a fixed set of counters | Its size is fixed from the start |
+| Per-CPU hash or array | Counters that change very often | As the plain type |
+| LPM trie | Which network range an address is in | New ranges are refused |
+| Ring buffer | Single events, in order | New events are lost |
