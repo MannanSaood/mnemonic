@@ -1,0 +1,826 @@
+---
+title: Caching, buffering and hit ratios
+track: performance
+group: Measuring
+order: 7
+summary: "The system behind a cache sees only the misses, so going from 98% to 99% hits halves its work. A write buffer turns many small writes into one large one, and it owes you that data until it is flushed."
+intent: Judge a cache by what gets past it, and decide on purpose how much data a write buffer may lose.
+changeRequest: Downloads double next month, from 4,000 to 8,000 per second. The database stays the same and can keep 5 connections busy.
+languages: [go, python, typescript, rust]
+glossary: [cache-hit-ratio, perf-miss-rate, perf-write-buffer, request-batching, lru-replacement, working-set, littles-law]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/latency-and-percentiles]
+skills: [performance, os, caching]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-caching-and-buffering
+  scenarios:
+    - try: "Predict what one more percent of hits does, then let the cache hold 7,000 files."
+      notice: "The hit rate goes from 98.1% to 99.1%. The lookups that reach the database fall from 78 to 37 a second."
+    - try: "Go back to 5,000 files and make hits twice as fast."
+      notice: "The mean lookup goes from 398 to 393 µs, and the database notices nothing. The misses take nearly all of the time."
+    - try: "Switch to next month's traffic and find a setup that fits."
+      notice: "Today's setup needs 7.1 busy connections and has 5. Writing once a second brings the 8,000 updates down to one statement."
+    - try: "With the buffer on, kill the process just before a flush."
+      notice: "Everything since the last flush is gone, and every caller had been told that it was saved. Flush more often and compare."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 100, h: 52, title: Download, sub: 8,000 / s }
+      after:  { x: 12, y: 109, w: 100, h: 52, title: Download, sub: 8,000 / s }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: File service, sub: 7 of 5 busy }
+      after:  { x: 180, y: 105, w: 124, h: 60, title: Service, sub: 1.5 of 5 busy }
+    - id: cache
+      kind: concrete
+      before: { x: 210, y: 64, w: 230, h: 40, title: "cache: 1.9% miss" }
+      after:  { x: 392, y: 14, w: 156, h: 52, title: Cache, sub: 0.9% miss }
+    - id: pool
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 118, w: 230, h: 40, title: "10 connections" }
+      after:  { x: 180, y: 214, w: 124, h: 42, title: pool, sub: still 5 }
+    - id: write
+      kind: concrete
+      before: { x: 210, y: 172, w: 230, h: 40, title: "update per read" }
+      after:  { x: 392, y: 204, w: 156, h: 52, title: Flush, sub: 1 per second }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 392, y: 109, w: 156, h: 52, title: "" }
+      after:  { x: 392, y: 109, w: 156, h: 52, title: Buffer, sub: newest per file }
+  edges:
+    - { from: client, to: context, label: get }
+    - { from: context, to: cache }
+    - { from: context, to: strategy }
+    - { from: strategy, to: write }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: files.go
+      source: |
+        // files.go: file details for every download. A file never changes after the upload.
+        const (
+            cacheSize = 5_000 // files; 98% of the lookups hit
+            maxConns  = 5     // what the database can keep busy
+        )
+
+        type DB interface {
+            Load(ctx context.Context, id string) (File, error) // about 20 ms, four joins
+            MarkRead(ctx context.Context, id string, at time.Time) error
+        }
+
+        type Files struct {
+            db    DB
+            cache *lru.Cache[string, File]
+        }
+
+        func (f *Files) Get(ctx context.Context, id string) (File, error) {
+            file, ok := f.cache.Get(id)
+            if !ok {
+                var err error
+                if file, err = f.db.Load(ctx, id); err != nil {
+                    return File{}, err
+                }
+                f.cache.Add(id, file)
+            }
+            return file, f.db.MarkRead(ctx, id, time.Now()) // unread files are deleted after 90 days
+        }
+      roles: { client: [17, 17], context: [12, 15], cache: [18, 25], write: [26, 26] }
+      change:
+        - { line: 4, replace: "    maxConns  = 10    // twice the traffic, twice the connections" }
+    after:
+      file: files.go
+      source: |
+        // files.go: file details for every download. A file never changes after the upload.
+        const (
+            cacheSize  = 7_000 // files; 99% of the lookups hit, so half the misses of 5,000
+            maxConns   = 5     // what the database can keep busy
+            flushEvery = time.Second
+        )
+
+        type DB interface {
+            Load(ctx context.Context, id string) (File, error) // about 20 ms, four joins
+            MarkRead(ctx context.Context, lastRead map[string]time.Time) error // one statement
+        }
+
+        type Files struct {
+            db       DB
+            cache    *lru.Cache[string, File]
+            mu       sync.Mutex
+            lastRead map[string]time.Time // not in the database yet
+        }
+
+        func (f *Files) Get(ctx context.Context, id string) (File, error) {
+            file, ok := f.cache.Get(id)
+            if !ok {
+                var err error
+                if file, err = f.db.Load(ctx, id); err != nil {
+                    return File{}, err
+                }
+                f.cache.Add(id, file)
+            }
+            f.mu.Lock()
+            f.lastRead[id] = time.Now()
+            f.mu.Unlock()
+            return file, nil
+        }
+
+        // Flush writes everything collected so far. A failed batch goes back into the buffer.
+        func (f *Files) Flush(ctx context.Context) error {
+            f.mu.Lock()
+            batch := f.lastRead
+            f.lastRead = make(map[string]time.Time)
+            f.mu.Unlock()
+            if len(batch) == 0 {
+                return nil
+            }
+            err := f.db.MarkRead(ctx, batch)
+            if err != nil {
+                f.mu.Lock()
+                defer f.mu.Unlock()
+                for id, at := range batch {
+                    if _, newer := f.lastRead[id]; !newer {
+                        f.lastRead[id] = at
+                    }
+                }
+            }
+            return err
+        }
+
+        // Run flushes until ctx ends, and once more before it returns.
+        func (f *Files) Run(ctx context.Context) error {
+            tick := time.NewTicker(flushEvery)
+            defer tick.Stop()
+            for {
+                select {
+                case <-tick.C:
+                    if err := f.Flush(ctx); err != nil {
+                        slog.Error("flush last-read times", "err", err)
+                    }
+                case <-ctx.Done():
+                    last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+                    defer cancel()
+                    return f.Flush(last)
+                }
+            }
+        }
+      roles: { client: [20, 20], context: [13, 18], cache: [21, 28], strategy: [17, 17], write: [36, 57], pool: [4, 4], lookup: [21, 21], miss: [22, 28], note: [30, 30], flush: [38, 44], stop: [67, 70] }
+    again:
+      file: files_test.go
+      source: |
+        // files_test.go: many reads, one write, and a failed flush keeps its data
+        type fakeDB struct {
+            loads   int
+            batches []map[string]time.Time
+            err     error
+        }
+
+        func (d *fakeDB) Load(_ context.Context, id string) (File, error) {
+            d.loads++
+            return File{ID: id}, nil
+        }
+
+        func (d *fakeDB) MarkRead(_ context.Context, lastRead map[string]time.Time) error {
+            if d.err == nil {
+                d.batches = append(d.batches, lastRead)
+            }
+            return d.err
+        }
+
+        func TestReadsBecomeOneWrite(t *testing.T) {
+            ctx, db := t.Context(), &fakeDB{err: errors.New("database restarting")}
+            files, err := NewFiles(db)
+            if err != nil {
+                t.Fatal(err)
+            }
+            for range 1000 {
+                files.Get(ctx, "report.pdf")
+                files.Get(ctx, "logo.svg")
+            }
+            if err := files.Flush(ctx); err == nil {
+                t.Fatal("the flush should have failed")
+            }
+            db.err = nil // the database is back
+            if err := files.Flush(ctx); err != nil {
+                t.Fatal(err)
+            }
+            if db.loads != 2 || len(db.batches) != 1 || len(db.batches[0]) != 2 {
+                t.Errorf("loads = %d, batches = %v", db.loads, db.batches)
+            }
+        }
+    cost:
+      before: { text: "7.1 connections of 5", value: 1 }
+      after: { text: "1.5 connections of 5", value: 0.21 }
+    lens:
+      need: 3
+      needLabel: Mutex and a map
+      note: 'A mutex around a map is enough for the buffer. Swap the map under the lock and talk to the database outside it, so that downloads do not wait for a flush. `bufio.Writer` is the same idea for bytes, and its known trap is the same too. Without `Flush` the last part never arrives.'
+      seenIn: '`bufio.Writer`. `hashicorp/golang-lru`. `golang.org/x/sync/singleflight` for many misses on one key. `pgx.Batch`.'
+
+  python:
+    before:
+      file: files.py
+      source: |
+        # files.py: file details for every download. A file never changes after the upload.
+        CACHE_SIZE = 5_000  # files; 98% of the lookups hit
+        MAX_CONNECTIONS = 5  # what the database can keep busy
+
+        class DB(Protocol):
+            def load(self, file_id: str) -> File: ...  # about 20 ms, four joins
+            def mark_read(self, file_id: str, at: datetime) -> None: ...
+
+        class Files:
+            def __init__(self, db: DB) -> None:
+                self._db = db
+                self._load = lru_cache(maxsize=CACHE_SIZE)(db.load)
+
+            def get(self, file_id: str) -> File:
+                file = self._load(file_id)
+                self._db.mark_read(file_id, datetime.now(UTC))  # unread files go after 90 days
+                return file
+      roles: { client: [14, 14], context: [9, 12], cache: [15, 15], write: [16, 16] }
+      change:
+        - { line: 3, replace: "MAX_CONNECTIONS = 10  # twice the traffic, twice the connections" }
+    after:
+      file: files.py
+      source: |
+        # files.py: file details for every download. A file never changes after the upload.
+        CACHE_SIZE = 7_000  # files; 99% of the lookups hit, so half the misses of 5,000
+        MAX_CONNECTIONS = 5  # what the database can keep busy
+        FLUSH_EVERY = 1.0  # seconds
+
+        class DB(Protocol):
+            def load(self, file_id: str) -> File: ...  # about 20 ms, four joins
+            def mark_read(self, last_read: dict[str, datetime]) -> None: ...  # one statement
+
+        class Files:
+            def __init__(self, db: DB) -> None:
+                self._db = db
+                self._load = lru_cache(maxsize=CACHE_SIZE)(db.load)
+                self._lock = threading.Lock()
+                self._last_read: dict[str, datetime] = {}  # not in the database yet
+
+            def get(self, file_id: str) -> File:
+                file = self._load(file_id)
+                with self._lock:
+                    self._last_read[file_id] = datetime.now(UTC)
+                return file
+
+            def flush(self) -> None:
+                """Write everything collected so far. A failed batch goes back into the buffer."""
+                with self._lock:
+                    batch, self._last_read = self._last_read, {}
+                if not batch:
+                    return
+                try:
+                    self._db.mark_read(batch)
+                except Exception:
+                    with self._lock:
+                        self._last_read = batch | self._last_read  # newer times win
+                    raise
+
+            def run(self, stop: threading.Event) -> None:
+                """Flush until stop is set, and once more before returning."""
+                while not stop.wait(FLUSH_EVERY):
+                    try:
+                        self.flush()
+                    except Exception:
+                        log.exception("flush last-read times")
+                self.flush()
+      roles: { client: [17, 17], context: [10, 15], cache: [18, 18], strategy: [15, 15], write: [23, 34], pool: [3, 3], lookup: [18, 18], miss: [18, 18], note: [19, 20], flush: [26, 30], stop: [38, 43] }
+    again:
+      file: test_files.py
+      source: |
+        # test_files.py: many reads, one write, and a failed flush keeps its data
+        class FakeDB:
+            def __init__(self) -> None:
+                self.loads = 0
+                self.batches: list[dict[str, datetime]] = []
+                self.down = False
+
+            def load(self, file_id: str) -> File:
+                self.loads += 1
+                return File(file_id)
+
+            def mark_read(self, last_read: dict[str, datetime]) -> None:
+                if self.down:
+                    raise ConnectionError("database restarting")
+                self.batches.append(last_read)
+
+        def test_reads_become_one_write():
+            db = FakeDB()
+            files = Files(db)
+            for _ in range(1000):
+                files.get("report.pdf")
+                files.get("logo.svg")
+
+            db.down = True
+            with pytest.raises(ConnectionError):
+                files.flush()
+            db.down = False
+            files.flush()
+
+            assert db.loads == 2
+            assert [set(b) for b in db.batches] == [{"report.pdf", "logo.svg"}]
+    cost:
+      before: { text: "7.1 connections of 5", value: 1 }
+      after: { text: "1.5 connections of 5", value: 0.21 }
+    lens:
+      need: 3
+      needLabel: Per process
+      note: '`functools.lru_cache` counts for you. `cache_info()` returns hits and misses, and the misses are the number to watch. Its default is 128 entries, which is often too few. With several worker processes each has its own cache and its own buffer. Every worker then misses on its own, and each needs its final flush at shutdown.'
+      seenIn: '`functools.lru_cache` and its `cache_info()`. `io.BufferedWriter`, behind every file opened for binary writing. `logging.handlers.MemoryHandler`.'
+
+  typescript:
+    before:
+      file: files.ts
+      source: |
+        // files.ts: file details for every download. A file never changes after the upload.
+        const CACHE_SIZE = 5_000; // files; 98% of the lookups hit
+        export const MAX_CONNECTIONS = 5; // what the database can keep busy
+
+        export interface DB {
+          load(id: string): Promise<FileInfo>; // about 20 ms, four joins
+          markRead(id: string, at: Date): Promise<void>;
+        }
+
+        export class Files {
+          #db: DB;
+          #cache = new LRUCache<string, FileInfo>({ max: CACHE_SIZE });
+
+          constructor(db: DB) {
+            this.#db = db;
+          }
+
+          async get(id: string): Promise<FileInfo> {
+            let file = this.#cache.get(id);
+            if (!file) {
+              file = await this.#db.load(id);
+              this.#cache.set(id, file);
+            }
+            await this.#db.markRead(id, new Date()); // unread files are deleted after 90 days
+            return file;
+          }
+        }
+      roles: { client: [18, 18], context: [10, 12], cache: [19, 23], write: [24, 24] }
+      change:
+        - { line: 3, replace: "export const MAX_CONNECTIONS = 10; // twice the traffic, twice the connections" }
+    after:
+      file: files.ts
+      source: |
+        // files.ts: file details for every download. A file never changes after the upload.
+        const CACHE_SIZE = 7_000; // files; 99% of the lookups hit, so half the misses of 5,000
+        export const MAX_CONNECTIONS = 5; // what the database can keep busy
+        const FLUSH_EVERY_MS = 1000;
+
+        export interface DB {
+          load(id: string): Promise<FileInfo>; // about 20 ms, four joins
+          markRead(lastRead: Map<string, Date>): Promise<void>; // one statement
+        }
+
+        export class Files {
+          #db: DB;
+          #cache = new LRUCache<string, FileInfo>({ max: CACHE_SIZE });
+          #lastRead = new Map<string, Date>(); // not in the database yet
+          #timer?: NodeJS.Timeout;
+
+          constructor(db: DB) {
+            this.#db = db;
+          }
+
+          async get(id: string): Promise<FileInfo> {
+            let file = this.#cache.get(id);
+            if (!file) {
+              file = await this.#db.load(id);
+              this.#cache.set(id, file);
+            }
+            this.#lastRead.set(id, new Date());
+            return file;
+          }
+
+          /** Write everything collected so far. A failed batch goes back into the buffer. */
+          async flush(): Promise<void> {
+            const batch = this.#lastRead;
+            this.#lastRead = new Map();
+            if (batch.size === 0) return;
+            try {
+              await this.#db.markRead(batch);
+            } catch (err) {
+              this.#lastRead = new Map([...batch, ...this.#lastRead]); // newer times win
+              throw err;
+            }
+          }
+
+          start(): void {
+            this.#timer = setInterval(() => {
+              this.flush().catch((err) => console.error("flush last-read times", err));
+            }, FLUSH_EVERY_MS);
+          }
+
+          /** Call this when the process gets SIGTERM, before it exits. */
+          async close(): Promise<void> {
+            clearInterval(this.#timer);
+            await this.flush();
+          }
+        }
+      roles: { client: [21, 21], context: [11, 15], cache: [22, 26], strategy: [14, 14], write: [32, 42], pool: [3, 3], lookup: [22, 22], miss: [23, 26], note: [27, 27], flush: [33, 37], stop: [51, 54] }
+    again:
+      file: files.test.ts
+      source: |
+        // files.test.ts: many reads, one write, and a failed flush keeps its data
+        test("reads become one write", async () => {
+          let loads = 0, down = false;
+          const batches: Map<string, Date>[] = [];
+          const files = new Files({
+            async load(id) { loads++; return { id }; },
+            async markRead(lastRead) {
+              if (down) throw new Error("database restarting");
+              batches.push(lastRead);
+            },
+          });
+          for (let i = 0; i < 1000; i++) {
+            await files.get("report.pdf");
+            await files.get("logo.svg");
+          }
+
+          down = true;
+          await assert.rejects(files.flush());
+          down = false;
+          await files.close();
+
+          assert.equal(loads, 2);
+          assert.deepEqual(batches.map((b) => [...b.keys()]), [["report.pdf", "logo.svg"]]);
+        });
+    cost:
+      before: { text: "7.1 connections of 5", value: 1 }
+      after: { text: "1.5 connections of 5", value: 0.21 }
+    lens:
+      need: 3
+      needLabel: Mind the exit
+      note: 'No lock is needed, because nothing else runs between two `await`s. The exit is the weak spot. `process.exit()` stops at once and does not wait for promises, so a buffer needs a handler for SIGTERM that awaits `close()`. In `get`, two requests that miss on the same file both load it. Cache the promise if that hurts.'
+      seenIn: 'The `lru-cache` package. `stream.Writable` with `cork()` and `uncork()`. The `dataloader` package, which batches reads.'
+
+  rust:
+    before:
+      file: files.rs
+      source: |
+        // files.rs: file details for every download. A file never changes after the upload.
+        const CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(5_000).unwrap(); // 98% of the lookups hit
+        pub const MAX_CONNECTIONS: u32 = 5; // what the database can keep busy
+
+        pub trait Db {
+            fn load(&self, id: &str) -> Result<Arc<File>, DbError>; // about 20 ms, four joins
+            fn mark_read(&self, id: &str, at: SystemTime) -> Result<(), DbError>;
+        }
+
+        pub struct Files<D> {
+            db: D,
+            cache: Mutex<LruCache<String, Arc<File>>>,
+        }
+
+        impl<D: Db> Files<D> {
+            pub fn get(&self, id: &str) -> Result<Arc<File>, DbError> {
+                let cached = self.cache.lock().unwrap().get(id).cloned();
+                let file = match cached {
+                    Some(file) => file,
+                    None => {
+                        let file = self.db.load(id)?;
+                        self.cache.lock().unwrap().put(id.to_owned(), Arc::clone(&file));
+                        file
+                    }
+                };
+                self.db.mark_read(id, SystemTime::now())?; // unread files are deleted after 90 days
+                Ok(file)
+            }
+        }
+      roles: { client: [16, 16], context: [10, 13], cache: [17, 25], write: [26, 26] }
+      change:
+        - { line: 3, replace: "pub const MAX_CONNECTIONS: u32 = 10; // twice the traffic, twice the connections" }
+    after:
+      file: files.rs
+      source: |
+        // files.rs: file details for every download. A file never changes after the upload.
+        const CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(7_000).unwrap(); // 99% of the lookups hit
+        pub const MAX_CONNECTIONS: u32 = 5; // what the database can keep busy
+        const FLUSH_EVERY: Duration = Duration::from_secs(1);
+
+        pub trait Db {
+            fn load(&self, id: &str) -> Result<Arc<File>, DbError>; // about 20 ms, four joins
+            fn mark_read(&self, last_read: &HashMap<String, SystemTime>) -> Result<(), DbError>; // one statement
+        }
+
+        pub struct Files<D> {
+            db: D,
+            cache: Mutex<LruCache<String, Arc<File>>>,
+            last_read: Mutex<HashMap<String, SystemTime>>, // not in the database yet
+        }
+
+        impl<D: Db> Files<D> {
+            pub fn get(&self, id: &str) -> Result<Arc<File>, DbError> {
+                let cached = self.cache.lock().unwrap().get(id).cloned();
+                let file = match cached {
+                    Some(file) => file,
+                    None => {
+                        let file = self.db.load(id)?;
+                        self.cache.lock().unwrap().put(id.to_owned(), Arc::clone(&file));
+                        file
+                    }
+                };
+                self.last_read.lock().unwrap().insert(id.to_owned(), SystemTime::now());
+                Ok(file)
+            }
+
+            /// Writes everything collected so far. A failed batch goes back into the buffer.
+            pub fn flush(&self) -> Result<(), DbError> {
+                let batch = std::mem::take(&mut *self.last_read.lock().unwrap());
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let result = self.db.mark_read(&batch);
+                if result.is_err() {
+                    let mut current = self.last_read.lock().unwrap();
+                    for (id, at) in batch {
+                        current.entry(id).or_insert(at); // newer times win
+                    }
+                }
+                result
+            }
+
+            /// Flushes until the sender is used or dropped, and once more before it returns.
+            pub fn run(&self, stop: Receiver<()>) -> Result<(), DbError> {
+                while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(FLUSH_EVERY) {
+                    if let Err(err) = self.flush() {
+                        eprintln!("flush last-read times: {err:?}");
+                    }
+                }
+                self.flush()
+            }
+        }
+      roles: { client: [18, 18], context: [11, 15], cache: [19, 27], strategy: [14, 14], write: [33, 46], pool: [3, 3], lookup: [19, 19], miss: [22, 26], note: [28, 28], flush: [34, 38], stop: [50, 55] }
+    again:
+      file: files.rs (tests)
+      source: |
+        // files.rs, mod tests: many reads, one write, and a failed flush keeps its data
+        #[derive(Default)]
+        struct FakeDb {
+            loads: Cell<u32>,
+            down: Cell<bool>,
+            batches: RefCell<Vec<HashMap<String, SystemTime>>>,
+        }
+
+        impl Db for &FakeDb {
+            fn load(&self, id: &str) -> Result<Arc<File>, DbError> {
+                self.loads.set(self.loads.get() + 1);
+                Ok(Arc::new(File { id: id.to_owned() }))
+            }
+
+            fn mark_read(&self, last_read: &HashMap<String, SystemTime>) -> Result<(), DbError> {
+                if self.down.get() {
+                    return Err(DbError);
+                }
+                self.batches.borrow_mut().push(last_read.clone());
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn reads_become_one_write() {
+            let db = FakeDb::default();
+            let files = Files::new(&db);
+            for _ in 0..1000 {
+                files.get("report.pdf").unwrap();
+                files.get("logo.svg").unwrap();
+            }
+            db.down.set(true);
+            assert!(files.flush().is_err());
+            db.down.set(false);
+            files.flush().unwrap();
+
+            assert_eq!(db.loads.get(), 2);
+            assert_eq!(db.batches.borrow().len(), 1);
+            assert_eq!(db.batches.borrow()[0].len(), 2);
+        }
+    cost:
+      before: { text: "7.1 connections of 5", value: 1 }
+      after: { text: "1.5 connections of 5", value: 0.21 }
+    lens:
+      need: 3
+      needLabel: Drop is not enough
+      note: '`std::mem::take` swaps the full map for an empty one in one line, and the lock is free again before the database is called. `BufWriter` flushes when it is dropped and throws the error away, so call `flush` yourself when the data matters. A process that is killed never runs `Drop` at all.'
+      seenIn: '`std::io::BufWriter`. The `lru` and `moka` crates. `std::mem::take`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "A download asks for a file. In 99 of 100 cases the cache has it, and the database never hears of the request."
+    nodes: [client, context, cache]
+    edges: [client>context, context>cache]
+    role: lookup
+  - text: "One in a hundred misses and pays 20 ms. The misses are the whole read load of the database, 75 a second at 8,000 downloads. With the old cache it was 155."
+    nodes: [context, cache]
+    edges: [context>cache]
+    role: miss
+  - text: "The time of the read goes into the buffer. A popular file is read many times a second and keeps one entry, with the newest time."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: note
+  - text: "Once a second the buffer is swapped for an empty one and written in one statement. In the model that is about 1,000 rows instead of 8,000 updates."
+    nodes: [strategy, write]
+    edges: [strategy>write]
+    role: flush
+  - text: "At shutdown it flushes once more. If the process is killed instead, the last second is lost. For the time of the last read that is acceptable."
+    nodes: [strategy, write]
+    edges: [strategy>write]
+    role: stop
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A cache goes from 90% hits to 95%. What happens to the database behind it?
+    options:
+      - text: It gets half as many reads.
+        correct: true
+        why: Right. The database sees the misses. They go from 10% to 5%.
+      - text: It gets 5% fewer reads.
+        why: Five points are taken from the 10 that used to miss, so half of its reads are gone.
+      - text: Nothing much, since 90% was already good.
+        why: The database was serving the other 10%, and that is what changes.
+  engineer:
+    question: "A hit takes 1 ms and a miss 50 ms. The hit rate is 95%. Which change lowers the mean lookup time the most?"
+    options:
+      - text: A larger cache that hits 98% of the time.
+        correct: true
+        why: "Right. The mean goes from 3.45 ms to 1.98 ms. The misses made up 2.5 of the 3.45."
+      - text: Hits that take 0.5 ms.
+        why: That gives 2.98 ms. The hits were less than 1 ms of the mean to begin with.
+      - text: Neither, both are too small to matter.
+        why: Work it out. 0.95 × 1 + 0.05 × 50 is 3.45 ms, and more than two thirds of it comes from the misses.
+  deep:
+    question: "A service buffers payment events in memory and answers \"saved\" at once. It flushes every 100 ms. What is wrong?"
+    options:
+      - text: The answer promises something that is not true yet. A crash loses events that the caller believes are stored.
+        correct: true
+        why: Right. Answer after the flush. Requests that arrive together can share one, which keeps most of the gain and adds up to 100 ms of waiting.
+      - text: 100 ms is too long, and 10 ms would be safe.
+        why: A shorter interval loses less. It still loses something the caller was told is saved.
+      - text: Nothing, because the shutdown code flushes the buffer.
+        why: Shutdown code does not run when the process is killed or the machine loses power.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Cache
+      example: { go: "Files.cache", python: "Files._load", typescript: "Files.#cache", rust: "Files::cache" }
+      job: Answers repeated reads. Its miss rate times the traffic is the load on whatever stands behind it.
+    - role: Buffer
+      example: { go: "Files.lastRead", python: "Files._last_read", typescript: "Files.#lastRead", rust: "Files::last_read" }
+      job: Holds writes that have been accepted and not stored. Its size is what a crash can cost.
+    - role: Flush
+      example: { go: "Files.Flush", python: "Files.flush", typescript: "Files.flush", rust: "Files::flush" }
+      job: Writes the buffer as one batch, puts it back when that fails, and runs once more at shutdown.
+  useWhen:
+    - "Cache: the same items are read again and again, and a copy that may be old is acceptable or the items never change."
+    - "Buffer: many small writes with a fixed cost each, and losing the last moments is acceptable."
+    - "Buffer with a late answer: the data matters, and callers can wait a few milliseconds for a shared write."
+  avoidWhen:
+    - Requests seldom repeat. A cache then costs memory and a lookup, and the misses stay.
+    - The answer promises that data is stored, and the write is still in memory.
+    - The process may be stopped without notice, and there is no time for a last flush.
+  tradeoffs:
+    - Each further halving of the misses tends to need a larger step in memory. In the model, 2,000 files give 5% misses, 5,000 give 2% and 8,000 give 0.6%.
+    - A longer flush interval means larger batches and more to lose. Past a point the batches save nothing more. Between 0.1 s and 10 s the database load in the model hardly changes.
+    - A system sized for 1% misses cannot serve 100%. After a restart the cache is empty, so plan for that moment.
+  lookalikes:
+    - name: Page cache
+      how: The kernel does both for files. It keeps what was read, and collects writes until writeback or fsync.
+    - name: Queue
+      how: Also holds work for later, and every item is still handled on its own. A buffer exists to handle many at once.
+    - name: Write-back cache
+      how: A cache and a buffer in one. Later reads see the new value, and it reaches the store in a batch.
+---
+
+## [concept] Count what gets through
+
+**A cache helps by what it keeps away from the slow system behind it, so its miss rate is the number that counts. A buffer collects small writes into a large one, and until it is flushed the data exists only in memory.**
+
+From 98% to 99% sounds like a detail. The database behind the cache sees 2 requests in 100 before and 1 in 100 after, which is half the work. A buffer saves even more on the write side. In return, a crash takes everything that was still waiting in it.
+
+<Depth level={2}>
+The mean lookup time follows from the <Term id="perf-miss-rate">miss rate</Term> as well. It is hit rate × hit time + miss rate × miss time. With 20 ms for a miss and 10 µs for a hit, the misses make up almost 98% of the mean at a hit rate of 98%. Making hits faster moves almost nothing.
+</Depth>
+
+<Depth level={3}>
+The rule holds while the misses dominate. That is the usual case when a miss is thousands of times slower than a hit. Inside a CPU the levels are closer together and the hit time counts too, which is why the first-level cache is kept small and fast. Percentiles behave differently from the mean. At 98% hits the median is a hit and the 99th percentile is a miss.
+</Depth>
+
+## [problem] A file service with a good cache
+
+Every download asks this service for a file's details. They never change after the upload, so they are easy to cache, and the dashboard shows 98% hits. Each download also notes when the file was last read, because files nobody reads are deleted after 90 days.
+
+<Depth level={2}>
+Two loads reach the database. The misses are few and take about 20 ms each. The updates take half a millisecond each, and there is one for every download. The dashboard shows a hit rate and does not mention the updates.
+</Depth>
+
+<Depth level={3}>
+Multiply each rate by its time to get busy connections, which is <Term id="littles-law">Little's law</Term>. At 4,000 downloads a second the misses keep 1.6 connections busy and the updates 2.0. That adds up to 3.6 of the 5 the database can serve.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** downloads double next month, from 4,000 to 8,000 per second. The database stays the same and can keep 5 connections busy.
+
+The marked line opens ten connections. The work now needs 7.1 of them all the time, and the database can still do only 5 at once. The extra connections move the queue from the service into the database, where it slows down everybody else as well.
+
+<Depth level={2}>
+"The cache already hits 98%" ended the discussion about reads. Nobody looked at the 2%. That number is the reason for almost half of the database's work.
+</Depth>
+
+<Depth level={3}>
+A shared cache on another machine would not help by itself. Each hit would take a network round trip, and the database would still see the same misses. It does help when many instances of the service each keep their own copy, because then a file is loaded once for all of them.
+</Depth>
+
+## [morph] Halve the misses, collect the writes
+
+Drag the slider. The cache grows from 5,000 files to 7,000. The updates go into a buffer that keeps the newest time per file, and once a second it is written in one statement.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+How much a larger cache brings depends on how the requests are spread. If the <Term id="working-set">working set</Term> fits, more memory does nothing. If requests never repeat, it does nothing either. Measure it by trying sizes on a recorded trace, with the same replacement rule, for example <Term id="lru-replacement">least recently used</Term>.
+</Depth>
+
+<Depth level={3}>
+The <Term id="perf-write-buffer">write buffer</Term> gains twice. <Term id="request-batching">Batching</Term> shares the fixed cost of a statement among many rows, and repeated updates of the same row merge into one. The second effect works only for values where the newest one wins. Events that all have to be kept can be batched but not merged.
+</Depth>
+
+## [walk] One download, then one second
+
+A read that hits, a read that misses, and what happens to the update. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The lock covers the swap of the two maps and nothing else. If the flush held it while the database worked, every download would wait for the write that the buffer was supposed to hide.
+</Depth>
+
+<Depth level={3}>
+A failed flush puts its data back, so a short outage of the database loses nothing. In a long outage the buffer keeps growing. Here it is limited by the number of files. A buffer of events has no such limit, so give it a maximum size and decide what happens when it is full, wait or drop.
+</Depth>
+
+## [again] The same month again
+
+Traffic doubles. The misses keep 1.5 connections busy, the updates almost none, and the pool stays at 5. The test reads two files a thousand times each, lets the database fail once, and finds two loads and one write.
+
+<Depth level={2}>
+Put the miss rate on the dashboard, next to the number of lookups that reach the database. A drop from 99.1% to 98.1% looks like noise on a chart of hit rates. On the other chart the line doubles.
+</Depth>
+
+<Depth level={3}>
+Success here creates a new risk. The database now relies on the cache. After a restart every lookup misses, and 8,000 lookups of 20 ms would need 160 connections. Fill the cache before taking traffic, restart instances one at a time, and let only one request load a missing file. [Caching: where, how, and how it goes stale](/system-design/caching-strategies/) covers the stampede.
+</Depth>
+
+## [play] What reaches the database
+
+Change the cache, the buffer and the traffic, and watch the only thing the database cares about. Then kill the process.
+
+## [lens] How each language does it
+
+The arithmetic is the same. What differs is what the standard library gives you, and what happens to the buffer when the process ends.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Several buffers are often stacked. Your program has one, the standard library adds one for files, and the kernel keeps written pages in memory. A flush empties one layer into the next. Only `fsync` asks for the disk, and [Writeback, fsync and durability](/linux/writeback-fsync-and-durability/) explains that last step.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-caching-and-buffering" />
+
+### Misses decide
+
+A hit takes 10 µs and a miss 20 ms, at 8,000 lookups a second.
+
+| Hit rate | Lookups that reach the database | Mean lookup |
+|---|---|---|
+| 90% | 800 / s | 2.01 ms |
+| 98% | 160 / s | 0.41 ms |
+| 99% | 80 / s | 0.21 ms |
+| 99.9% | 8 / s | 0.03 ms |
+
+For a buffer, three questions decide the design. How much may a crash lose? When does the caller get an answer, before the flush or after it? What happens when the store is down and the buffer is full?
