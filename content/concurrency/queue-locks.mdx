@@ -1,0 +1,599 @@
+---
+title: Queue locks
+track: concurrency
+group: Synchronisation
+order: 12
+summary: "Let each waiting core wait on a word of its own, in a line, and have the holder wake exactly the next one. A handover then costs the same with 4 waiters or 64, and everybody gets a turn. The price is that one paused waiter holds up all behind it."
+intent: Hand a busy lock from core to core at a fixed cost, in order of arrival, and know when that order hurts.
+changeRequest: The database moved from 16 cores to 64. The lock on one much-used page now takes more time to hand over than to hold, and some sessions wait hundreds of times longer than others.
+languages: [go, python, typescript, rust]
+glossary: [queue-lock, mcs-lock, clh-lock, ticket-lock, lock-handoff-cost, spin-lock, test-and-test-and-set, cache-line, convoy-effect, starvation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/spin-locks]
+skills: [concurrency, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-queue-locks
+  scenarios:
+    - try: "Predict, then run 64 cores with one shared word and with a queue."
+      notice: "127 ticks for each use, or 12. The work under the lock takes 10 ticks in both cases."
+    - try: "Go down to 4 cores and compare again."
+      notice: "15 ticks against 12. With few waiters, the simple lock is nearly as good."
+    - try: "Let one waiter lose its core, with a queue."
+      notice: "Everybody stands still for 5,000 ticks. With one shared word, the others go on as if nothing had happened."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: holder
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 52, title: holder, sub: has the page }
+      after:  { x: 12, y: 40, w: 124, h: 52, title: holder, sub: has the page }
+    - id: waiter
+      kind: client
+      before: { x: 12, y: 180, w: 124, h: 52, title: waiter, sub: one of 63 }
+      after:  { x: 12, y: 180, w: 124, h: 52, title: waiter, sub: next in line }
+    - id: lock
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: lock word, sub: all waiters read it }
+      after:  { x: 420, y: 180, w: 128, h: 52, title: tail, sub: end of the line }
+    - id: node
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 40, w: 128, h: 52, title: "" }
+      after:  { x: 420, y: 40, w: 128, h: 52, title: own word, sub: one per waiter }
+  edges:
+    - { from: holder, to: node, label: wake }
+    - { from: waiter, to: node, label: watch }
+    - { from: waiter, to: lock, label: join }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: pagelock.go
+      source: |
+        // pagelock.go: protects one page in memory, for a few hundred nanoseconds at a time
+        type PageLock struct {
+            taken atomic.Bool
+        }
+
+        func (l *PageLock) Lock() {
+            for {
+                for l.taken.Load() {
+                }
+                if l.taken.CompareAndSwap(false, true) {
+                    return
+                }
+            }
+        }
+
+        func (l *PageLock) Unlock() {
+            l.taken.Store(false)
+        }
+      roles: { lock: [3, 17], waiter: [7, 13], holder: [17, 17] }
+      change:
+        - { line: 8, replace: '        for l.taken.Load() { // 63 cores read this one word' }
+        - { line: 10, replace: '        if l.taken.CompareAndSwap(false, true) { // and all try at once' }
+    after:
+      file: pagelock.go
+      source: |
+        // pagelock.go: a queue lock. Each waiter watches a word of its own.
+        type Node struct {
+            next atomic.Pointer[Node]
+            wait atomic.Bool
+            _    [48]byte // a cache line to itself
+        }
+
+        type PageLock struct {
+            tail atomic.Pointer[Node]
+        }
+
+        func (l *PageLock) Lock(me *Node) {
+            me.next.Store(nil)
+            me.wait.Store(true)
+            before := l.tail.Swap(me) // get in line
+            if before == nil {
+                return // nobody was there
+            }
+            before.next.Store(me) // tell the one in front
+            for me.wait.Load() {
+            }
+        }
+
+        func (l *PageLock) Unlock(me *Node) {
+            if me.next.Load() == nil {
+                if l.tail.CompareAndSwap(me, nil) {
+                    return // nobody is waiting
+                }
+                for me.next.Load() == nil { // somebody is about to link up
+                }
+            }
+            me.next.Load().wait.Store(false) // wake exactly one
+        }
+      roles: { node: [2, 32], lock: [9, 26], waiter: [13, 21], join: [15, 18], link: [19, 19], spin: [20, 21], holder: [25, 32], hand: [32, 32] }
+    again:
+      file: the one to ship
+      source: |
+        // In Go, use sync.Mutex. After a millisecond of waiting it hands over in order.
+        type Page struct {
+            mu   sync.Mutex
+            data [8192]byte
+        }
+
+        func (p *Page) Update(change func(*[8192]byte)) {
+            p.mu.Lock()
+            defer p.mu.Unlock()
+            change(&p.data)
+        }
+    cost:
+      before: { text: "64 cores · 127 ticks for each use", value: 0.95 }
+      after: { text: "64 cores · 12 ticks for each use", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Do not spin
+      note: 'A goroutine cannot tell whether it has a core, so a queue of spinning goroutines is a bad idea outside of a benchmark. `sync.Mutex` spins briefly and then parks. A waiter that has not got the lock for 1 ms switches it to handing over in order.'
+      seenIn: '`sync.Mutex`, in what its source calls starvation mode.'
+
+  python:
+    before:
+      file: pagelock.py
+      source: |
+        # pagelock.py: protects one page. All waiters sleep on the same condition.
+        class PageLock:
+            def __init__(self) -> None:
+                self._cond = threading.Condition()
+                self._taken = False
+
+            def acquire(self) -> None:
+                with self._cond:
+                    while self._taken:
+                        self._cond.wait()
+                    self._taken = True
+
+            def release(self) -> None:
+                with self._cond:
+                    self._taken = False
+                    self._cond.notify_all()
+      roles: { lock: [5, 15], waiter: [9, 11], holder: [15, 16] }
+      change:
+        - { line: 9, replace: '            while self._taken:  # all 63 wake up, and one gets it' }
+        - { line: 16, replace: '            self._cond.notify_all()  # wakes everybody, each time' }
+    after:
+      file: pagelock.py
+      source: |
+        # pagelock.py: a queue lock. Each waiter sleeps on a lock of its own.
+        class PageLock:
+            def __init__(self) -> None:
+                self._guard = threading.Lock()  # held for a moment only
+                self._line: deque[threading.Lock] = deque()
+                self._taken = False
+
+            def acquire(self) -> None:
+                mine = threading.Lock()
+                mine.acquire()
+                with self._guard:
+                    if not self._taken:
+                        self._taken = True
+                        return  # nobody was there
+                    self._line.append(mine)  # get in line
+                mine.acquire()  # sleep until somebody opens it
+
+            def release(self) -> None:
+                with self._guard:
+                    if self._line:
+                        self._line.popleft().release()  # wake exactly one
+                    else:
+                        self._taken = False  # nobody is waiting
+      roles: { lock: [5, 23], waiter: [9, 16], node: [9, 21], join: [12, 15], link: [15, 15], spin: [16, 16], holder: [20, 23], hand: [21, 21] }
+    again:
+      file: the one to ship
+      source: |
+        # Use threading.Lock. For a fair order, put the work into a queue with one worker.
+        class Page:
+            def __init__(self) -> None:
+                self._changes: queue.Queue[Callable[[], None]] = queue.Queue()
+                threading.Thread(target=self._work, daemon=True).start()
+
+            def update(self, change: Callable[[], None]) -> None:
+                self._changes.put(change)  # first come, first served
+
+            def _work(self) -> None:
+                while True:
+                    self._changes.get()()
+    cost:
+      before: { text: "each release wakes all waiters", value: 0.95 }
+      after: { text: "each release wakes one", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: The idea only
+      note: 'Python threads should sleep and not spin, so the word of its own becomes a lock of its own. The idea is the same. One release wakes one waiter, in order. A `threading.Condition` works like that inside.'
+      seenIn: '`asyncio.Lock` keeps its waiters in a deque and wakes the first one.'
+
+  typescript:
+    before:
+      file: pagelock.ts
+      source: |
+        // pagelock.ts: protects one page in a SharedArrayBuffer, for a very short time
+        export class PageLock {
+          constructor(private cells: Int32Array) {} // cells[0] is the lock
+
+          lock(): void {
+            for (;;) {
+              while (Atomics.load(this.cells, 0) === 1) {}
+              if (Atomics.compareExchange(this.cells, 0, 0, 1) === 0) return;
+            }
+          }
+
+          unlock(): void {
+            Atomics.store(this.cells, 0, 0);
+          }
+        }
+      roles: { lock: [3, 13], waiter: [6, 9], holder: [13, 13] }
+      change:
+        - { line: 7, replace: '      while (Atomics.load(this.cells, 0) === 1) {} // every worker reads this one word' }
+        - { line: 8, replace: '      if (Atomics.compareExchange(this.cells, 0, 0, 1) === 0) return; // and all try at once' }
+    after:
+      file: pagelock.ts
+      source: |
+        // pagelock.ts: a queue lock. Each worker watches a word of its own.
+        const TAIL = 0; // the last worker in line, or 0
+        const WAIT = (w: number) => w * 32; // 32 cells of 4 bytes keep the workers' words apart
+        const NEXT = (w: number) => w * 32 + 1;
+
+        export class PageLock {
+          constructor(private cells: Int32Array, private me: number) {} // me counts from 1
+
+          lock(): void {
+            Atomics.store(this.cells, NEXT(this.me), 0);
+            Atomics.store(this.cells, WAIT(this.me), 1);
+            const before = Atomics.exchange(this.cells, TAIL, this.me); // get in line
+            if (before === 0) return; // nobody was there
+            Atomics.store(this.cells, NEXT(before), this.me); // tell the one in front
+            while (Atomics.load(this.cells, WAIT(this.me)) === 1) {}
+          }
+
+          unlock(): void {
+            if (Atomics.load(this.cells, NEXT(this.me)) === 0) {
+              if (Atomics.compareExchange(this.cells, TAIL, this.me, 0) === this.me) return;
+              while (Atomics.load(this.cells, NEXT(this.me)) === 0) {} // somebody is about to link up
+            }
+            Atomics.store(this.cells, WAIT(Atomics.load(this.cells, NEXT(this.me))), 0); // wake one
+          }
+        }
+      roles: { node: [3, 23], lock: [7, 20], waiter: [10, 15], join: [12, 13], link: [14, 14], spin: [15, 15], holder: [19, 23], hand: [23, 23] }
+    again:
+      file: wait asleep
+      source: |
+        // The same line, with waiters that sleep. Each one is woken by itself.
+        export function waitAsleep(cells: Int32Array, me: number): void {
+          while (Atomics.load(cells, WAIT(me)) === 1) Atomics.wait(cells, WAIT(me), 1);
+        }
+
+        export function wake(cells: Int32Array, next: number): void {
+          Atomics.store(cells, WAIT(next), 0);
+          Atomics.notify(cells, WAIT(next), 1);
+        }
+    cost:
+      before: { text: "64 cores · 127 ticks for each use", value: 0.95 }
+      after: { text: "64 cores · 12 ticks for each use", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Only workers that share memory can wait this way. A worker does not know whether it has a core, so sleeping with `Atomics.wait` is nearly always better than a loop.'
+      seenIn: 'In the browser, `navigator.locks` grants requests for a name in the order in which they came.'
+
+  rust:
+    before:
+      file: pagelock.rs
+      source: |
+        // pagelock.rs: protects one page in memory, for a few hundred nanoseconds at a time
+        pub struct PageLock {
+            taken: AtomicBool,
+        }
+
+        impl PageLock {
+            pub fn lock(&self) {
+                loop {
+                    while self.taken.load(Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                    if !self.taken.swap(true, Acquire) {
+                        return;
+                    }
+                }
+            }
+
+            pub fn unlock(&self) {
+                self.taken.store(false, Release);
+            }
+        }
+      roles: { lock: [3, 19], waiter: [8, 15], holder: [19, 19] }
+      change:
+        - { line: 9, replace: '            while self.taken.load(Relaxed) { // 63 cores read this one word' }
+        - { line: 12, replace: '            if !self.taken.swap(true, Acquire) { // and all try at once' }
+    after:
+      file: pagelock.rs
+      source: |
+        // pagelock.rs: a queue lock. Each waiter watches a word of its own.
+        #[repr(align(64))] // a cache line to itself
+        struct Node {
+            next: AtomicPtr<Node>,
+            wait: AtomicBool,
+        }
+
+        pub struct PageLock {
+            tail: AtomicPtr<Node>,
+        }
+
+        impl PageLock {
+            /// Runs `work` with the lock held. The node lives on this stack until we are done.
+            pub fn with<R>(&self, work: impl FnOnce() -> R) -> R {
+                let me = Node { next: AtomicPtr::new(null_mut()), wait: AtomicBool::new(true) };
+                let mine = &me as *const Node as *mut Node;
+
+                let before = self.tail.swap(mine, AcqRel); // get in line
+                if !before.is_null() {
+                    // Safe: the one in front cannot leave before it has woken us.
+                    unsafe { (*before).next.store(mine, Release) };
+                    while me.wait.load(Acquire) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let result = work();
+
+                if me.next.load(Acquire).is_null() {
+                    if self.tail.compare_exchange(mine, null_mut(), AcqRel, Acquire).is_ok() {
+                        return result; // nobody is waiting
+                    }
+                    while me.next.load(Acquire).is_null() { // somebody is about to link up
+                        std::hint::spin_loop();
+                    }
+                }
+                unsafe { (*me.next.load(Acquire)).wait.store(false, Release) }; // wake exactly one
+                result
+            }
+        }
+      roles: { node: [2, 36], lock: [9, 29], waiter: [15, 25], join: [18, 19], link: [21, 21], spin: [22, 24], holder: [26, 37], hand: [36, 36] }
+    again:
+      file: the one to ship
+      source: |
+        // parking_lot's mutex lets waiters sleep, and it can hand over in order when you ask for it.
+        pub fn update(page: &parking_lot::Mutex<Page>, change: impl FnOnce(&mut Page)) {
+            let mut guard = page.lock();
+            change(&mut guard);
+            parking_lot::MutexGuard::unlock_fair(guard); // the next in line gets it
+        }
+    cost:
+      before: { text: "64 cores · 127 ticks for each use", value: 0.95 }
+      after: { text: "64 cores · 12 ticks for each use", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Kernels, databases
+      note: 'The sample is short, and it has a hole. If `work` panics, the node disappears while others still point to it. A real version hands over in a `Drop`. In programs, prefer a mutex that can sleep.'
+      seenIn: '`parking_lot` keeps sleeping threads in queues outside the lock, so a lock is only one byte.'
+
+# ---------------------------------------------------------------- one handover, step by step
+walk:
+  - text: A core wants the page. In one atomic step it puts itself at the end of the line and learns who was there before.
+    nodes: [waiter, lock]
+    edges: [waiter>lock]
+    role: join
+  - text:
+      go: Somebody was. So it leaves a pointer to its own node with the one in front. Otherwise that one would not know whom to wake.
+      python: Somebody has the lock. So its own closed lock now stands at the end of the line, where the holder will find it.
+      typescript: Somebody was. So it leaves its number with the one in front. Otherwise that one would not know whom to wake.
+      rust: Somebody was. So it leaves a pointer to its own node with the one in front. Otherwise that one would not know whom to wake.
+    nodes: [waiter, node]
+    edges: []
+    role: link
+  - text:
+      go: Now it watches its own word. That word is in its own cache, so the loop sends nothing to other cores.
+      python: Now it sleeps on its own lock. Nobody else sleeps there, so nobody else will be woken with it.
+      typescript: Now it watches its own word. That word is in its own cache, so the loop sends nothing to other cores.
+      rust: Now it watches its own word. That word is in its own cache, so the loop sends nothing to other cores.
+    nodes: [waiter, node]
+    edges: [waiter>node]
+    role: spin
+  - text: The holder is done. It changes one word, the one of the next in line. One waiter notices, and the other 62 do not.
+    nodes: [holder, node]
+    edges: [holder>node]
+    role: hand
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: What does each waiter watch in a queue lock?
+    options:
+      - text: A word of its own, which only the one in front of it will change.
+        correct: true
+        why: Right. So a release touches one waiter and leaves the rest alone.
+      - text: The one word that says whether the lock is taken.
+        why: That is the simple spin lock. Every release then makes all waiters read the word again.
+      - text: The number of waiters in front of it.
+        why: A ticket lock works a bit like that. All waiters still read the same shared number.
+  engineer:
+    question: A queue lock is used by ordinary threads on a server with more busy threads than cores. What goes wrong?
+    options:
+      - text: The next in line may not be on a core. It gets the lock and cannot use it, and all behind it wait for its next time slice.
+        correct: true
+        why: Right. A simple lock would go to anybody who is running. Order costs a lot when threads can be paused.
+      - text: The line gets too long and the lock runs out of nodes.
+        why: Each waiter brings its own node, so there is always one.
+      - text: Two threads can get the lock at once, because the swap is not atomic.
+        why: The swap is atomic, and that is what puts them in a line.
+  deep:
+    question: In an MCS lock, the holder sees no next node, and yet the compare-and-swap on the tail fails. What has happened?
+    options:
+      - text: A new waiter has swapped itself into the tail and has not yet written its link. The holder has to wait for that link.
+        correct: true
+        why: Right. Joining takes two steps, and the holder has looked in between. This short wait is also why an MCS lock is not lock-free on release.
+      - text: Another core has taken the lock in the meantime.
+        why: Nobody can take it while we hold it. They can only line up.
+      - text: The holder's node has been reused by another lock.
+        why: That would be a bug in the caller. In normal use, a failed swap only means that somebody has joined.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Tail
+      example: { go: tail, python: _line, typescript: "cells[TAIL]", rust: tail }
+      job: The end of the line. A swap on it decides the order.
+    - role: Own word
+      example: { go: "me.wait", python: mine, typescript: "WAIT(me)", rust: "me.wait" }
+      job: Where one waiter waits. It should have a cache line to itself.
+    - role: Link
+      example: { go: next, python: position in the deque, typescript: "NEXT(before)", rust: next }
+      job: Tells the holder whom to wake.
+  useWhen:
+    - Many cores compete for a lock that is held very briefly, and waiters cannot lose their core. That is mostly in kernels.
+    - Waiting times must not depend on luck.
+  avoidWhen:
+    - Threads can be paused at any time, as in most programs. Use a mutex that lets them sleep.
+    - There are few waiters. A simple lock is smaller, and faster when nobody competes.
+    - You can split the data, so that the cores stop competing at all. Try that first.
+  tradeoffs:
+    - Strict order is fair, and it makes everybody depend on the next in line.
+    - A node for each waiter has to come from somewhere, and it must live until the handover is done.
+  lookalikes:
+    - name: Ticket lock
+      how: Draw a number and wait until it is called. In order as well, but all waiters watch the same number.
+    - name: Spin lock with backoff
+      how: Waiters look less often the longer they wait. Needs no nodes, and the right pause depends on the machine.
+    - name: Blocking mutex
+      how: Waiters sleep, and the system wakes them. Slower to hand over, and unharmed when threads outnumber cores.
+---
+
+## [concept] A line, and a tap on the shoulder
+
+**In a queue lock, waiters stand in a line. Each one watches a word of its own, and the holder changes exactly the word of the next. How long a handover takes no longer depends on how many are waiting.**
+
+Think of a crowd around one counter. When the clerk is free, everybody jumps up, and one of them wins. With a line, the clerk calls the next person and the others can keep reading.
+
+The line has a weak spot as well. If the next person has gone out for coffee, everybody waits.
+
+<Depth level={2}>
+This builds on [spin locks](/concurrency/spin-locks/), where waiters loop and do not sleep. There the advice was to read the word first and to try only when it looks free. That helps while the lock is held. It does not help at the moment of release.
+</Depth>
+
+<Depth level={3}>
+There are three classic forms. The array lock gives each waiter a slot in a ring. In the <Term id="clh-lock">CLH lock</Term>, each waiter watches the node of the one in front. In the <Term id="mcs-lock">MCS lock</Term>, each waiter watches its own node and the one in front writes to it. The code here is an MCS lock, named after John Mellor-Crummey and Michael Scott, who published it in 1991.
+</Depth>
+
+## [problem] One page that everybody needs
+
+A database keeps pages of its files in memory. Each page has a small lock, held for a few hundred nanoseconds while somebody reads or changes a few bytes. Sleeping would take longer than that, so waiters spin.
+
+Most pages are quiet. One is not. It is the root of an index, or the page at the end of a table where all new rows go. On 16 cores this lock was visible in the profile and nobody minded.
+
+<Depth level={2}>
+The lock is already a good one of its kind. Waiters only read while it is taken, so each of them works on a copy in its own cache. The holder is not disturbed.
+
+<Lang only="python">In Python the same thing happens with sleeping threads. All waiters sleep on one condition, and each release wakes all of them, only for one to get the lock.</Lang>
+</Depth>
+
+<Depth level={3}>
+The first question should still be whether the page has to be that busy. Splitting the data or batching the changes can make the competition go away, and no lock is as fast as none. This lesson is for the cases where that has been done and one hot spot remains.
+</Depth>
+
+## [pain] More cores, less work
+
+**What happened:** the database moved to a machine with 64 cores in two sockets. Throughput on the busy table went down. The profile shows most of the time in the lock and very little in the page itself. Some sessions wait far longer than others.
+
+The marked lines run on all waiting cores at once. When the holder releases, the word changes, and 63 copies in 63 caches are out of date. All 63 cores fetch the word again, one after the other. All see that it is free, and all try. One wins, and 62 have moved the word around for nothing.
+
+<Depth level={2}>
+So <Term id="lock-handoff-cost">handing over</Term> takes longer with every waiter. In the playground's model, one use of the lock takes 31 ticks with 16 cores and 127 with 64, and 10 of these are real work. Adding cores makes everybody slower.
+
+It is unfair too. Whoever is close to the holder's cache sees the free lock first. On a machine with two sockets, the lock can stay on one side for a long time.
+</Depth>
+
+<Depth level={3}>
+Even the release suffers. The holder has to write to the same word that the losers are still trying to swap. If the work under the lock is short, the holder waits for them before it can let go. That is why the time per use grows even more once the crowd takes longer than the work.
+</Depth>
+
+## [morph] A word for each waiter
+
+Drag the slider. The lock now only knows the end of the line. A new waiter swaps itself in, tells the one in front, and then watches its own word.
+
+A release changes one word, and one core notices. With 4 waiters or with 64, that is the same few trips.
+
+<Depth level={2}>
+The order comes for free. The swap on the tail puts everybody in line, so nobody can be passed over. The longest wait is the length of the line times the time of one use, and you can compute that in advance.
+
+<Lang only="go">The padding in `Node` matters. If the words of two waiters shared a cache line, waking one would disturb the other.</Lang>
+<Lang only="rust">The alignment of `Node` matters. If the words of two waiters shared a cache line, waking one would disturb the other.</Lang>
+<Lang only="typescript">The gap of 32 cells matters. If the words of two workers shared a cache line, waking one would disturb the other.</Lang>
+<Lang only="python">In Python, what you save are pointless wake-ups. Each one costs a switch between threads and a turn with the GIL.</Lang>
+</Depth>
+
+<Depth level={3}>
+Look at the release once more. If there is no next node, the holder tries to set the tail back to empty. If that fails, somebody has joined and not linked up yet. Then the holder waits for the link. These lines are easy to forget, and without them the new waiter would never be woken.
+
+A <Term id="ticket-lock">ticket lock</Term> is a middle way. Each waiter draws a number and waits until it is called. It is fair and needs only two words, but all waiters read the same one, so a release still costs one trip per waiter.
+</Depth>
+
+## [walk] Follow one handover
+
+A core joins the line, waits, and gets the lock. Step through it.
+
+<Depth level={3}>
+<Lang only="go">Atomics in Go are sequentially consistent, so what the holder wrote to the page is visible to the next one. The node may be used again as soon as `Unlock` has returned.</Lang>
+<Lang only="rust">`Release` on the flag and `Acquire` in the loop carry the page's contents over. The swap needs both, because a waiter publishes its node and also reads the one in front.</Lang>
+<Lang only="python">A `threading.Lock` may be released by another thread than the one that took it. That is what makes it usable as a doorbell here. An `RLock` would refuse.</Lang>
+<Lang only="typescript">Each worker has a number, and its words are found by that number. Number 0 means nobody, so workers count from 1.</Lang>
+</Depth>
+
+## [again] The next one is asleep
+
+The hot page works well on 64 cores. Then somebody uses the same lock in a service with 200 busy threads on those cores, and it freezes again and again for milliseconds.
+
+Now the line is the problem. The next waiter has been paused by the operating system. It has the lock and does not know it. Nobody else may go first.
+
+<Lang only="go">The added code is what a Go program should use.</Lang><Lang only="python">The added code is a fair line without a lock of your own.</Lang><Lang only="typescript">The added functions let waiters sleep, so that the system knows whom to run.</Lang><Lang only="rust">The added code is what a program should use.</Lang> A lock that knows its sleeping waiters can wake the right one, and it does not burn cores.
+
+<Depth level={2}>
+This is a [convoy](/concurrency/locking-granularity/), and a strict order makes it worse. Most library mutexes therefore allow barging. A running thread may take a free lock before the one that is still waking up. To keep this from going on for ever, they switch to strict order once somebody has waited too long.
+</Depth>
+
+<Depth level={3}>
+Inside a kernel the trade is different. A thread that spins there cannot be paused, because the kernel switches that off while a spin lock is held or waited for. So Linux uses a queue lock on large machines. The lock word stays four bytes long. The first waiter spins on the word itself, and only the ones after it use nodes, of which each CPU has a few. In a virtual machine the problem comes back, because the hypervisor can pause a whole virtual CPU. Kernels have special versions for that.
+</Depth>
+
+## [play] Shared word or queue?
+
+Cores compete for one lock. Predict what a queue changes with 64 of them, then run both.
+
+Then let one waiter lose its core, and compare again.
+
+## [lens] Who should build one?
+
+Kernels and databases do. Programs should use the mutex of their library, which sleeps and has thought about order.
+
+<Depth level={2}>
+The idea travels further than the lock. "Wake exactly the one who can go on" is good advice for conditions, connection pools and job queues. Waking everybody for one free slot is the same storm in another place.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-queue-locks" />
+
+### Four ways to wait
+
+| Lock | Waiters watch | Cost of a release | In order |
+|---|---|---|---|
+| Test, then swap | One shared word | Grows with the waiters | No |
+| Ticket | One shared number | Grows with the waiters | Yes |
+| MCS or CLH | A word for each waiter | Fixed | Yes |
+| Sleeping mutex | Nothing, they are woken | A wake-up | Mostly |
