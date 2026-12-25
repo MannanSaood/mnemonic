@@ -1,0 +1,617 @@
+---
+title: "Work that takes minutes"
+track: api-design
+group: Writing safely
+order: 9
+summary: "Reply at once with an operation the client can check, cancel and find again."
+intent: "Turn slow work into a thing with a name, so that no client has to hold its breath and nothing is done twice."
+changeRequest: "Let customers export the invoices of a full year."
+languages: [go, python, typescript, rust]
+glossary: [api-operation, http-202-accepted, api-polling, idempotency-key]
+
+prerequisites: [api-design/idempotency-keys, system-design/blob-pipelines]
+skills: [api-design, async]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-long-running-operations
+  scenarios:
+    - try: "Press Start both with a 6 minute export and a 1 minute timeout."
+      notice: "The long request is cut three times, and each new try starts another export. The server works 18 minutes and nobody gets a file."
+    - try: "Raise the timeout to 15 minutes, then close the laptop half way."
+      notice: "A longer timeout hides the problem until the connection breaks for another reason. The work is lost again."
+    - try: "Look at the operation while you do this."
+      notice: "It runs once, whatever happens to the client. After the laptop opens, the same id leads to the finished file."
+    - try: "Press Cancel after a third."
+      notice: "Hanging up does not stop this server. Only an operation has something you can cancel."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: laptop, sub: holds the line }
+      after:  { x: 12, y: 36, w: 118, h: 56, title: laptop, sub: keeps an id }
+    - id: api
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: exports api, sub: answers in 6 minutes }
+      after:  { x: 204, y: 36, w: 142, h: 56, title: exports api, sub: answers at once }
+    - id: op
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 180, w: 142, h: 56, title: "" }
+      after:  { x: 204, y: 180, w: 142, h: 56, title: operation, sub: "running, 40 %" }
+    - id: proxy
+      kind: concrete
+      before: { x: 436, y: 50, w: 112, h: 56, title: proxy, sub: cuts at 60 s }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: proxy, sub: sees short calls }
+    - id: worker
+      kind: concrete
+      before: { x: 436, y: 160, w: 112, h: 56, title: export, sub: started 3 times }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: worker, sub: runs once }
+  edges:
+    - { from: client, to: api, label: start }
+    - { from: api, to: op, label: creates }
+    - { from: op, to: worker }
+
+code:
+  go:
+    before:
+      file: exports.go
+      source: |
+        // exports.go: POST /v1/exports builds the file and returns it
+        func (a *API) export(w http.ResponseWriter, r *http.Request) {
+            year := r.FormValue("year")
+            file, err := a.invoices.Render(r.Context(), year) // one month: 5 s
+            if err != nil {
+                writeError(w, err)
+                return
+            }
+            w.Header().Set("Content-Type", "text/csv")
+            w.Write(file)
+        }
+
+        func (a *API) server() *http.Server {
+            return &http.Server{Handler: a.mux, WriteTimeout: 60 * time.Second}
+        }
+      roles: { client: [2, 2], api: [2, 4], worker: [4, 4], proxy: [14, 14] }
+      change:
+        - { line: 4, replace: '    file, err := a.invoices.Render(r.Context(), year) // twelve months, big shop: 6 minutes' }
+        - { line: 14, replace: '    return &http.Server{Handler: a.mux, WriteTimeout: 15 * time.Minute} // and the proxy, and the browser?' }
+    after:
+      file: exports.go
+      source: |
+        // exports.go: the reply is a receipt, and the work has a name
+        type Operation struct {
+            ID        string   `json:"id"`
+            State     string   `json:"state"`    // queued, running, done, failed, cancelled
+            Progress  int      `json:"progress"` // percent
+            ResultURL string   `json:"result_url,omitempty"`
+            Error     *Problem `json:"error,omitempty"`
+        }
+
+        func (a *API) startExport(w http.ResponseWriter, r *http.Request) {
+            // the key makes a second click return the same operation
+            op, err := a.ops.Create(r.Context(), r.Header.Get("Idempotency-Key"), "export", r.FormValue("year"))
+            if err != nil {
+                writeError(w, err) // bad input fails here, at once
+                return
+            }
+            w.Header().Set("Location", "/v1/operations/"+op.ID)
+            writeJSON(w, http.StatusAccepted, op) // 202
+        }
+
+        func (a *API) getOperation(w http.ResponseWriter, r *http.Request) {
+            op, err := a.ops.Get(r.Context(), r.PathValue("id"))
+            if err != nil {
+                writeError(w, err)
+                return
+            }
+            w.Header().Set("Retry-After", "5")
+            writeJSON(w, http.StatusOK, op) // 200, also when the export failed: see state
+        }
+
+        func (wk *Worker) export(ctx context.Context, op Operation, year string) error {
+            var file bytes.Buffer
+            for month := 1; month <= 12; month++ {
+                if wk.ops.CancelRequested(ctx, op.ID) {
+                    return wk.ops.Finish(ctx, op.ID, "cancelled", "")
+                }
+                if err := wk.invoices.RenderMonth(ctx, &file, year, month); err != nil {
+                    return err // the queue tries again or marks it as failed
+                }
+                wk.ops.SetProgress(ctx, op.ID, month*100/12)
+            }
+            return wk.ops.Finish(ctx, op.ID, "done", wk.files.Put(ctx, op.ID, &file))
+        }
+      roles: { op: [2, 8], client: [10, 10], api: [10, 18], start: [10, 18], ask: [21, 28], worker: [31, 42], work: [31, 42], cancel: [34, 36] }
+    again:
+      file: exports.go
+      source: |
+        // client.go: wait for it, or come back tomorrow with the same id
+        func (c *Client) Wait(ctx context.Context, id string) (Operation, error) {
+            for {
+                op, retryAfter, err := c.operation(ctx, id)
+                if err != nil || op.State == "done" || op.State == "failed" || op.State == "cancelled" {
+                    return op, err
+                }
+                select {
+                case <-ctx.Done(): // stops the waiting, and not the work
+                    return op, ctx.Err()
+                case <-time.After(retryAfter):
+                }
+            }
+        }
+    cost:
+      before: { text: "3 exports and no file", value: 0.9 }
+      after: { text: "1 export, found again", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'The context ends with the client'
+      note: 'In Go, `r.Context()` is cancelled when the client goes away. If you pass it on, the export stops, and nobody gets anything. If you start a goroutine in the handler with that context, it dies as soon as the handler returns. Work that outlives a request needs its own context and a stored operation, because a goroutine does not survive a deploy.'
+      seenIn: '`context.WithoutCancel`. `http.Server.WriteTimeout`. The `longrunning` package in client libraries of Google Cloud.'
+
+  python:
+    before:
+      file: exports.py
+      source: |
+        # exports.py: POST /v1/exports builds the file and returns it
+        @app.post("/v1/exports")
+        def export(year: int) -> Response:
+            file = invoices.render(year)  # one month: 5 s
+            return Response(file, media_type="text/csv")
+
+
+        # gunicorn.conf.py
+        timeout = 60
+      roles: { client: [2, 3], api: [2, 4], worker: [4, 4], proxy: [9, 9] }
+      change:
+        - { line: 4, replace: '    file = invoices.render(year)  # twelve months, big shop: 6 minutes' }
+        - { line: 9, replace: 'timeout = 900  # and the proxy, and the browser?' }
+    after:
+      file: exports.py
+      source: |
+        # exports.py: the reply is a receipt, and the work has a name
+        class Operation(BaseModel):
+            id: str
+            state: Literal["queued", "running", "done", "failed", "cancelled"]
+            progress: int = 0  # percent
+            result_url: str | None = None
+            error: dict | None = None  # the same shape as any other error
+
+
+        @app.post("/v1/exports", status_code=202)
+        def start_export(year: int, response: Response, idempotency_key: str = Header()) -> Operation:
+            # the key makes a second click return the same operation
+            op = ops.create(idempotency_key, kind="export", year=year)
+            response.headers["Location"] = f"/v1/operations/{op.id}"
+            return op
+
+
+        @app.get("/v1/operations/{op_id}")
+        def get_operation(op_id: str, response: Response) -> Operation:
+            response.headers["Retry-After"] = "5"
+            return ops.get(op_id)  # 200, also when the export failed: see state
+
+
+        def run_export(op: Operation, year: int) -> None:
+            """Runs in a worker process. The queue calls it again after a crash."""
+            file = io.BytesIO()
+            for month in range(1, 13):
+                if ops.cancel_requested(op.id):
+                    ops.finish(op.id, "cancelled")
+                    return
+                invoices.render_month(file, year, month)
+                ops.set_progress(op.id, month * 100 // 12)
+            ops.finish(op.id, "done", result_url=files.put(op.id, file))
+      roles: { op: [2, 7], client: [10, 10], api: [10, 15], start: [10, 15], ask: [18, 21], worker: [24, 33], work: [24, 33], cancel: [28, 30] }
+    again:
+      file: exports.py
+      source: |
+        # client.py: wait for it, or come back tomorrow with the same id
+        def wait(client: httpx.Client, op_id: str) -> dict:
+            while True:
+                reply = client.get(f"/v1/operations/{op_id}").raise_for_status()
+                op = reply.json()
+                if op["state"] in ("done", "failed", "cancelled"):
+                    return op
+                time.sleep(int(reply.headers.get("Retry-After", "5")))
+    cost:
+      before: { text: "3 exports and no file", value: 0.9 }
+      after: { text: "1 export, found again", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: 'Background tasks are not a queue'
+      note: 'A plain `def` handler runs in a thread and goes on after the client has left. `BackgroundTasks` in FastAPI runs after the reply, inside the web process, so a restart loses it. Store the operation and let a worker process pick it up. A cancelled task in `asyncio` stops at the next `await`, and never in the middle of a calculation.'
+      seenIn: 'Celery, RQ and Dramatiq as workers. `BackgroundTasks` for small things that may be lost.'
+
+  typescript:
+    before:
+      file: exports.ts
+      source: |
+        // exports.ts: POST /v1/exports builds the file and returns it
+        export async function exportInvoices(year: number): Promise<Response> {
+          const file = await invoices.render(year); // one month: 5 s
+          return new Response(file, { headers: { "Content-Type": "text/csv" } });
+        }
+
+        // server.ts
+        server.requestTimeout = 60_000;
+      roles: { client: [2, 2], api: [2, 3], worker: [3, 3], proxy: [8, 8] }
+      change:
+        - { line: 3, replace: '  const file = await invoices.render(year); // twelve months, big shop: 6 minutes' }
+        - { line: 8, replace: 'server.requestTimeout = 900_000; // and the proxy, and the browser?' }
+    after:
+      file: exports.ts
+      source: |
+        // exports.ts: the reply is a receipt, and the work has a name
+        export interface Operation {
+          id: string;
+          state: "queued" | "running" | "done" | "failed" | "cancelled";
+          progress: number; // percent
+          result_url?: string;
+          error?: Problem; // the same shape as any other error
+        }
+
+        export async function startExport(year: number, key: string): Promise<Response> {
+          // the key makes a second click return the same operation
+          const op = await ops.create(key, "export", { year });
+          return Response.json(op, { status: 202, headers: { Location: `/v1/operations/${op.id}` } });
+        }
+
+        export async function getOperation(id: string): Promise<Response> {
+          const op = await ops.get(id); // 200, also when the export failed: see state
+          return Response.json(op, { headers: { "Retry-After": "5" } });
+        }
+
+        /** Runs in a worker process. The queue calls it again after a crash. */
+        export async function runExport(op: Operation, year: number): Promise<void> {
+          const parts: string[] = [];
+          for (let month = 1; month <= 12; month++) {
+            if (await ops.cancelRequested(op.id)) return ops.finish(op.id, "cancelled");
+            parts.push(await invoices.renderMonth(year, month));
+            await ops.setProgress(op.id, Math.floor((month * 100) / 12));
+          }
+          await ops.finish(op.id, "done", await files.put(op.id, parts));
+        }
+      roles: { op: [2, 8], client: [10, 10], api: [10, 14], start: [10, 14], ask: [16, 19], worker: [21, 29], work: [21, 29], cancel: [25, 25] }
+    again:
+      file: exports.ts
+      source: |
+        // client.ts: wait for it, or come back tomorrow with the same id
+        export async function wait(id: string, signal?: AbortSignal): Promise<Operation> {
+          for (;;) {
+            const res = await fetch(`/v1/operations/${id}`, { signal }); // aborting stops the waiting only
+            if (!res.ok) throw new Error(`operation ${id}: ${res.status}`);
+            const op = (await res.json()) as Operation;
+            if (op.state !== "queued" && op.state !== "running") return op;
+            const seconds = Number(res.headers.get("Retry-After") ?? 5);
+            await new Promise((r) => setTimeout(r, seconds * 1000));
+          }
+        }
+    cost:
+      before: { text: "3 exports and no file", value: 0.9 }
+      after: { text: "1 export, found again", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'A promise nobody holds'
+      note: 'An async handler keeps running after the client has gone, unless you listen for it. You could start the export and not wait for it, but then an error has nobody to tell and a restart loses the work. Keep the id of the operation in the address or in `localStorage`, so that the page finds it after a reload.'
+      seenIn: '`AbortSignal`. BullMQ and `pg-boss` as queues. `event.waitUntil` in workers, which extends a request by a little and is no queue either.'
+
+  rust:
+    before:
+      file: exports.rs
+      source: |
+        // exports.rs: POST /v1/exports builds the file and returns it
+        async fn export(
+            State(app): State<App>,
+            Query(q): Query<Year>,
+        ) -> Result<Vec<u8>, AppError> {
+            let file = app.invoices.render(q.year).await?; // one month: 5 s
+            Ok(file)
+        }
+
+        pub fn app(state: App) -> Router {
+            Router::new()
+                .route("/v1/exports", post(export))
+                .layer(TimeoutLayer::new(Duration::from_secs(60)))
+                .with_state(state)
+        }
+      roles: { client: [2, 5], api: [2, 6], worker: [6, 6], proxy: [13, 13] }
+      change:
+        - { line: 6, replace: '    let file = app.invoices.render(q.year).await?; // twelve months, big shop: 6 minutes' }
+        - { line: 13, replace: '        .layer(TimeoutLayer::new(Duration::from_secs(900))) // and the proxy, and the browser?' }
+    after:
+      file: exports.rs
+      source: |
+        // exports.rs: the reply is a receipt, and the work has a name
+        #[derive(Serialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum Progress {
+            Queued,
+            Running { progress: u8 }, // percent
+            Done { result_url: String },
+            Failed { error: Problem },
+            Cancelled,
+        }
+
+        #[derive(Serialize)]
+        struct Operation {
+            id: String,
+            #[serde(flatten)]
+            state: Progress,
+        }
+
+        async fn start_export(
+            State(app): State<App>,
+            headers: HeaderMap,
+            Query(q): Query<Year>,
+        ) -> Result<impl IntoResponse, AppError> {
+            let key = header(&headers, "idempotency-key")?; // a second click returns the same operation
+            let op = app.ops.create(key, "export", q.year).await?;
+            let place = format!("/v1/operations/{}", op.id);
+            Ok((StatusCode::ACCEPTED, [(LOCATION, place)], Json(op)))
+        }
+
+        async fn get_operation(
+            State(app): State<App>,
+            Path(id): Path<String>,
+        ) -> Result<impl IntoResponse, AppError> {
+            let op = app.ops.get(&id).await?; // 200, also when the export failed: see state
+            Ok(([(RETRY_AFTER, "5")], Json(op)))
+        }
+
+        /// Runs in a worker process. The queue calls it again after a crash.
+        async fn run_export(app: &App, id: &str, year: i32) -> Result<(), AppError> {
+            let mut file = Vec::new();
+            for month in 1..=12 {
+                if app.ops.cancel_requested(id).await? {
+                    return app.ops.cancelled(id).await;
+                }
+                app.invoices.render_month(&mut file, year, month).await?;
+                app.ops.progress(id, month * 100 / 12).await?;
+            }
+            let url = app.files.put(id, file).await?;
+            app.ops.done(id, url).await
+        }
+      roles: { op: [2, 17], client: [19, 22], api: [19, 28], start: [19, 28], ask: [30, 36], worker: [38, 49], work: [38, 49], cancel: [42, 44] }
+    again:
+      file: exports.rs
+      source: |
+        // client.rs: wait for it, or come back tomorrow with the same id
+        async fn wait(http: &reqwest::Client, url: &str) -> reqwest::Result<serde_json::Value> {
+            loop {
+                let reply = http.get(url).send().await?.error_for_status()?;
+                let pause = reply.headers().get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(5);
+                let op: serde_json::Value = reply.json().await?;
+                if !matches!(op["state"].as_str(), Some("queued" | "running")) {
+                    return Ok(op);
+                }
+                tokio::time::sleep(Duration::from_secs(pause)).await;
+            }
+        }
+    cost:
+      before: { text: "3 exports and no file", value: 0.9 }
+      after: { text: "1 export, found again", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'A dropped future stops'
+      note: 'When a client disconnects, hyper drops the handler''s future, and the export ends at its next `.await`. `tokio::spawn` lets it go on, and a restart still loses it. An enum fits the operation well: a result exists only in `Done` and an error only in `Failed`, so nobody can read one that is not there.'
+      seenIn: '`tokio::spawn`. `tower_http::timeout::TimeoutLayer`. `#[serde(tag = "state")]`.'
+
+walk:
+  - text: The client asks for the export. The server checks the input, stores an operation and answers 202 in a few milliseconds. The reply says where to look.
+    nodes: [client, api, op]
+    edges: [client>api, api>op]
+    role: start
+  - text: The operation is a thing like any other. It has an id, a state and a progress. It outlives the connection, the browser tab and a deploy.
+    nodes: [op]
+    edges: []
+    role: op
+  - text: A worker does the work in steps and writes down how far it is. If it crashes, another one takes over.
+    nodes: [op, worker]
+    edges: [op>worker]
+    role: work
+  - text: The client asks now and then. Each question is a short call, so no proxy cuts it. The server says how long to wait before the next one.
+    nodes: [client, api]
+    edges: [client>api]
+    role: ask
+  - text: Cancel is a wish written on the operation. The worker reads it between two steps and stops.
+    nodes: [op, worker]
+    edges: [op>worker]
+    role: cancel
+
+checks:
+  overview:
+    question: "An export takes six minutes. What should `POST /v1/exports` return?"
+    options:
+      - text: "At once a 202 with the id of an operation, which the client can look up later."
+        correct: true
+        why: Right. The client has a receipt. Whatever happens to its connection, it can find the work again.
+      - text: The file, after six minutes.
+        why: Every proxy, browser and phone on the way would have to keep the connection open for that long.
+      - text: "A 200 with \"export started\", and an email later."
+        why: The email is a good extra. Without an id, the client cannot ask, cancel or show progress.
+  engineer:
+    question: "An export failed because of a broken invoice. What does `GET /v1/operations/op_12` return?"
+    options:
+      - text: "200, with state \"failed\" and the error in the body."
+        correct: true
+        why: Right. The question "how is it going?" was answered well. The answer is that the work failed.
+      - text: 500, because the export failed.
+        why: Then the client cannot tell a failed export from a failed look-up, and it may ask again for ever.
+      - text: 404, since there is no file.
+        why: The operation exists. Only its result does not.
+  deep:
+    question: "The client sent `POST /v1/exports` and lost the 202 on the way. It has no id. How does it avoid a second export?"
+    options:
+      - text: It sends the POST again with the same idempotency key and gets the same operation.
+        correct: true
+        why: Right. An operation solves the long wait. The first, short call needs a key like any other write.
+      - text: It cannot, so exports must be cheap enough to run twice.
+        why: The key exists for this purpose. Also offer a list of running operations, so that people can find theirs.
+      - text: It waits six minutes and asks for the file by its date.
+        why: It does not know whether the request arrived at all.
+
+reference:
+  roles:
+    - role: Operation
+      example: "/v1/operations/op_12"
+      job: A record of the work with id, state, progress, and in the end a result or an error.
+    - role: 202 Accepted
+      example: "with a Location header"
+      job: Says that the work was taken on, and promises nothing about its success.
+    - role: Worker
+      example: a process that reads from a queue
+      job: Does the work in steps that can be repeated, and records them.
+    - role: Polling
+      example: "GET every 5 seconds"
+      job: The simplest way to learn the state. It works through every proxy.
+  useWhen:
+    - Work that can take longer than a person or a proxy wants to wait. Google's guide suggests ten seconds as the line.
+    - Work that costs money or load, where a second start would hurt.
+    - When some calls are fast and some slow, answer all of them with an operation. The fast ones come back already done.
+  avoidWhen:
+    - Do not wrap calls that take 200 ms. Each client then needs a loop for nothing.
+    - Do not hide a slow query behind it. If an index makes it fast, add the index.
+  tradeoffs:
+    - Clients need more code, at least a loop and a place to keep the id. A helper in your client library takes that away.
+    - You need a store, a worker and a rule for old operations. Keep them for a while after the end, 30 days for example.
+    - Short waits between questions show progress sooner and cost calls. Let the server set the wait, so you can change it.
+  lookalikes:
+    - name: Webhook
+      how: The server calls the client when the work is done. It saves the polling, and the client still needs the operation for a missed call.
+    - name: Streaming the reply
+      how: Sends parts as they are ready and keeps the connection busy. It does not survive a closed laptop.
+    - name: Background thread
+      how: Hides the wait and loses the work at the next restart, with nobody to tell.
+---
+
+## [concept] Work that takes minutes
+
+**When work takes longer than a request should, answer at once with a receipt. The work becomes a thing with an id. The client can ask how far it is, cancel it, and find it again after its connection has gone.**
+
+Such a thing is called an <Term id="api-operation">operation</Term>. The first reply has the status <Term id="http-202-accepted">202 Accepted</Term>, which means "taken on, not done yet".
+
+<Depth level={2}>
+The gain is that two lifetimes come apart. A connection lives for seconds and breaks for reasons you do not control. Work lives as long as it needs. As long as they are tied together, every break of the first one costs you the second.
+</Depth>
+
+<Depth level={3}>
+HTTP says that 202 is noncommittal on purpose, and that there is no way to send a later status code for the same request. So the reply should point to something that can be asked. Google's guide builds on this: `done`, then either `response` or `error`, and an error that prevents the start is returned at once and not inside an operation.
+</Depth>
+
+## [problem] An export inside a request
+
+The shop platform exports invoices as a file. For one month it takes five seconds. The handler collects the rows, builds the file and returns it. There is nothing to store, and no worker to run.
+
+<Depth level={2}>
+Five seconds are already near the limit of what works. The server has a timeout of 60 seconds, the proxy in front of it has one too, and so does the customer's program. Each was set by someone else, and none of them knows about the others.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** let customers export the invoices of a full year.
+
+For a big shop that takes six minutes. The proxy hangs up after one. The customer sees an error and presses the button again. The server did not notice that anyone left, so now two exports are running, then three.
+
+The marked lines are the usual answer: raise the timeout. There are four more timeouts on the way, and one of them is in the customer's office.
+
+<Depth level={2}>
+Even if you find them all, the connection has to live for six minutes. Laptops go to sleep, phones change networks, and you deploy. A request that lasts six minutes will meet one of these often enough to fill your support inbox.
+</Depth>
+
+<Depth level={3}>
+Whether the work stops when the client leaves depends on your runtime. Some servers never notice. Others cancel the handler, and then the work is thrown away at 90 percent. Neither is what the customer wants, and the client cannot see which of the two happened.
+</Depth>
+
+## [morph] Give the work a name
+
+Drag the slider. The API stores an operation and answers. A worker does the export. The laptop keeps an id, and asks from time to time.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Starting is a write, so it takes an [idempotency key](/api-design/idempotency-keys/). A double click then returns the same operation. Check everything you can before you answer 202: the year, the rights, the limits. An error after two seconds is better than an operation that fails after two minutes.
+
+The result is a link to a file. Large results belong into [object storage](/system-design/blob-pipelines/), and the link should expire.
+</Depth>
+
+<Depth level={3}>
+The worker may crash, and the queue then runs the job again. Make its steps repeatable, for example one file per month under a fixed name. Give a job a lease that the worker renews, so that a dead one is noticed. Without that, an operation stays at "running" for ever, which is the most common fault of this design.
+
+Check rights on every look-up as well. Operation ids travel in logs and links, and the result behind them is somebody's bookkeeping.
+</Depth>
+
+## [walk] Follow one export
+
+From the click to the file, with a closed laptop on the way. Step through it with the numbered buttons.
+
+## [again] A full year, the second time
+
+The customer asks for the year and gets a receipt in a moment. The page shows a bar. The customer closes the laptop, opens it on the train, and the page asks for the same id. The file is ready.
+
+The code on the right is the client's part. It is one loop, and it belongs in your client library.
+
+<Depth level={2}>
+Offer a list as well: `GET /v1/operations?state=running`. People lose ids. A page that says "your exports" is worth more than any progress bar.
+</Depth>
+
+<Depth level={3}>
+<Term id="api-polling">Polling</Term> sounds wasteful and rarely is. A question every five seconds for six minutes makes 72 small reads by primary key. If you want fewer, let the server hold the question open for up to 30 seconds and answer when the state changes. That stays below the usual timeouts and needs no new protocol.
+</Depth>
+
+## [play] Export a year, and close the laptop
+
+The same export runs in two designs. On top, one long request. Below, an operation. Set how long the work takes and when the proxy hangs up, then disturb both.
+
+Predict first, then start both.
+
+## [lens] How each language does it
+
+What happens to work when its client leaves is different in each language. In none of them does the work survive a restart unless you have stored it.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-long-running-operations" />
+
+### The whole conversation
+
+```http
+POST /v1/exports?year=2026
+Idempotency-Key: "5f0c..."
+
+HTTP/1.1 202 Accepted
+Location: /v1/operations/op_12
+
+{ "id": "op_12", "state": "queued", "progress": 0 }
+```
+
+```http
+GET /v1/operations/op_12
+
+HTTP/1.1 200 OK
+Retry-After: 5
+
+{ "id": "op_12", "state": "running", "progress": 41 }
+```
+
+```http
+POST /v1/operations/op_12/cancel
+
+HTTP/1.1 202 Accepted
+
+{ "id": "op_12", "state": "running", "progress": 41 }
+```
+
+Cancelling is a wish too. The work may already be done when it arrives, so the client reads the state to learn how it ended.
