@@ -1,0 +1,503 @@
+---
+title: "CUBIC, BBR, ECN and bufferbloat"
+track: networking
+group: Congestion
+order: 20
+summary: A sender that waits for a loss fills every buffer it meets, and everyone behind it waits. BBR measures the path instead, and a smart queue gives the signal early.
+intent: Explain why one big upload makes small requests slow, and decide whether to change the sender or the queue.
+changeRequest: "Upload the camera footage during opening hours. Card payments must still finish in under half a second."
+languages: [go, python, typescript, rust]
+glossary: [bufferbloat, cubic-congestion-control, bbr-congestion-control, explicit-congestion-notification, active-queue-management, fq-codel, cwnd, bdp]
+
+prerequisites: [networking/tcp-congestion-control]
+skills: [networking, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: networking-congestion-modern
+  scenarios:
+    - try: "Press Double the buffer twice."
+      notice: "The upload stays at 2.50 MB/s. The payments get slower with each step, until the terminal gives up."
+    - try: "Choose Footage uses BBR. Then let the tablet upload too."
+      notice: "Alone, BBR leaves the queue nearly empty. One other upload with CUBIC fills it again, and your payments wait for that one."
+    - try: "Choose FQ-CoDel and change the buffer."
+      notice: "The payments stay near 120 ms at every size and with every sender. With ECN the router marks packets, and nothing is lost."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: upload
+      kind: client
+      before: { x: 12, y: 50, w: 112, h: 56, title: footage, sub: sends it all }
+      after:  { x: 12, y: 104, w: 112, h: 56, title: footage, sub: at that rate }
+    - id: pay
+      kind: client
+      before: { x: 12, y: 170, w: 112, h: 56, title: payment, sub: a few packets }
+      after:  { x: 12, y: 196, w: 112, h: 56, title: payment, sub: hardly waits }
+    - id: queue
+      kind: context
+      before: { x: 188, y: 40, w: 190, h: 196, title: the line, sub: 20 Mbit/s }
+      after:  { x: 204, y: 104, w: 136, h: 56, title: queue, sub: nearly empty }
+    - id: model
+      kind: strategy
+      appears: after
+      before: { x: 12, y: 12, w: 136, h: 56, title: "" }
+      after:  { x: 12, y: 12, w: 136, h: 56, title: path model, sub: rate and RTT }
+    - id: bank
+      kind: concrete
+      before: { x: 440, y: 110, w: 108, h: 56, title: far side, sub: "storage, bank" }
+      after:  { x: 424, y: 104, w: 124, h: 56, title: far side, sub: "storage, bank" }
+  edges:
+    - { from: upload, to: queue }
+    - { from: pay, to: queue }
+    - { from: queue, to: bank }
+    - { from: model, to: upload }
+
+code:
+  go:
+    before:
+      file: footage.go
+      source: |
+        // footage.go: sends the camera footage of a shop to storage
+        func Upload(ctx context.Context, addr string, footage io.Reader) error {
+            var dialer net.Dialer
+            conn, err := dialer.DialContext(ctx, "tcp", addr)
+            if err != nil {
+                return err
+            }
+            defer conn.Close()
+            _, err = io.Copy(conn, footage)
+            return err
+        }
+      roles: { upload: [9, 9], queue: [9, 9], pay: [9, 9], bank: [4, 4] }
+      change:
+        - { line: 9, replace: '    // 1 MB/s: too much for some shops, too little for others' }
+        - { after: 9, add: ['    _, err = io.Copy(conn, throttle(footage, 1_000_000))'] }
+    after:
+      file: footage.go
+      source: |
+        // footage.go: sends the camera footage of a shop to storage
+        // background opens connections that must not fill the queue of the line.
+        var background = net.Dialer{
+            Control: func(_, _ string, raw syscall.RawConn) error {
+                var failed error
+                err := raw.Control(func(fd uintptr) {
+                    failed = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
+                })
+                return errors.Join(err, failed)
+            },
+        }
+
+        func Upload(ctx context.Context, addr string, footage io.Reader) error {
+            conn, err := background.DialContext(ctx, "tcp", addr)
+            if err != nil {
+                return err
+            }
+            defer conn.Close()
+            _, err = io.Copy(conn, footage)
+            return err
+        }
+      roles: { upload: [13, 21], queue: [19, 19], model: [3, 11], pay: [2, 2], bank: [14, 14], choose: [6, 8], open: [14, 17], send: [19, 19] }
+    again:
+      file: jobs.go
+      source: |
+        // jobs.go: every other background job of the shop uses the same dialer
+        var backgroundHTTP = &http.Client{
+            Transport: &http.Transport{DialContext: background.DialContext},
+        }
+
+        func SendStockReport(ctx context.Context, url string, report io.Reader) error {
+            req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, report)
+            if err != nil {
+                return err
+            }
+            resp, err := backgroundHTTP.Do(req)
+            if err != nil {
+                return err
+            }
+            return resp.Body.Close()
+        }
+    cost:
+      before: { text: "payments take 716 ms while footage uploads", value: 0.8 }
+      after: { text: "payments take about 120 ms", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: One socket option
+      note: '`net.Dialer.Control` runs before the socket connects, which is the right moment for an option like this. The constants come from `golang.org/x/sys/unix` and exist only on Linux, so the file needs a build tag. Everything that takes a `DialContext`, for example `http.Transport`, can share the dialer.'
+      seenIn: '`net.Dialer.Control` and `net.ListenConfig.Control`. A listener passes its algorithm on to the connections that it accepts.'
+
+  python:
+    before:
+      file: footage.py
+      source: |
+        # footage.py: sends the camera footage of a shop to storage
+        import socket
+        from typing import BinaryIO
+
+
+        def upload(address: tuple[str, int], footage: BinaryIO) -> None:
+            with socket.create_connection(address, timeout=30) as conn:
+                conn.sendfile(footage)
+      roles: { upload: [8, 8], queue: [8, 8], pay: [8, 8], bank: [7, 7] }
+      change:
+        - { line: 8, replace: '        # 1 MB/s: too much for some shops, too little for others' }
+        - { after: 8, add: ['        send_throttled(conn, footage, bytes_per_second=1_000_000)'] }
+    after:
+      file: footage.py
+      source: |
+        # footage.py: sends the camera footage of a shop to storage
+        import socket
+        from typing import BinaryIO
+
+
+        def background_connection(address: tuple[str, int]) -> socket.socket:
+            """A connection that must not fill the queue of the line."""
+            conn = socket.create_connection(address, timeout=30)
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b"bbr")
+            except OSError:
+                conn.close()
+                raise
+            return conn
+
+
+        def upload(address: tuple[str, int], footage: BinaryIO) -> None:
+            with background_connection(address) as conn:
+                conn.sendfile(footage)
+      roles: { upload: [17, 19], queue: [19, 19], model: [6, 14], pay: [7, 7], bank: [8, 8], choose: [10, 10], open: [18, 18], send: [19, 19] }
+    again:
+      file: jobs.py
+      source: |
+        # jobs.py: every other background job of the shop uses the same helper
+        import ssl
+        from pathlib import Path
+
+        from footage import background_connection
+
+
+        def send_stock_report(host: str, report: Path) -> None:
+            context = ssl.create_default_context()
+            with background_connection((host, 6514)) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as conn:
+                    conn.sendall(report.read_bytes())
+    cost:
+      before: { text: "payments take 716 ms while footage uploads", value: 0.8 }
+      after: { text: "payments take about 120 ms", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: One socket option
+      note: '`socket.TCP_CONGESTION` exists on Linux only. The option can be set after the connection is open, and the kernel changes the algorithm at that point. An unknown name raises `FileNotFoundError`, because the kernel answers with `ENOENT`.'
+      seenIn: 'The `socket` module. For asyncio, set the option on the socket first and hand it over with `asyncio.open_connection(sock=...)`.'
+
+  typescript:
+    before:
+      file: footage.ts
+      source: |
+        // footage.ts: sends the camera footage of a shop to storage
+        import { connect } from "node:net";
+        import type { Readable } from "node:stream";
+        import { pipeline } from "node:stream/promises";
+
+        export async function upload(host: string, port: number, footage: Readable): Promise<void> {
+          await pipeline(footage, connect(port, host));
+        }
+      roles: { upload: [7, 7], queue: [7, 7], pay: [7, 7], bank: [7, 7] }
+      change:
+        - { line: 7, replace: '  // 1 MB/s: too much for some shops, too little for others' }
+        - { after: 7, add: ['  await pipeline(footage, throttle(1_000_000), connect(port, host));'] }
+    after:
+      file: footage.ts
+      source: |
+        // footage.ts: sends the camera footage of a shop to storage
+        // Node.js has no option for the algorithm. The container sets it for all its sockets:
+        //   docker run --sysctl net.ipv4.tcp_congestion_control=bbr footage
+        import { readFile } from "node:fs/promises";
+        import { connect } from "node:net";
+        import type { Readable } from "node:stream";
+        import { pipeline } from "node:stream/promises";
+
+        /** Fails at the start of the program, and not during opening hours. */
+        export async function requireBbr(): Promise<void> {
+          const name = await readFile("/proc/sys/net/ipv4/tcp_congestion_control", "utf8");
+          if (name.trim() !== "bbr") {
+            throw new Error(`uploads would use ${name.trim()} and fill the queue`);
+          }
+        }
+
+        export async function upload(host: string, port: number, footage: Readable): Promise<void> {
+          await pipeline(footage, connect(port, host));
+        }
+      roles: { upload: [17, 19], queue: [18, 18], model: [2, 3], pay: [9, 9], bank: [18, 18], choose: [2, 3], open: [18, 18], send: [18, 18] }
+    again:
+      file: jobs.ts
+      source: |
+        // jobs.ts: the other background jobs run in the same container, so they need no change
+        import { createReadStream } from "node:fs";
+        import { requireBbr, upload } from "./footage";
+
+        await requireBbr();
+        await upload("storage.internal", 9000, createReadStream("/data/footage.mp4"));
+        await upload("reports.internal", 9100, createReadStream("/data/stock.csv"));
+    cost:
+      before: { text: "payments take 716 ms while footage uploads", value: 0.8 }
+      after: { text: "payments take about 120 ms", value: 0.14 }
+    lens:
+      need: 1
+      needLabel: Set it outside
+      note: 'Node.js exposes `setNoDelay` and keep-alive, but no way to choose the congestion control. Set it for the container, or for one destination with `ip route ... congctl bbr`. The setting belongs to the network namespace, so it does not touch other containers.'
+      seenIn: 'Container settings such as `docker run --sysctl`, and `sysctls` in the security context of a Kubernetes pod.'
+
+  rust:
+    before:
+      file: footage.rs
+      source: |
+        // footage.rs: sends the camera footage of a shop to storage
+        use std::io::{self, Read};
+        use std::net::{TcpStream, ToSocketAddrs};
+
+        pub fn upload(addr: impl ToSocketAddrs, mut footage: impl Read) -> io::Result<u64> {
+            let mut conn = TcpStream::connect(addr)?;
+            io::copy(&mut footage, &mut conn)
+        }
+      roles: { upload: [7, 7], queue: [7, 7], pay: [7, 7], bank: [6, 6] }
+      change:
+        - { line: 7, replace: '    // 1 MB/s: too much for some shops, too little for others' }
+        - { after: 7, add: ['    io::copy(&mut Throttle::new(footage, 1_000_000), &mut conn)'] }
+    after:
+      file: footage.rs
+      source: |
+        // footage.rs: sends the camera footage of a shop to storage
+        use std::io::{self, Read};
+        use std::net::{TcpStream, ToSocketAddrs};
+
+        use socket2::SockRef;
+
+        /// A connection that must not fill the queue of the line.
+        pub fn background(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
+            let conn = TcpStream::connect(addr)?;
+            SockRef::from(&conn).set_tcp_congestion(b"bbr")?;
+            Ok(conn)
+        }
+
+        pub fn upload(addr: impl ToSocketAddrs, mut footage: impl Read) -> io::Result<u64> {
+            let mut conn = background(addr)?;
+            io::copy(&mut footage, &mut conn)
+        }
+      roles: { upload: [14, 17], queue: [16, 16], model: [7, 12], pay: [7, 7], bank: [9, 9], choose: [10, 10], open: [15, 15], send: [16, 16] }
+    again:
+      file: jobs.rs
+      source: |
+        // jobs.rs: every other background job of the shop uses the same function
+        use std::fs::File;
+        use std::io;
+
+        pub fn send_stock_report(path: &str) -> io::Result<()> {
+            let mut conn = footage::background("reports.internal:9100")?;
+            io::copy(&mut File::open(path)?, &mut conn)?;
+            Ok(())
+        }
+    cost:
+      before: { text: "payments take 716 ms while footage uploads", value: 0.8 }
+      after: { text: "payments take about 120 ms", value: 0.14 }
+    lens:
+      need: 2
+      needLabel: One socket option
+      note: 'The standard library has no call for it. `socket2` does, with its `all` feature, on Linux and FreeBSD. `SockRef` borrows the socket, so the `TcpStream` stays what it was. The same works for a tokio `TcpStream`.'
+      seenIn: '`socket2::Socket::set_tcp_congestion`, reached through `SockRef`.'
+
+walk:
+  - text: The upload asks the kernel for another way to control its speed. Only this connection changes. Payments and everything else keep the default.
+    nodes: [upload, model]
+    edges: [model>upload]
+    role: choose
+  - text: At the start the kernel sends faster and faster until the rate of the ACKs stops growing. That rate is the bandwidth of the path. The shortest round trip that it saw is the path without a queue.
+    nodes: [model, upload, queue]
+    edges: [model>upload, upload>queue]
+    role: open
+  - text: From then on it sends at the measured rate, a little faster now and then to see if more has become free. The line stays busy, and the queue in front of it stays nearly empty.
+    nodes: [upload, queue, bank]
+    edges: [upload>queue, queue>bank]
+    role: send
+  - text: A payment arrives at the router and finds almost nothing in front of it. Its three round trips take about 120 ms, as if there were no upload.
+    nodes: [pay, queue, bank]
+    edges: [pay>queue, queue>bank]
+    role: send
+
+checks:
+  overview:
+    question: "During a big upload, every other request on the same line becomes slow, although hardly a packet is lost. What is the usual reason?"
+    options:
+      - text: The upload keeps a large buffer in front of the slow line full, and every packet waits behind it.
+        correct: true
+        why: Right. This is bufferbloat. The delay is the size of the queue divided by the speed of the line.
+      - text: The upload takes all the bandwidth, so nothing else gets through.
+        why: Small requests need almost no bandwidth, and they do get through. They only wait for their turn.
+      - text: The router is too slow to handle so many packets.
+        why: A router can forward far more than a slow line carries. The packets wait for the line.
+  engineer:
+    question: "Your uploader now uses BBR. In one shop the payments are still slow during the evening, when the staff's tablets back up their photos. What helps?"
+    options:
+      - text: Put FQ-CoDel on the router in front of the slow line.
+        correct: true
+        why: Right. The tablets still fill the shared queue. A queue per connection keeps the payments apart from any sender.
+      - text: Give the router a larger buffer, so that all of them fit.
+        why: The tablets' uploads fill the new room too, and the wait gets longer.
+      - text: Use BBR for the payments as well.
+        why: A payment is a few packets. Its time goes into waiting in the queue, and its own algorithm cannot shorten that.
+  deep:
+    question: "ECN is turned on at both ends, but the router in front of the slow line has a plain queue that drops when it is full. What changes for the payments?"
+    options:
+      - text: Nothing. Only a queue with an early signal sets the mark, and this one never does.
+        correct: true
+        why: Right. ECN is a way to deliver the signal. When it is given is up to the queue, for example CoDel.
+      - text: The queue stays short, because the sender hears of congestion one round trip earlier.
+        why: Nobody marks anything before the queue is full. The sender still learns from the loss.
+      - text: The payments fail, because the router drops packets with ECN bits.
+        why: A router that does not support ECN forwards the bits unchanged. Some old devices did mistreat them, but that is a fault and not the rule.
+
+reference:
+  roles:
+    - role: Loss-based sender
+      example: CUBIC, Reno
+      job: Grows until a packet is lost, so it fills the buffer at the slowest point of the path.
+    - role: Model-based sender
+      example: BBR
+      job: Measures bandwidth and shortest round trip, and sends at that rate.
+    - role: Queue at the slow line
+      example: a router, a modem, a rate limiter
+      job: Holds the packets that wait. Its length is the delay for everyone.
+    - role: Early signal
+      example: CoDel, with a drop or an ECN mark
+      job: Tells the sender to slow down while the wait is still a few milliseconds.
+  useWhen:
+    - Ping is good on a quiet line and bad during a transfer. Then you have a full queue.
+    - Bulk transfers share a slow line with requests that people wait for.
+    - A long path with occasional random loss gives far less than its bandwidth. A sender that does not take each loss for congestion can help.
+  avoidWhen:
+    - Do not switch a whole fleet to BBR without measuring. Compare throughput, retransmissions and the effect on others.
+    - Do not add buffer to cure slow requests during uploads. It makes them slower.
+  tradeoffs:
+    - Changing the sender is one line of code, but it helps only against your own traffic.
+    - Changing the queue helps against everyone, but you need access to the device in front of the slow line.
+    - A very small buffer keeps the delay low, and with CUBIC the line then idles after each loss.
+  lookalikes:
+    - name: Flow control
+      how: Protects the receiver's buffer. It says nothing about the queues on the way.
+    - name: Rate limiting in the application
+      how: A fixed number of bytes per second. It is right for one line speed and wrong for the next.
+    - name: Traffic priorities
+      how: A router can send payments first. That also works, if somebody classifies the traffic and the router is yours.
+---
+
+## [concept] CUBIC, BBR, ECN and bufferbloat
+
+**The common congestion control waits for a lost packet before it slows down. So it fills the buffer in front of the slowest line, and every other packet has to wait behind it.**
+
+There are two ways out. The sender can measure the path and stop at the right speed, as BBR does. Or the queue can speak up early, before it is full.
+
+<Depth level={2}>
+The delay is easy to work out: bytes in the queue divided by the speed of the line. With 512 KB in front of a 20 Mbit/s line that is about 210 ms, for each round trip. A buffer that is too large for its line has a name, <Term id="bufferbloat">bufferbloat</Term>.
+</Depth>
+
+<Depth level={3}>
+[Reno's rules](/networking/tcp-congestion-control/) recover slowly on fast, long paths, one segment per round trip. <Term id="cubic-congestion-control">CUBIC</Term> (RFC 9438) cuts the window to 70% and grows it back along the curve W(t) = 0.4 (t − K)³ + W<sub>max</sub>. It climbs fast, lingers near the size where the last loss came, and then probes further. The curve depends on time and not on round trips. The signal is still a loss, so the buffer still fills.
+</Depth>
+
+## [problem] Footage goes out at night
+
+Each shop of a chain uploads the footage of its cameras to storage. The program opens a connection and copies the files into it. The kernel takes care of the speed.
+
+It runs at night, when nobody pays by card. It uses the whole line, and that is what it should do.
+
+<Depth level={2}>
+The hidden assumption is that TCP shares a line fairly, so a small request next to an upload will be fine. TCP shares bandwidth, more or less. It makes no promise about waiting time.
+</Depth>
+
+<Depth level={3}>
+The queue is not in the shop's computer. It forms where a fast network meets a slow one, usually in the router or modem at the start of the uplink. None of the shop's programs can see it, except through a longer round trip.
+</Depth>
+
+## [pain] The upload moves into the day
+
+**Change request:** upload the camera footage during opening hours. Card payments must still finish in under half a second.
+
+Payments need three round trips and a few packets. Next to the upload they take 0.7 seconds, and over a second in shops with a larger buffer. The line shows no errors, and the upload runs at full speed.
+
+The quick fix is a fixed limit in the uploader. It has to be right for each shop, and it wastes the line at night.
+
+<Depth level={2}>
+Some shops ask their provider for a router with more buffer, since dropped packets sound like the problem. It gets worse. The line was already busy all the time, so the upload cannot get faster, and the queue gets longer.
+</Depth>
+
+<Depth level={3}>
+To keep a line busy, a CUBIC sender needs a buffer of about 43% of the <Term id="bdp">bandwidth-delay product</Term>, so that the window still covers the path after a cut to 70%. Here that is 43 KB. Everything above it is only delay. With many independent flows even less is enough.
+</Depth>
+
+## [morph] From filling the line to matching it
+
+Drag the slider. The line turns out to have a queue in front of it, and the upload gets a small model of the path: how fast it is, and how long a round trip takes when nothing waits.
+
+In the code, one socket option asks the kernel for <Term id="bbr-congestion-control">BBR</Term>. The payments keep the default.
+
+<Depth level={2}>
+The option is `TCP_CONGESTION`, and the kernel needs the `tcp_bbr` module. If it is missing, the call fails, and the program should say so. A silent fallback would bring the slow payments back, and nobody would know why.
+</Depth>
+
+<Depth level={3}>
+BBR version 1 in Linux keeps the highest delivery rate of the last 10 round trips and the lowest round trip of the last 10 seconds. It paces packets at about that rate and allows two bandwidth-delay products in flight. For one round trip in eight it sends 25% faster, and in the next 25% slower to drain what it added. Every 10 seconds it cuts down to four packets for 200 ms, to see the path without a queue.
+</Depth>
+
+## [walk] Follow one upload and one payment
+
+The upload starts, finds its speed, and then a customer pays.
+
+<Depth level={3}>
+Version 1 has no direct reaction to loss. In a buffer that is small compared with the path, its two bandwidth-delay products do not fit, so it loses many packets and pushes CUBIC flows aside. In a very deep buffer CUBIC gets the larger share. Later versions react to loss and to ECN; the module in the mainline kernel is still version 1.
+</Depth>
+
+## [again] The next background job
+
+The shops also send stock reports. The job uses the same helper for its connections, and the payments do not notice it.
+
+There is one case that this does not solve: uploads that are not yours. For those, change the queue.
+
+<Depth level={2}>
+<Term id="fq-codel">FQ-CoDel</Term> gives each connection its own queue and takes turns. A payment waits for a packet or two, whatever the others do. An upload whose packets wait longer than 5 ms for a while gets a signal to slow down. On a Linux router it is one `tc qdisc` command. It must sit in front of the slowest line. If the modem behind it is slower, the queue forms there, so limit the router to a little less than the line's real speed.
+</Depth>
+
+<Depth level={3}>
+A signal can be a drop or a mark. With <Term id="explicit-congestion-notification">ECN</Term>, the sender sets two bits in the IP header to say that it understands marks. The queue changes them to "congestion experienced", the receiver reports it back, and the sender reacts as if a packet had been lost, with nothing to send again. Linux accepts ECN when the other side asks for it, and by default does not ask (`net.ipv4.tcp_ecn = 2`). Data centres go further: DCTCP (RFC 8257) looks at how many packets were marked and cuts the window in proportion.
+</Depth>
+
+## [play] Fill the queue, then empty it
+
+A shop uploads footage for a minute while customers pay by card. You choose the buffer, the sender's algorithm and the queue in the router.
+
+Predict first: what does a larger buffer change?
+
+## [lens] How each language meets it
+
+The kernel does the work in every language. What differs is whether your language lets you ask for it.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+A process without special rights may choose the algorithms in `net.ipv4.tcp_allowed_congestion_control`. BBR is marked as open to everyone in Linux, so once the module is loaded, any process can pick it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="networking-congestion-modern" />
+
+### See it on your own line
+
+- Run `ping` to a nearby host, then start a large upload. If the time climbs from 10 ms to several hundred, you have found the queue.
+- `ss -ti dst <host>` on the sender shows the algorithm, `cwnd`, `rtt` and `minrtt`. A large gap between `rtt` and `minrtt` is time spent in queues.
+- `sysctl net.ipv4.tcp_congestion_control` shows the default, and `tc -s qdisc` shows the queues of your own machine, with their drops and marks.
