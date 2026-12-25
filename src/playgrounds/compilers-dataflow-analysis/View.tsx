@@ -124,6 +124,7 @@ export default function DataflowPlayground() {
         .cda-top i.good { background: var(--good-bg); color: var(--good); border-color: var(--good); }
         .cda-top i.bad { background: var(--pain-bg); color: var(--pain); border-color: var(--pain); }
         .cda-block code { font-size: .7rem; line-height: 1.3; white-space: pre; background: none; padding: 0; border: 0; }
+        @media (max-width: 480px) { .cda-block { padding: 4px 6px; } .cda-block code { font-size: .62rem; } .cda-top { font-size: .78rem; } .cda-top i { font-size: .58rem; padding: 1px 3px; } }
         .cda-why { margin: 0; font-size: .94rem; border-left: 3px solid var(--accent); padding: 4px 10px; }
         .cda-why.bad { border-left-color: var(--pain); background: var(--pain-bg); }
         .cda-goals { list-style: none !important; padding-left: 0 !important; }
