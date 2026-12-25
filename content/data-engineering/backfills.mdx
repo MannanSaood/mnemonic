@@ -1,0 +1,547 @@
+---
+title: "Rebuilding the past"
+track: data-engineering
+group: Pipelines
+order: 12
+summary: "Fill old slices without breaking today's data or the source."
+intent: "Make hundreds of old days again with a limit on the load, away from the table that people read."
+changeRequest: "Discounts were counted wrongly for 400 days. Please correct the revenue report by tomorrow."
+languages: [go, python, typescript, rust]
+glossary: [backfill, backfill-side-table, table-swap, load-slice, bounded-concurrency]
+
+prerequisites: [data-engineering/orchestration, data-engineering/incremental-models]
+skills: [data-pipelines, operations]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-backfills
+  scenarios:
+    - try: "Predict, then start all 400 days at once."
+      notice: "It ends early, because it takes the shop's share of the database. Every checkout waits about twenty times as long."
+    - try: "Find the largest number of days at a time that the shop does not feel."
+      notice: "With the free capacity you set, there is one best number. Below it the database is idle, and above it customers pay for your speed."
+    - try: "Move the time to the middle of the backfill, and write into the live table."
+      notice: "Some bars follow the new rule and some the old one. Nothing on the report says which."
+    - try: "Write next to the live table."
+      notice: "The report stays old until the end and then changes once. At no time does it hold a mix."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: job
+      kind: context
+      before: { x: 12, y: 96, w: 120, h: 60, title: backfill, sub: 400 at once }
+      after:  { x: 12, y: 96, w: 120, h: 60, title: backfill, sub: 10 at a time }
+    - id: source
+      kind: concrete
+      before: { x: 214, y: 14, w: 132, h: 56, title: shop database, sub: overloaded }
+      after:  { x: 214, y: 14, w: 132, h: 56, title: shop database, sub: still quick }
+    - id: side
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 98, w: 132, h: 56, title: "" }
+      after:  { x: 214, y: 98, w: 132, h: 56, title: side table, sub: new rule only }
+    - id: live
+      kind: concrete
+      before: { x: 424, y: 98, w: 124, h: 56, title: live table, sub: half and half }
+      after:  { x: 424, y: 98, w: 124, h: 56, title: live table, sub: changes once }
+    - id: report
+      kind: client
+      before: { x: 424, y: 200, w: 124, h: 56, title: report, sub: a mix of rules }
+      after:  { x: 424, y: 200, w: 124, h: 56, title: report, sub: old, then new }
+  edges:
+    - { from: job, to: source, label: read }
+    - { from: job, to: side }
+    - { from: side, to: live, label: swap }
+    - { from: live, to: report }
+
+code:
+  go:
+    before:
+      file: backfill.go
+      source: |
+        // backfill.go: make the old days again
+        func Backfill(days []string, build func(day string) (int, error), live *sync.Map) {
+            var wg sync.WaitGroup
+            for _, day := range days {
+                wg.Add(1)
+                go func() {
+                    defer wg.Done()
+                    if total, err := build(day); err == nil {
+                        live.Store(day, total)
+                    }
+                }()
+            }
+            wg.Wait()
+        }
+      roles: { job: [3, 6], source: [8, 8], live: [9, 9], report: [9, 9] }
+      change:
+        - {"after": 5, "add": ["        // 400 days start here, on the database that takes the orders"]}
+        - {"after": 8, "add": ["                // the report is reading this table now"]}
+    after:
+      file: backfill.go
+      source: |
+        // backfill.go: old days go to a side table, a few at a time
+        type Table = map[string]int // day to revenue
+
+        func Backfill(days []string, limit int, side Table, build func(string) (int, error)) error {
+            var wg sync.WaitGroup
+            var mu sync.Mutex
+            var failed error
+            isDone := func(day string) bool { _, ok := side[day]; return ok }
+            todo := slices.DeleteFunc(slices.Clone(days), isDone) // made by a run before this one
+            slots := make(chan struct{}, limit)
+            for _, day := range todo {
+                slots <- struct{}{} // waits while `limit` days are running
+                wg.Add(1)
+                go func() {
+                    defer func() { <-slots; wg.Done() }()
+                    total, err := build(day)
+                    mu.Lock()
+                    defer mu.Unlock()
+                    if err != nil {
+                        failed = errors.Join(failed, fmt.Errorf("%s: %w", day, err))
+                        return
+                    }
+                    side[day] = total
+                }()
+            }
+            wg.Wait()
+            return failed
+        }
+
+        // Publish replaces the rebuilt days in one step. Readers see all of them or none.
+        func Publish(live *atomic.Pointer[Table], side Table) {
+            next := maps.Clone(*live.Load())
+            maps.Copy(next, side)
+            live.Store(&next)
+        }
+      roles: { job: [8, 12], skip: [8, 9], limit: [10, 15], source: [12, 16], side: [23, 23], live: [31, 35], swap: [31, 35], report: [34, 34] }
+    again:
+      file: compare.go
+      source: |
+        // compare.go: before the swap, list the days that moved more than expected
+        func Moved(old, side Table, percent int) []string {
+            var out []string
+            for day, now := range side {
+                was := old[day]
+                if diff := max(now-was, was-now); diff*100 > was*percent {
+                    out = append(out, day)
+                }
+            }
+            slices.Sort(out)
+            return out
+        }
+    cost:
+      before: { text: "400 readers on the shop's database", value: 0.95 }
+      after: { text: "10 readers, one swap", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every wrong rule"
+      note: "A buffered channel is the usual way to say \"at most this many\". `errgroup.Group` with `SetLimit` does the same and is shorter, but it returns only the first error, and here you want the list of days that failed. The list of days to do is made before the first goroutine starts, because reading a map while another goroutine writes to it is an error that can stop the program."
+      seenIn: "`golang.org/x/sync/errgroup`, `golang.org/x/sync/semaphore`, and `atomic.Pointer` as a stand-in for the swap of a table name."
+
+  python:
+    before:
+      file: backfill.py
+      source: |
+        # backfill.py: make the old days again
+        def backfill(days: list[str], build: Callable[[str], int], live: dict[str, int]) -> None:
+            with ThreadPoolExecutor(max_workers=len(days)) as pool:
+                for day, total in zip(days, pool.map(build, days)):
+                    live[day] = total
+      roles: { job: [3, 4], source: [4, 4], live: [5, 5], report: [5, 5] }
+      change:
+        - {"after": 2, "add": ["    # 400 days start here, on the database that takes the orders"]}
+        - {"after": 4, "add": ["            # the report is reading this table now"]}
+    after:
+      file: backfill.py
+      source: |
+        # backfill.py: old days go to a side table, a few at a time
+        Table = dict[str, int]  # day to revenue
+
+
+        def backfill(days: list[str], limit: int, side: Table, build: Callable[[str], int]) -> list[str]:
+            failed = []
+            todo = [day for day in days if day not in side]  # a run before this one made the rest
+            with ThreadPoolExecutor(max_workers=limit) as pool:
+                running = {pool.submit(build, day): day for day in todo}
+                for run in as_completed(running):
+                    day = running[run]
+                    try:
+                        side[day] = run.result()
+                    except Exception as err:
+                        failed.append(f"{day}: {err}")
+            return failed
+
+
+        class Live:
+            """The table that reports read."""
+
+            def __init__(self, table: Table) -> None:
+                self.table = table
+
+            def publish(self, side: Table) -> None:
+                """Replaces the rebuilt days in one step. Readers see all of them or none."""
+                self.table = self.table | side
+      roles: { job: [7, 9], skip: [7, 7], limit: [8, 8], source: [9, 9], side: [13, 13], live: [19, 27], swap: [19, 27], report: [27, 27] }
+    again:
+      file: compare.py
+      source: |
+        # compare.py: before the swap, list the days that moved more than expected
+        def moved(old: Table, side: Table, percent: int) -> list[str]:
+            return sorted(
+                day for day, now in side.items()
+                if abs(now - old.get(day, 0)) * 100 > old.get(day, 0) * percent
+            )
+    cost:
+      before: { text: "400 readers on the shop's database", value: 0.95 }
+      after: { text: "10 readers, one swap", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every wrong rule"
+      note: "`max_workers` is the limit. Threads suit this job, because each one waits for a database and holds no lock while it waits. `as_completed` hands over results in the order in which they end, so one slow day does not hide the failures behind it. `self.table | side` builds a new dictionary, and a reader who holds the old one keeps a complete old table."
+      seenIn: "`concurrent.futures`, Airflow's `airflow backfill create` with `--max-active-runs`, and table swaps in a warehouse."
+
+  typescript:
+    before:
+      file: backfill.ts
+      source: |
+        // backfill.ts: make the old days again
+        type Build = (day: string) => Promise<number>;
+
+        export async function backfill(days: string[], build: Build, live: Map<string, number>) {
+          await Promise.all(
+            days.map(async (day) => {
+              const total = await build(day);
+              live.set(day, total);
+            }),
+          );
+        }
+      roles: { job: [5, 10], source: [7, 7], live: [8, 8], report: [8, 8] }
+      change:
+        - {"after": 4, "add": ["  // 400 days start here, on the database that takes the orders"]}
+        - {"after": 7, "add": ["      // the report is reading this table now"]}
+    after:
+      file: backfill.ts
+      source: |
+        // backfill.ts: old days go to a side table, a few at a time
+        type Table = Map<string, number>; // day to revenue
+        type Build = (day: string) => Promise<number>;
+
+        export async function backfill(days: string[], limit: number, side: Table, build: Build) {
+          const failed: string[] = [];
+          const todo = days.filter((day) => !side.has(day)); // a run before this one made the rest
+          async function worker(): Promise<void> {
+            for (let day = todo.shift(); day !== undefined; day = todo.shift()) {
+              try {
+                side.set(day, await build(day));
+              } catch (err) {
+                failed.push(`${day}: ${String(err)}`);
+              }
+            }
+          }
+          await Promise.all(Array.from({ length: limit }, worker));
+          return failed;
+        }
+
+        export class Live {
+          constructor(public table: Table) {}
+
+          /** Replaces the rebuilt days in one step. Readers see all of them or none. */
+          publish(side: Table): void {
+            this.table = new Map([...this.table, ...side]);
+          }
+        }
+      roles: { job: [7, 17], skip: [7, 7], source: [11, 11], side: [11, 11], limit: [17, 17], live: [21, 26], swap: [21, 26], report: [26, 26] }
+    again:
+      file: compare.ts
+      source: |
+        // compare.ts: before the swap, list the days that moved more than expected
+        export function moved(old: Table, side: Table, percent: number): string[] {
+          return [...side]
+            .filter(([day, now]) => {
+              const was = old.get(day) ?? 0;
+              return Math.abs(now - was) * 100 > was * percent;
+            })
+            .map(([day]) => day)
+            .sort();
+        }
+    cost:
+      before: { text: "400 readers on the shop's database", value: 0.95 }
+      after: { text: "10 readers, one swap", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every wrong rule"
+      note: "`Promise.all(days.map(...))` starts everything at once, and it is the shortest thing to write. The limit comes from the number of workers: each takes the next day when it is done with one. `todo.shift()` needs no lock, since nothing else runs between two `await`s."
+      seenIn: "`Promise.all` over a few workers, the `p-limit` package, and the `max` setting of a database connection pool."
+
+  rust:
+    before:
+      file: backfill.rs
+      source: |
+        // backfill.rs: make the old days again
+        pub fn backfill(days: &[String], build: fn(&str) -> i64, live: &Mutex<BTreeMap<String, i64>>) {
+            thread::scope(|scope| {
+                for day in days {
+                    scope.spawn(move || {
+                        let total = build(day);
+                        live.lock().unwrap().insert(day.clone(), total);
+                    });
+                }
+            });
+        }
+      roles: { job: [3, 5], source: [6, 6], live: [7, 7], report: [7, 7] }
+      change:
+        - {"after": 4, "add": ["            // 400 days start here, on the database that takes the orders"]}
+        - {"after": 6, "add": ["                // the report is reading this table now"]}
+    after:
+      file: backfill.rs
+      source: |
+        // backfill.rs: old days go to a side table, a few at a time
+        pub type Table = BTreeMap<String, i64>; // day to revenue
+        type Build = fn(&str) -> Result<i64, String>;
+
+        pub fn backfill(days: &[String], limit: usize, side: &mut Table, build: Build) -> Vec<String> {
+            let todo: Vec<String> = days.iter().filter(|d| !side.contains_key(*d)).cloned().collect();
+            let next = AtomicUsize::new(0);
+            let results = Mutex::new(vec![]);
+            thread::scope(|scope| {
+                for _ in 0..limit {
+                    scope.spawn(|| {
+                        while let Some(day) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let result = build(day);
+                            results.lock().unwrap().push((day.clone(), result));
+                        }
+                    });
+                }
+            });
+            let mut failed = vec![];
+            for (day, result) in results.into_inner().unwrap() {
+                match result {
+                    Ok(total) => { side.insert(day, total); }
+                    Err(err) => failed.push(format!("{day}: {err}")),
+                }
+            }
+            failed
+        }
+
+        /// Replaces the rebuilt days in one step. Readers see all of them or none.
+        pub fn publish(live: &RwLock<Arc<Table>>, side: Table) {
+            let mut next = Table::clone(&live.read().unwrap());
+            next.extend(side);
+            *live.write().unwrap() = Arc::new(next);
+        }
+      roles: { job: [6, 12], skip: [6, 6], limit: [9, 11], source: [13, 13], side: [22, 22], live: [30, 34], swap: [30, 34], report: [33, 33] }
+    again:
+      file: compare.rs
+      source: |
+        // compare.rs: before the swap, list the days that moved more than expected
+        pub fn moved(old: &Table, side: &Table, percent: i64) -> Vec<String> {
+            side.iter()
+                .filter(|(day, now)| {
+                    let was = old.get(*day).copied().unwrap_or(0);
+                    (*now - was).abs() * 100 > was * percent
+                })
+                .map(|(day, _)| day.clone())
+                .collect()
+        }
+    cost:
+      before: { text: "400 readers on the shop's database", value: 0.95 }
+      after: { text: "10 readers, one swap", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every wrong rule"
+      note: "Scoped threads may borrow the list of days, so nothing has to be copied into them. Readers take an `Arc` of the table: whoever got the old one before the swap keeps it until they are done. Between the read and the write in `publish`, another writer could change the table. Keep one writer, or do both under the write lock."
+      seenIn: "`std::thread::scope`, `futures::stream::StreamExt::buffer_unordered` in async code, and `Arc` for sharing a finished table."
+
+walk:
+  - text: "The list of days is known. Days that a stopped run has already made are left out, so you can stop and go on whenever you like."
+    nodes: [job]
+    edges: []
+    role: skip
+  - text: "Only so many days run at the same time. A new one starts when one has ended. The source gets a small, even load."
+    nodes: [job, source]
+    edges: [job>source]
+    role: limit
+  - text: "Each finished day goes into a table next to the live one. Nobody reads it yet, so nobody sees a half-finished state."
+    nodes: [job, side]
+    edges: [job>side]
+    role: side
+  - text: "When all days are there and compared, they replace the old ones in one step. A report shows the old rule or the new one, never both."
+    nodes: [side, live, report]
+    edges: [side>live, live>report]
+    role: swap
+
+checks:
+  overview:
+    question: "A backfill writes the corrected days straight into the live table and needs six hours. What does the monthly report show after three hours?"
+    options:
+      - text: "Some days by the new rule and some by the old one"
+        correct: true
+        why: "Right. The sum belongs to neither rule, and nothing on the report tells you."
+      - text: "The old numbers, until all days are done"
+        why: "That needs a separate table and a swap at the end. Here each day is visible as soon as it is written."
+      - text: "An error, since the table is being changed"
+        why: "Each write is a normal one. Reading works all the time."
+  engineer:
+    question: "The source database has room for about 10 more readers of this size. You start 40 days at a time. What do you get?"
+    options:
+      - text: "A somewhat earlier end, paid for by everyone else on that database"
+        correct: true
+        why: "Right. There is no more capacity to use. What the backfill gains is taken from the shop."
+      - text: "A quarter of the time and no other effect"
+        why: "That would need a database with four times the free capacity."
+      - text: "The same end time and no other effect"
+        why: "The load does not simply wait. It competes with the orders for the same disks and processors."
+  deep:
+    question: "You rebuild the euro revenue of 2024. The job looks up the exchange rate in a table that holds one current rate for each currency. What goes wrong?"
+    options:
+      - text: "Old orders are converted at today's rate, so correct days change too"
+        correct: true
+        why: "Right. The input must be as it was on that day. Keep a rate for each day and join by the day of the order."
+      - text: "Nothing, as long as each day is replaced as a whole"
+        why: "Replacing makes the run safe to repeat. It does not make its input the right one."
+      - text: "The job gets slower with each day"
+        why: "The lookup costs the same for every day. The trouble is the value it returns."
+
+reference:
+  roles:
+    - role: Limit
+      example: "10 days at a time"
+      job: "Decides how much of the source the past may use."
+    - role: Side table
+      example: "revenue_rebuild"
+      job: "Holds finished days until all of them are there and checked."
+    - role: Swap
+      example: "one transaction or one rename"
+      job: "Makes all corrected days visible at the same moment."
+  useWhen:
+    - "A rule was wrong and the raw data is still there."
+    - "A new column or report needs values for the past."
+    - "A source was down for a while and days are missing."
+  avoidWhen:
+    - "The past was right under the rules of its time and only the rules have changed. Say so in the report and start on a new date."
+    - "Nobody uses the old days. Correct from this year on and write that down."
+  tradeoffs:
+    - "A side table needs room for a second copy of the rebuilt days."
+    - "A low limit protects the source and makes the wrong numbers last longer."
+    - "Numbers that people have already quoted will change. They have to be told."
+  lookalikes:
+    - name: "Look-back window"
+      how: "Reads the last few days again on every run. A backfill is a one-time job for a long range."
+    - name: "Retry"
+      how: "Repeats one failed run. A backfill repeats many runs that ended well."
+    - name: "Restore from a backup"
+      how: "Brings back what was there. A backfill works it out again by another rule."
+---
+
+## [concept] The past is a large job
+
+**A backfill makes old days again. Limit how many run at once, write them next to the live table, and swap them in together.**
+
+Daily runs are small, so nobody plans them. A <Term id="backfill">backfill</Term> runs hundreds of them, and it is often the largest load that your source has ever had from you.
+
+It also changes numbers that people are looking at. Both problems have simple answers: a limit, and a second table.
+
+<Depth level={2}>
+A backfill is only easy if the daily job was written for it. It must [get its day from outside](/data-engineering/orchestration/) and [replace that day](/data-engineering/idempotent-loads/). If it does, a backfill is the same job in a loop, and you can stop it and start it again at any time.
+</Depth>
+
+<Depth level={3}>
+The order of the days matters when a day needs the one before it, such as a running balance. Such a table cannot be rebuilt in parallel by day. Split it by account instead, or work out the daily changes in parallel and add them up in one last step.
+</Depth>
+
+## [problem] A loop over 400 days
+
+The daily job works out revenue for one day and writes it into the table behind the report. To repair the past, someone puts a loop around it.
+
+To make it quick, all days start at the same time. In a test with ten days it took a few seconds.
+
+<Depth level={2}>
+Three things are different from the test. The job reads from the database that also takes the orders. It writes to a table that people read. And 400 is not 10.
+</Depth>
+
+## [pain] By tomorrow, please
+
+**Change request:** discounts were counted wrongly for 400 days. Please correct the revenue report by tomorrow.
+
+At four in the afternoon the loop starts. The shop's database now has 400 heavy readers. Checkouts that took a fifth of a second take several. Someone stops the job.
+
+Now 130 of the 400 days follow the new rule, and nobody knows which. The report for the year is a sum of both.
+
+<Depth level={2}>
+Stopping is normal. A person stops the job, a machine restarts, a connection fails. A backfill that has to go through in one piece is a design that has not met a bad day yet. Ask what the table looks like if the job ends at any point.
+</Depth>
+
+<Depth level={3}>
+There is a second trap in the inputs. The job joins orders with products, prices and exchange rates. For a run about yesterday, today's version of those tables is close enough. For a run about last spring it is wrong. Use the versions with dates, as in [what was true at the time](/data-engineering/slowly-changing-dimensions/), and keep the raw input.
+</Depth>
+
+## [morph] A limit and a second table
+
+Drag the slider. The backfill now runs ten days at a time, and the shop's database stays quick. Finished days go into a <Term id="backfill-side-table">side table</Term>.
+
+When all of them are there, you compare them with the old ones. Then one <Term id="table-swap">swap</Term> makes them visible together.
+
+<Depth level={2}>
+Where do you get the limit from? Look at how busy the source is at the time you plan to run, and leave a good part of the free room free. Start with two days at a time, watch the response time of the shop, and go up. If the raw data has been [kept](/data-engineering/layers-of-transformation/), read that and not the live database. Then the limit is only about your own machines.
+</Depth>
+
+<Depth level={3}>
+The nightly run goes on while the backfill is working. Decide which of the two writes a day that both cover. The simple rule is: the backfill ends at a fixed date, and the daily job owns everything after it. The swap then replaces only the rebuilt days. If you swapped the whole table, the days that were loaded in the meantime would be gone.
+
+Schedulers have their own setting. In Airflow a backfill has a limit on active runs, and it counts separately from the limit of the daily schedule. Its tasks do not get a lower priority by themselves, so the limit is what leaves room for tonight's run.
+</Depth>
+
+## [walk] Follow the backfill
+
+What is still to do, the limit, the side table and the swap. Use the numbered buttons.
+
+<Depth level={2}>
+Start with the newest days if people look at those most. Tell them which days are done. With a side table you can also swap month by month: each month is then consistent in itself, and the most useful ones are correct first.
+</Depth>
+
+## [again] Look before you swap
+
+The 400 days are rebuilt. Before they go live, one more function compares old and new and lists the days that moved by more than you expected.
+
+The discount rule should change most days by a few percent. Three days in May have changed by half. It turns out that their raw files are incomplete. Because nothing is live yet, this is a note on a list and not a wrong report.
+
+<Depth level={2}>
+Compare more than the total. Count the rows for each day, look at the largest changes in both directions, and check one day by hand that you know well. Keep the old days for a while after the swap, so that you can go back in one step.
+</Depth>
+
+## [play] Rebuild 400 days
+
+Choose how many days run at the same time and where they are written. Then move through the hours of the backfill and look at the shop and at the report.
+
+Predict first. The best number is not the largest one.
+
+## [lens] How each language does it
+
+The limit has a different form in each language: a channel with a few slots, a pool of threads, a handful of workers. The idea is the same. A day starts only when another one has ended.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-backfills" />
+
+### Before you start a backfill
+
+| Question | A good answer |
+|---|---|
+| What does it read? | Raw files or a copy, not the live database |
+| How many at a time? | A number you tried with two first |
+| What if it stops half way? | Finished days are kept, and nobody has seen them |
+| Which inputs change over time? | Read as they were on that day |
+| Who owns today's rows? | The daily job, from a fixed date on |
+| How do you go back? | The old days are kept until people have looked at the new ones |
