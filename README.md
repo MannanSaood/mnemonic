@@ -10,7 +10,7 @@ Live at https://mannansaood.github.io/mnemonic/
 
 ## What is in it
 
-597 lessons across 23 complete tracks, each with its own hands-on playground:
+759 lessons across 31 complete tracks, each with its own hands-on playground:
 
 | Track | Lessons |
 |---|---|
@@ -37,10 +37,16 @@ Live at https://mannansaood.github.io/mnemonic/
 | Python in depth | 24 |
 | TypeScript in depth | 25 |
 | Rust in depth | 27 |
+| AI engineering | 22 |
+| Web platform and accessibility | 22 |
+| API design | 20 |
+| Continuous delivery and cloud | 21 |
+| Data engineering | 22 |
+| Git and working together | 17 |
+| React and interface state | 18 |
+| Machine learning foundations | 20 |
 
-Eight more tracks are being written, with 162 lessons planned: web platform and accessibility, API
-design, AI engineering, Git, continuous delivery and cloud, data engineering, React, and machine
-learning. Lessons that are not written yet show as coming soon.
+On the home page every dot is one lesson, and each dot flies to the topic it belongs to.
 
 `/roadmaps` has ten paths for a role (for example "Go backend engineer"). Each is a clickable map:
 stages with something to build, and for every lesson why it is there, what to learn first and what

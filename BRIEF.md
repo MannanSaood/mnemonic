@@ -212,6 +212,8 @@ Like roadmap.sh (https://roadmap.sh), but tailored to a goal and with depth.
   `../mnemonic-author-brief.md` (outside the repo).
 - 2026-12-24: the user changed the reading font from Newsreader to IBM Plex Serif. Playgrounds
   now load on demand, so a lesson page downloads only its own.
-- 2026-12-25: the original plan (597 lessons, 23 tracks) is complete. Eight new tracks (162
-  lessons) are planned and being written. Roadmaps are now hand-ordered, with stages and
+- 2026-12-25: the original plan (597 lessons, 23 tracks) is complete. So are eight
+  new tracks (162 lessons): 759 lessons in 31 tracks. The home page draws every lesson as a dot
+  that flies to its topic (`src/lib/dots.ts`, `src/components/HomeDots.tsx`); topics stand in
+  eight groups (`src/lib/areas.ts`). The light theme is a warm paper tone. Roadmaps are now hand-ordered, with stages and
   milestones, and each one is a clickable map.
