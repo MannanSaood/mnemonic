@@ -1,0 +1,561 @@
+---
+title: "Autoscaling and managing load"
+track: reliability
+group: Overload
+order: 18
+summary: Autoscaling adds the part that is easy to add, and pushes its load onto the part that is not. Set the most web pods from what the database behind them can take, start them before a known event, and decide what happens to the rest of the demand.
+intent: A sale brings five times the traffic, and the shop sells as fast as its slowest part allows, from the first minute.
+changeRequest: Ticket sales open on Friday at 18:00 with five times normal traffic. Let the web tier scale as far as it needs to.
+languages: [go, python, typescript, rust]
+glossary: [scaling-ceiling, connection-pool-total, scheduled-scaling, waiting-room, load-shedding, capacity-headroom, horizontal-pod-autoscaler]
+
+prerequisites: [reliability/handling-overload, reliability/cascading-failures]
+skills: [capacity-planning, kubernetes]
+depths: [overview, engineer, deep]
+
+playground:
+  model: reliability-autoscaling-and-load-management
+  scenarios:
+    - try: "Predict, then press Open the sale with up to 48 pods."
+      notice: "The pods arrive, open 640 database connections, and the shop now serves 225 buyers a second. With 6 pods it served 300."
+    - try: "Lower the most pods to 24, then to 12."
+      notice: "At 12 pods the database is exactly full and does 600 a second. The smaller limit sells the most tickets."
+    - try: "Turn on Start before 18:00."
+      notice: "The gap at the opening is gone, since the pods were ready before the buyers. This adds about 12,000 served requests."
+    - try: "Turn on the cache, set 24 pods and 10 connections per pod."
+      notice: "Now the whole path has room for 1,100 a second and nobody is left out. Scaling helped once the part behind it could keep up."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Buyers, sub: 1100 req/s }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: Buyers, sub: 1100 req/s }
+    - id: context
+      kind: context
+      before: { x: 186, y: 88, w: 170, h: 94, title: Web pods, sub: "32, no limit" }
+      after:  { x: 200, y: 109, w: 140, h: 52, title: Web pods, sub: 12 at most }
+    - id: scaler
+      kind: concrete
+      before: { x: 200, y: 16, w: 140, h: 48, title: Scaler, sub: load / 35 }
+      after:  { x: 200, y: 16, w: 140, h: 48, title: Scaler, sub: load / 35 }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 424, y: 16, w: 124, h: 48, title: "" }
+      after:  { x: 424, y: 16, w: 124, h: 48, title: Ceiling, sub: from the DB }
+    - id: event
+      kind: concrete
+      appears: after
+      before: { x: 200, y: 206, w: 140, h: 48, title: "" }
+      after:  { x: 200, y: 206, w: 140, h: 48, title: Calendar, sub: 12 pods by 17:50 }
+    - id: db
+      kind: concrete
+      before: { x: 424, y: 109, w: 124, h: 52, title: Database, sub: 640 connections }
+      after:  { x: 424, y: 109, w: 124, h: 52, title: Database, sub: 240 connections }
+  edges:
+    - { from: client, to: context }
+    - { from: scaler, to: context }
+    - { from: context, to: db }
+    - { from: db, to: strategy }
+    - { from: strategy, to: scaler }
+    - { from: event, to: context }
+
+code:
+  go:
+    before:
+      file: scaler.go
+      source: |
+        // scaler.go runs every 15 seconds and sets the number of web pods of the ticket shop
+        func (s *Scaler) Step(ctx context.Context) error {
+            load, err := s.metrics.RequestsPerSecond(ctx)
+            if err != nil {
+                return err
+            }
+            want := int(math.Ceil(load / 35)) // a pod can do 50, so aim for 70% busy
+            want = min(max(want, 6), 12)
+            return s.web.Scale(ctx, want)
+        }
+      roles: { client: [3, 3], context: [9, 9], scaler: [7, 8], db: [8, 8] }
+      change:
+        - { line: 8, replace: "    want = min(max(want, 6), 48) // as many as the sale needs" }
+    after:
+      file: scaler.go
+      source: |
+        // scaler.go runs every 15 seconds and sets the number of web pods of the ticket shop
+
+        // Dependency is something behind the web pods that does not grow with them.
+        type Dependency struct {
+            Name           string
+            RequestsPerSec float64 // measured in a load test
+            Connections    int
+            PoolPerPod     int
+        }
+
+        // Ceiling is the most web pods that everything behind them can serve.
+        func Ceiling(podRate float64, deps []Dependency) (pods int, limit string) {
+            pods = math.MaxInt
+            for _, d := range deps {
+                n := min(int(d.RequestsPerSec/podRate), d.Connections/d.PoolPerPod)
+                if n < pods {
+                    pods, limit = n, d.Name
+                }
+            }
+            return pods, limit
+        }
+
+        func (s *Scaler) Step(ctx context.Context) error {
+            load, err := s.metrics.RequestsPerSecond(ctx)
+            if err != nil {
+                return err
+            }
+            want := int(math.Ceil(load / 35))
+            want = max(want, 6, s.calendar.PodsAt(time.Now())) // known events start early
+            most, limit := Ceiling(50, s.deps)
+            if want > most {
+                s.log.Warn("at the ceiling", "want", want, "most", most, "limit", limit)
+                want = most
+            }
+            return s.web.Scale(ctx, want)
+        }
+      roles: { client: [24, 24], context: [35, 35], scaler: [23, 36], strategy: [11, 21], event: [29, 29], db: [3, 9], measure: [24, 28], early: [29, 29], cap: [30, 33], apply: [35, 35] }
+    again:
+      file: scaler_test.go
+      source: |
+        // scaler_test.go: the database decides the most pods, and a cache raises it
+        func TestCeiling(t *testing.T) {
+            db := Dependency{Name: "tickets-db", RequestsPerSec: 600, Connections: 240, PoolPerPod: 20}
+            if pods, limit := Ceiling(50, []Dependency{db}); pods != 12 || limit != "tickets-db" {
+                t.Errorf("got %d (%s), want 12", pods, limit)
+            }
+            db.RequestsPerSec, db.PoolPerPod = 1200, 10 // half of the reads now come from a cache
+            if pods, _ := Ceiling(50, []Dependency{db}); pods != 24 {
+                t.Errorf("got %d, want 24", pods)
+            }
+        }
+    cost:
+      before: { text: "42,700 of 130,500 requests served", value: 0.9 }
+      after: { text: "82,500 served, same database", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "`database/sql` opens as many connections as it needs unless you call `SetMaxOpenConns`. In an autoscaled service that default is dangerous, because every new pod adds its own unlimited pool. Set it, and use the same number in `PoolPerPod`."
+      seenIn: "`DB.SetMaxOpenConns` and `DB.Stats().WaitCount` in `database/sql`. `minReplicas` and `maxReplicas` in the HorizontalPodAutoscaler."
+  python:
+    before:
+      file: scaler.py
+      source: |
+        # scaler.py runs every 15 seconds and sets the number of web pods of the ticket shop
+        class Scaler:
+            def __init__(self, metrics: Metrics, web: Deployment) -> None:
+                self.metrics = metrics
+                self.web = web
+
+            def step(self) -> None:
+                load = self.metrics.requests_per_second()
+                want = math.ceil(load / 35)  # a pod can do 50, so aim for 70% busy
+                want = min(max(want, 6), 12)
+                self.web.scale(want)
+      roles: { client: [8, 8], context: [11, 11], scaler: [9, 10], db: [10, 10] }
+      change:
+        - { line: 10, replace: "        want = min(max(want, 6), 48)  # as many as the sale needs" }
+    after:
+      file: scaler.py
+      source: |
+        # scaler.py runs every 15 seconds and sets the number of web pods of the ticket shop
+        @dataclass(frozen=True)
+        class Dependency:
+            """Something behind the web pods that does not grow with them."""
+
+            name: str
+            requests_per_sec: float  # measured in a load test
+            connections: int
+            pool_per_pod: int
+
+            def pods(self, pod_rate: float) -> int:
+                return min(int(self.requests_per_sec / pod_rate), self.connections // self.pool_per_pod)
+
+
+        class Scaler:
+            def __init__(self, metrics: Metrics, web: Deployment, calendar: Calendar, deps: list[Dependency]) -> None:
+                self.metrics = metrics
+                self.web = web
+                self.calendar = calendar
+                self.deps = deps
+
+            def step(self) -> None:
+                load = self.metrics.requests_per_second()
+                want = math.ceil(load / 35)
+                want = max(want, 6, self.calendar.pods_at(datetime.now(UTC)))  # known events start early
+                limit = min(self.deps, key=lambda d: d.pods(50))
+                most = limit.pods(50)
+                if want > most:
+                    log.warning("at the ceiling: want %d, most %d, limited by %s", want, most, limit.name)
+                    want = most
+                self.web.scale(want)
+      roles: { client: [23, 23], context: [31, 31], scaler: [22, 31], strategy: [11, 12], event: [25, 25], db: [2, 12], measure: [23, 24], early: [25, 25], cap: [26, 30], apply: [31, 31] }
+    again:
+      file: test_scaler.py
+      source: |
+        # test_scaler.py: the database decides the most pods, and a cache raises it
+        def test_ceiling():
+            db = Dependency("tickets-db", requests_per_sec=600, connections=240, pool_per_pod=20)
+            assert db.pods(50) == 12
+
+            # half of the reads now come from a cache, and each pod keeps a smaller pool
+            helped = replace(db, requests_per_sec=1200, pool_per_pod=10)
+            assert helped.pods(50) == 24
+    cost:
+      before: { text: "42,700 of 130,500 requests served", value: 0.9 }
+      after: { text: "82,500 served, same database", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Count processes as well as pods. Each Gunicorn worker has its own SQLAlchemy pool, so a pod with 4 workers and a pool of 5 plus 10 overflow can open 60 connections. A shared pooler such as PgBouncer in front of PostgreSQL brings the number down for all of them."
+      seenIn: "`pool_size` and `max_overflow` in SQLAlchemy, 5 and 10 by default. `minReplicas` and `maxReplicas` in the HorizontalPodAutoscaler."
+  typescript:
+    before:
+      file: scaler.ts
+      source: |
+        // scaler.ts runs every 15 seconds and sets the number of web pods of the ticket shop
+        export class Scaler {
+          constructor(private metrics: Metrics, private web: Deployment) {}
+
+          async step(): Promise<void> {
+            const load = await this.metrics.requestsPerSecond();
+            let want = Math.ceil(load / 35); // a pod can do 50, so aim for 70% busy
+            want = Math.min(Math.max(want, 6), 12);
+            await this.web.scale(want);
+          }
+        }
+      roles: { client: [6, 6], context: [9, 9], scaler: [7, 8], db: [8, 8] }
+      change:
+        - { line: 8, replace: "    want = Math.min(Math.max(want, 6), 48); // as many as the sale needs" }
+    after:
+      file: scaler.ts
+      source: |
+        // scaler.ts runs every 15 seconds and sets the number of web pods of the ticket shop
+        /** Something behind the web pods that does not grow with them. */
+        export interface Dependency {
+          name: string;
+          requestsPerSec: number; // measured in a load test
+          connections: number;
+          poolPerPod: number;
+        }
+
+        /** The most web pods that everything behind them can serve, and what sets the limit. */
+        export function ceiling(podRate: number, deps: Dependency[]): { pods: number; limit: string } {
+          return deps
+            .map((d) => ({
+              pods: Math.min(Math.floor(d.requestsPerSec / podRate), Math.floor(d.connections / d.poolPerPod)),
+              limit: d.name,
+            }))
+            .reduce((a, b) => (b.pods < a.pods ? b : a));
+        }
+
+        export class Scaler {
+          constructor(private metrics: Metrics, private web: Deployment, private calendar: Calendar, private deps: Dependency[]) {}
+
+          async step(): Promise<void> {
+            const load = await this.metrics.requestsPerSecond();
+            let want = Math.ceil(load / 35);
+            want = Math.max(want, 6, this.calendar.podsAt(new Date())); // known events start early
+            const most = ceiling(50, this.deps);
+            if (want > most.pods) {
+              console.warn("at the ceiling", { want, most });
+              want = most.pods;
+            }
+            await this.web.scale(want);
+          }
+        }
+      roles: { client: [24, 24], context: [32, 32], scaler: [23, 32], strategy: [10, 18], event: [26, 26], db: [2, 8], measure: [24, 25], early: [26, 26], cap: [27, 30], apply: [32, 32] }
+    again:
+      file: scaler.test.ts
+      source: |
+        // scaler.test.ts: the database decides the most pods, and a cache raises it
+        test("the ceiling comes from the database", () => {
+          const db = { name: "tickets-db", requestsPerSec: 600, connections: 240, poolPerPod: 20 };
+          assert.deepEqual(ceiling(50, [db]), { pods: 12, limit: "tickets-db" });
+
+          // half of the reads now come from a cache, and each pod keeps a smaller pool
+          const helped = { ...db, requestsPerSec: 1200, poolPerPod: 10 };
+          assert.equal(ceiling(50, [helped]).pods, 24);
+        });
+    cost:
+      before: { text: "42,700 of 130,500 requests served", value: 0.9 }
+      after: { text: "82,500 served, same database", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "A Node pod does little work of its own while it waits for the database. Its CPU stays low even when requests pile up, so a scaler that watches only CPU may add nothing. Requests per second or requests in flight say more, as long as there is a ceiling."
+      seenIn: "`max` in the `pg` Pool, 10 by default. `minReplicas` and `maxReplicas` in the HorizontalPodAutoscaler."
+  rust:
+    before:
+      file: scaler.rs
+      source: |
+        // scaler.rs runs every 15 seconds and sets the number of web pods of the ticket shop
+        impl<M: Metrics, W: Deployment> Scaler<M, W> {
+            pub async fn step(&self) -> Result<(), ScaleError> {
+                let load = self.metrics.requests_per_second().await?;
+                let want = (load / 35.0).ceil() as u32; // a pod can do 50, so aim for 70% busy
+                let want = want.clamp(6, 12);
+                self.web.scale(want).await
+            }
+        }
+      roles: { client: [4, 4], context: [7, 7], scaler: [5, 6], db: [6, 6] }
+      change:
+        - { line: 6, replace: "        let want = want.clamp(6, 48); // as many as the sale needs" }
+    after:
+      file: scaler.rs
+      source: |
+        // scaler.rs runs every 15 seconds and sets the number of web pods of the ticket shop
+        /// Something behind the web pods that does not grow with them.
+        pub struct Dependency {
+            pub name: &'static str,
+            pub requests_per_sec: f64, // measured in a load test
+            pub connections: u32,
+            pub pool_per_pod: u32,
+        }
+
+        impl Dependency {
+            fn pods(&self, pod_rate: f64) -> u32 {
+                let by_rate = (self.requests_per_sec / pod_rate) as u32;
+                by_rate.min(self.connections / self.pool_per_pod)
+            }
+        }
+
+        /// The most web pods that everything behind them can serve, and what sets the limit.
+        pub fn ceiling(pod_rate: f64, deps: &[Dependency]) -> Option<(u32, &'static str)> {
+            deps.iter().map(|d| (d.pods(pod_rate), d.name)).min()
+        }
+
+        impl<M: Metrics, W: Deployment> Scaler<M, W> {
+            pub async fn step(&self) -> Result<(), ScaleError> {
+                let load = self.metrics.requests_per_second().await?;
+                let mut want = (load / 35.0).ceil() as u32;
+                want = want.max(6).max(self.calendar.pods_at(SystemTime::now())); // known events start early
+                if let Some((most, limit)) = ceiling(50.0, &self.deps) {
+                    if want > most {
+                        tracing::warn!(want, most, limit, "at the ceiling");
+                        want = most;
+                    }
+                }
+                self.web.scale(want).await
+            }
+        }
+      roles: { client: [24, 24], context: [33, 33], scaler: [23, 33], strategy: [17, 20], event: [26, 26], db: [2, 8], measure: [24, 25], early: [26, 26], cap: [27, 30], apply: [33, 33] }
+    again:
+      file: tests/scaler.rs
+      source: |
+        // the database decides the most pods, and a cache raises it
+        #[test]
+        fn the_ceiling_comes_from_the_database() {
+            let db = |rate, pool| Dependency { name: "tickets-db", requests_per_sec: rate, connections: 240, pool_per_pod: pool };
+            assert_eq!(ceiling(50.0, &[db(600.0, 20)]), Some((12, "tickets-db")));
+            // half of the reads now come from a cache, and each pod keeps a smaller pool
+            assert_eq!(ceiling(50.0, &[db(1200.0, 10)]), Some((24, "tickets-db")));
+        }
+    cost:
+      before: { text: "42,700 of 130,500 requests served", value: 0.9 }
+      after: { text: "82,500 served, same database", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Tuples compare by their first field, so `min()` finds the tightest dependency and keeps its name. A Rust pod can often hold far more requests than its database can answer. That makes the ceiling matter more, since a few pods are already enough to flood it."
+      seenIn: "`PgPoolOptions::max_connections` in sqlx. `minReplicas` and `maxReplicas` in the HorizontalPodAutoscaler."
+
+walk:
+  - text: Every 15 seconds the scaler reads the load and divides it by 35, the requests per second it wants on each pod. For 1,100 requests a second it wants 32 pods.
+    nodes: [client, scaler]
+    edges: []
+    role: measure
+  - text: The calendar knows that a sale opens at 18:00 and asks for 12 pods from 17:50. The larger of the two numbers counts, so the pods are ready before the buyers arrive.
+    nodes: [event, context]
+    edges: [event>context]
+    role: early
+  - text: The ceiling comes from the database. 600 requests a second divided by 50 per pod is 12, and 240 connections divided by a pool of 20 is also 12. The scaler wanted 32, so it logs which dependency holds it back.
+    nodes: [db, strategy, scaler]
+    edges: [db>strategy, strategy>scaler]
+    role: cap
+  - text: Twelve pods run and the database works at its limit. Buyers beyond 600 a second wait or are told to come back. That is a decision about the page they see, and no longer an accident.
+    nodes: [scaler, context, db]
+    edges: [scaler>context, context>db]
+    role: apply
+
+checks:
+  overview:
+    question: A shop scales from 6 to 32 web pods during a sale and serves fewer buyers than before. All pods look idle. What is the likely cause?
+    options:
+      - text: The database behind the pods is overloaded, and every new pod adds more connections to it.
+        correct: true
+        why: Right. The pods wait for the database, so they look idle. More of them make the database slower.
+      - text: 32 pods are still too few.
+        why: Idle pods are a sign that the limit is somewhere else.
+      - text: The autoscaler reacts too slowly.
+        why: Slow scaling explains a bad first minute. It does not explain that more pods serve less.
+  engineer:
+    question: A pod handles 50 requests a second with a pool of 10 connections. The database handles 900 requests a second and 150 connections well. What is the highest sensible number of pods?
+    options:
+      - text: "15"
+        correct: true
+        why: Right. The rate would allow 18 pods, the connections allow 15, and the smaller number wins. A smaller pool would lift it to 18.
+      - text: "18"
+        why: That is the limit by rate. At 18 pods there could be 180 connections.
+      - text: As many as the load asks for
+        why: The load does not know what the database can take.
+  deep:
+    question: You scale on the time a request takes, and add pods when it rises. The database becomes slow for an unrelated reason. What happens?
+    options:
+      - text: The scaler adds pods, which adds connections to the slow database, which raises the time again.
+        correct: true
+        why: Right. The signal rises for a reason that more pods cannot fix, so the loop feeds itself. A ceiling stops it.
+      - text: The extra pods share the slow queries and the time falls.
+        why: Pods do not run the queries. The database does.
+      - text: Nothing, since the number of requests is the same.
+        why: The scaler does not look at the number of requests here. It looks at time.
+
+reference:
+  roles:
+    - role: Signal
+      example: requests per second per pod
+      job: Tells the scaler how much work there is. It should fall when a pod is added.
+    - role: Ceiling
+      example: 12 pods, set by tickets-db
+      job: Keeps the pods within what the parts behind them can serve.
+    - role: Calendar
+      example: 12 pods from 17:50
+      job: Covers known events, for which reacting is too late.
+    - role: Overflow rule
+      example: a waiting page
+      job: Decides what buyers see when demand is above the ceiling.
+  useWhen:
+    - Load changes over the day and the scaled part does the work itself, for example rendering or encoding.
+    - Everything behind it has room, or has a known limit that you turned into a ceiling.
+  avoidWhen:
+    - The slow part is a shared database. Fix that first, with a cache, a better query or a replica.
+    - The surge lasts for less time than a new pod needs to start. Keep spare pods instead.
+  tradeoffs:
+    - A ceiling turns some buyers away while the web tier could still grow. In return the others are served.
+    - Starting early costs idle pods. For a known event that is cheap.
+    - The ceiling is only as good as its numbers. Measure them again after a schema or query change.
+  lookalikes:
+    - name: Load shedding
+      how: Refuses the work that is too much right now. The ceiling makes sure that shedding happens in front of the database.
+    - name: Rate limiting
+      how: Caps what one customer may send. It does not know whether the system is full.
+    - name: Capacity planning
+      how: Sets how large the fixed parts are. Autoscaling moves the flexible parts within that.
+---
+
+## [concept] Scaling moves the bottleneck
+
+**Autoscaling adds copies of the part that is easy to copy. The requests then arrive at the part that is not. If that part was already busy, more copies in front of it make things worse.**
+
+A web pod is easy to copy. A database is not. When the scaler goes from 6 pods to 32, every new pod opens its own database connections. The database spends its time juggling them, and the shop serves fewer buyers than before.
+
+<Depth level={2}>
+So give the scaler a <Term id="scaling-ceiling">ceiling</Term>, worked out from what stands behind the pods. Divide what the database can do by what one pod asks of it. Then decide on purpose what happens to demand above that line.
+</Depth>
+
+<Depth level={3}>
+Autoscaling is a control loop with a delay. It measures, decides and waits for pods to start. [Autoscaling and disruption budgets](/kubernetes/autoscaling-and-disruption/) follows that delay through the Kubernetes autoscaler. This lesson is about the other limit, the one that is still there when scaling is instant.
+</Depth>
+
+## [problem] A scaler with a modest limit
+
+The ticket shop runs its own small scaler. It divides the load by 35 requests per pod and keeps the result between 6 and 12. The 12 was typed in years ago, and nobody remembers why.
+
+<Depth level={2}>
+Aiming for 35 of the 50 that a pod can do is <Term id="capacity-headroom">headroom</Term>. It carries the load while new pods start.
+</Depth>
+
+<Depth level={3}>
+A number without a reason is easy to remove. The 12 was in fact the most important line in this file. It came from the size of the database.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** ticket sales open on Friday at 18:00 with five times normal traffic. Let the web tier scale as far as it needs to.
+
+The marked line raises the limit to 48. On Friday the scaler does its job and the shop goes to 32 pods. With 20 connections each, the database now has 640 connections where 240 was its best. It slows down to about a third of its speed. The pods are nearly idle, because all they do is wait.
+
+<Depth level={2}>
+The number to watch is the <Term id="connection-pool-total">total of all pools</Term>, pods times pool size. No single service sees it. Each pod's own pool looks normal.
+</Depth>
+
+<Depth level={3}>
+Why does a database do less with more connections? Each active query needs a core, memory and locks. Beyond a certain number they wait for each other and switch back and forth, so work per second falls. Where that point lies depends on your machine and queries. Find it with a load test. The straight decline in the playground is a simplification.
+</Depth>
+
+## [morph] A ceiling with a reason
+
+Drag the slider. The scaler still wants 32 pods. A new function reads the limits of everything behind the pods and answers 12, together with the name of the part that sets it. A calendar starts the 12 pods before the sale.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Now the way to grow is visible. The log says that `tickets-db` is the limit. A cache for half of the reads and a smaller pool per pod raise the ceiling to 24, and no line of the scaler changes.
+</Depth>
+
+<Depth level={3}>
+List every dependency that does not scale with the pods. That includes a payment provider with a rate limit, a license server and a cloud quota. The tightest one sets the ceiling.
+</Depth>
+
+## [walk] One pass of the scaler
+
+Step through the walkthrough.
+
+<Depth level={2}>
+<Term id="scheduled-scaling">Scheduled scaling</Term> sets a floor and leaves the loop running above it. A sale, a broadcast or the first of the month are known in advance, and reacting to them wastes the first minutes.
+</Depth>
+
+<Depth level={3}>
+Watch the signal too. Requests per second per pod falls when you add a pod, so the loop settles. Request time or queue length can rise because of the database. A loop on such a signal adds pods that do not help, and the ceiling is what stops it.
+</Depth>
+
+## [again] The same sale again
+
+At 17:50 the shop goes to 12 pods. At 18:00 it serves 600 buyers a second from the first second on. With the same database it serves almost twice as many requests as the run with 48 pods. The rest of the buyers see a <Term id="waiting-room">waiting page</Term> with an honest estimate.
+
+<Depth level={2}>
+Turning buyers away early is <Term id="load-shedding">load shedding</Term>. [Handling overload](/reliability/handling-overload/) shows how to do it cheaply and how to keep the most important requests.
+</Depth>
+
+<Depth level={3}>
+Alert when the scaler sits at its ceiling for a few minutes. It is the earliest sign that growth has reached the part that does not scale. A bill that rises while traffic does not is another sign, often of a leak or a slow query that extra pods have been hiding.
+</Depth>
+
+## [play] Open the ticket sale
+
+Set how far the web tier may grow and what stands behind it. Then open the sale and count the buyers you served.
+
+## [lens] How each language does it
+
+The arithmetic is the same everywhere. What differs is the default size of the connection pool, and how many pools one pod really has.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+On Kubernetes you would not write this scaler. You would put the result of the ceiling into `maxReplicas`, next to a comment that shows the division.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-autoscaling-and-load-management" />
+
+### What to do about each kind of surge
+
+| Surge | Helps | Why |
+|---|---|---|
+| Slow rise over an hour | reactive autoscaling | there is time to measure and start pods |
+| Known moment | scheduled scaling | the pods are there first |
+| Sudden and unknown | spare pods and shedding | nothing starts fast enough |
+| Longer than the database allows | cache, replica, waiting page | more pods cannot help |
