@@ -1,0 +1,599 @@
+---
+title: The read() path end to end
+track: linux
+group: Files and memory
+order: 18
+summary: One read() can be answered by your own buffer, by the page cache or by the device. Each layer is there so that the next, slower one is asked less often. If you know which one answered, you know why the same call takes a microsecond or many milliseconds.
+intent: Find out which layer answered a slow read before you pay for a faster one.
+changeRequest: One receipt in 25 takes 12 ms, and the rest take 25 µs. Move the file to faster disks.
+languages: [go, python, typescript, rust]
+glossary: [page-cache, readahead, system-call, block-layer, bio-request, dma-transfer, uninterruptible-sleep, direct-io, rwf-nowait, major-fault]
+
+prerequisites: [linux/syscall-path, linux/page-faults-minor-and-major, linux/the-page-cache-and-readahead, linux/block-layer-and-nvme]
+skills: [linux, os, storage, debugging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-the-read-path-end-to-end
+  scenarios:
+    - try: "Predict. Press Read one record three times, then Read them all."
+      notice: "The first read waits for the device, over a millisecond. The next ones come from the buffer in a fraction of a microsecond. In the end, 8,192 reads became 128 system calls and 11 requests to the device."
+    - try: "Press Read the file again."
+      notice: "The device is not asked at all. The same program is about 50 times faster."
+    - try: "Switch the page cache off, then the buffer too, and read everything after each step."
+      notice: "The device hears 128 requests, then all 8,192, and the run goes from 15 ms to more than 8 seconds."
+    - try: "Reset. Read the file twice on Network, then twice on NVMe."
+      notice: "The first runs differ a lot. The second runs take the same time, because the device had no part in them."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 24, w: 112, h: 48, title: receipts, sub: reads 12 rows }
+      after:  { x: 12, y: 24, w: 112, h: 48, title: receipts, sub: reads 12 rows }
+    - id: call
+      kind: context
+      before: { x: 176, y: 14, w: 226, h: 242, title: read(), sub: "pictured as one step" }
+      after:  { x: 196, y: 24, w: 134, h: 48, title: read(), sub: system call }
+    - id: cache
+      kind: strategy
+      appears: after
+      before: { x: 414, y: 24, w: 134, h: 48, title: page cache, sub: "hit: about 2 µs" }
+      after:  { x: 414, y: 24, w: 134, h: 48, title: page cache, sub: "hit: about 2 µs" }
+    - id: block
+      kind: concrete
+      before: { x: 194, y: 84, w: 190, h: 44, title: the disk, sub: "must be slow" }
+      after:  { x: 414, y: 116, w: 134, h: 48, title: block layer, sub: "file offset to blocks" }
+    - id: device
+      kind: concrete
+      before: { x: 194, y: 160, w: 190, h: 44, title: faster disk, sub: "must be the fix" }
+      after:  { x: 414, y: 206, w: 134, h: 48, title: device, sub: "about 1 ms" }
+    - id: sleep
+      kind: concrete
+      appears: after
+      before: { x: 196, y: 116, w: 134, h: 48, title: thread sleeps, sub: state D }
+      after:  { x: 196, y: 116, w: 134, h: 48, title: thread sleeps, sub: state D }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 196, y: 206, w: 134, h: 48, title: ask for all 12, sub: one wait }
+      after:  { x: 196, y: 206, w: 134, h: 48, title: ask for all 12, sub: one wait }
+  edges:
+    - { from: client, to: call }
+    - { from: call, to: cache, label: asks }
+    - { from: cache, to: block, label: miss }
+    - { from: block, to: device }
+    - { from: call, to: sleep }
+    - { from: change, to: device }
+
+code:
+  go:
+    before:
+      file: receipts.go
+      source: |
+        // receipts.go: a receipt is 12 rows, spread over one large file
+        func Open() (*Store, error) {
+        	f, err := os.Open("/data/receipts.dat") // on a network volume
+        	return &Store{f: f}, err
+        }
+
+        func (s *Store) Receipt(offsets []int64) ([][]byte, error) {
+        	defer observe("receipt", time.Now())
+        	var rows [][]byte
+        	for _, off := range offsets {
+        		row := make([]byte, 4096)
+        		if _, err := s.f.ReadAt(row, off); err != nil {
+        			return nil, err
+        		}
+        		rows = append(rows, row)
+        	}
+        	return rows, nil
+        }
+      roles: { client: [2, 4], call: [10, 15], block: [3, 3], device: [3, 3] }
+      change:
+        - { line: 3, replace: '	f, err := os.Open("/mnt/nvme/receipts.dat") // new, faster disks' }
+    after:
+      file: receipts.go
+      source: |
+        // receipts.go: the same rows, and each read says who answered it
+        func (s *Store) Receipt(offsets []int64) ([][]byte, error) {
+        	defer observe("receipt", time.Now())
+        	var rows [][]byte
+        	for _, off := range offsets {
+        		start := time.Now()
+        		row, layer, err := s.readRow(off)
+        		if err != nil {
+        			return nil, err
+        		}
+        		observe("row from "+layer, start)
+        		rows = append(rows, row)
+        	}
+        	return rows, nil
+        }
+
+        func (s *Store) readRow(off int64) (row []byte, layer string, err error) {
+        	row = make([]byte, 4096)
+        	// Answers only if it can do so without waiting for the device.
+        	n, err := unix.Preadv2(int(s.f.Fd()), [][]byte{row}, off, unix.RWF_NOWAIT)
+        	if err == nil && n == len(row) {
+        		return row, "page cache", nil
+        	}
+        	if err != nil && !errors.Is(err, unix.EAGAIN) {
+        		return nil, "", err
+        	}
+        	_, err = s.f.ReadAt(row, off) // sleeps until the device has answered
+        	return row, "device", err
+        }
+      roles: { client: [2, 14], call: [20, 20], cache: [20, 22], hit: [21, 22], miss: [27, 27], device: [27, 27], block: [27, 27], sleep: [27, 27], record: [7, 11] }
+    again:
+      file: receipts.go
+      source: |
+        // What a slow receipt looked like: 12 rows from the device, 1 ms each,
+        // one after another. So tell the kernel about all of them first.
+        func (s *Store) Receipt(offsets []int64) ([][]byte, error) {
+        	defer observe("receipt", time.Now())
+        	for _, off := range offsets {
+        		_ = unix.Fadvise(int(s.f.Fd()), off, 4096, unix.FADV_WILLNEED) // a hint, does not wait
+        	}
+        	var rows [][]byte
+        	// ... the loop is as it was
+        }
+    cost:
+      before: { text: "data moved to new disks · still 12 waits in a row", value: 0.85 }
+      after: { text: "1 wait of 1 ms where there were 12 · same disks", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: '`os.File` has no buffer, so each `ReadAt` is one system call. While it waits for the device, its thread is blocked, and the runtime lets another thread run the other goroutines. A burst of misses can therefore create many threads. `Preadv2` and `Fadvise` are in `golang.org/x/sys/unix`.'
+      seenIn: '`bufio.Reader` holds 4096 bytes by default. `io.Copy` between a file and a socket can use `sendfile`, which skips the copy into the program.'
+  python:
+    before:
+      file: receipts.py
+      source: |
+        # receipts.py: a receipt is 12 rows, spread over one large file
+        import os
+
+        class Store:
+            def __init__(self):
+                self.fd = os.open("/data/receipts.dat", os.O_RDONLY)  # on a network volume
+
+            def receipt(self, offsets: list[int]) -> list[bytes]:
+                with observe("receipt"):
+                    return [os.pread(self.fd, 4096, off) for off in offsets]
+      roles: { client: [5, 6], call: [10, 10], block: [6, 6], device: [6, 6] }
+      change:
+        - { line: 6, replace: '        self.fd = os.open("/mnt/nvme/receipts.dat", os.O_RDONLY)  # new, faster disks' }
+    after:
+      file: receipts.py
+      source: |
+        # receipts.py: the same rows, and each read says who answered it
+        import os
+        import time
+
+        class Store:
+            def receipt(self, offsets: list[int]) -> list[bytes]:
+                rows = []
+                with observe("receipt"):
+                    for off in offsets:
+                        start = time.perf_counter()
+                        row, layer = self.read_row(off)
+                        record(f"row from {layer}", time.perf_counter() - start)
+                        rows.append(row)
+                return rows
+
+            def read_row(self, off: int) -> tuple[bytes, str]:
+                row = bytearray(4096)
+                try:
+                    # Answers only if it can do so without waiting for the device.
+                    if os.preadv(self.fd, [row], off, os.RWF_NOWAIT) == len(row):
+                        return bytes(row), "page cache"
+                except BlockingIOError:
+                    pass
+                return os.pread(self.fd, 4096, off), "device"  # sleeps until it has answered
+      roles: { client: [6, 14], call: [20, 20], cache: [20, 21], hit: [20, 21], miss: [24, 24], device: [24, 24], block: [24, 24], sleep: [24, 24], record: [10, 12] }
+    again:
+      file: receipts.py
+      source: |
+        # What a slow receipt looked like: 12 rows from the device, 1 ms each,
+        # one after another. So tell the kernel about all of them first.
+        def receipt(self, offsets: list[int]) -> list[bytes]:
+            for off in offsets:
+                os.posix_fadvise(self.fd, off, 4096, os.POSIX_FADV_WILLNEED)  # a hint, does not wait
+            ...  # the loop is as it was
+    cost:
+      before: { text: "data moved to new disks · still 12 waits in a row", value: 0.85 }
+      after: { text: "1 wait of 1 ms where there were 12 · same disks", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: '`open()` gives you a buffered file, so many small reads turn into few system calls. `os.pread` goes to the kernel each time. The interpreter releases the GIL during the call, so other threads run while one waits. The flags of `os.preadv` need Linux.'
+      seenIn: '`io.BufferedReader`, `os.posix_fadvise`. `mmap.mmap` enters the same path through page faults.'
+  typescript:
+    before:
+      file: receipts.ts
+      source: |
+        // receipts.ts: a receipt is 12 rows, spread over one large file
+        import { open, type FileHandle } from "node:fs/promises";
+
+        export const openStore = () => open("/data/receipts.dat"); // on a network volume
+
+        export async function receipt(file: FileHandle, offsets: number[]): Promise<Buffer[]> {
+          const start = performance.now();
+          const rows: Buffer[] = [];
+          for (const off of offsets) {
+            const { buffer } = await file.read(Buffer.alloc(4096), 0, 4096, off);
+            rows.push(buffer);
+          }
+          observe("receipt", performance.now() - start);
+          return rows;
+        }
+      roles: { client: [4, 4], call: [9, 11], block: [4, 4], device: [4, 4] }
+      change:
+        - { line: 4, replace: 'export const openStore = () => open("/mnt/nvme/receipts.dat"); // new, faster disks' }
+    after:
+      file: probe.ts
+      source: |
+        // probe.ts: run next to the service, one read at a time, to see who answers
+        import { open, type FileHandle } from "node:fs/promises";
+
+        /** Input from storage so far, for this whole process. */
+        const fromDevice = () => process.resourceUsage().fsRead;
+
+        async function readRow(file: FileHandle, off: number): Promise<{ row: Buffer; layer: string }> {
+          const before = fromDevice();
+          const { buffer } = await file.read(Buffer.alloc(4096), 0, 4096, off);
+          // Nothing else reads in this process, so new input belongs to this read.
+          return { row: buffer, layer: fromDevice() > before ? "device" : "page cache" };
+        }
+
+        export async function receipt(file: FileHandle, offsets: number[]): Promise<Buffer[]> {
+          const rows: Buffer[] = [];
+          for (const off of offsets) {
+            const start = performance.now();
+            const { row, layer } = await readRow(file, off);
+            observe(`row from ${layer}`, performance.now() - start);
+            rows.push(row);
+          }
+          return rows;
+        }
+      roles: { client: [14, 22], call: [9, 9], cache: [11, 11], hit: [11, 11], miss: [9, 9], device: [9, 9], block: [9, 9], sleep: [9, 9], record: [17, 19] }
+    again:
+      file: receipts.ts
+      source: |
+        // receipts.ts. What a slow receipt looked like: 12 rows from the device,
+        // 1 ms each, one after another. So ask for them at the same time.
+        export async function receiptAtOnce(file: FileHandle, offsets: number[]): Promise<Buffer[]> {
+          const reads = offsets.map((off) => file.read(Buffer.alloc(4096), 0, 4096, off));
+          return (await Promise.all(reads)).map((r) => r.buffer);
+        }
+        // Node reads files on 4 threads by default, so 12 rows take 3 waits.
+        // UV_THREADPOOL_SIZE=12, set before the program starts, makes it 1.
+    cost:
+      before: { text: "data moved to new disks · still 12 waits in a row", value: 0.85 }
+      after: { text: "3 waits of 1 ms where there were 12 · same disks", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: '`fs` calls run on the threads of libuv, 4 by default. Four slow reads can hold up every other file read in the process, including fast ones that would hit the page cache. `resourceUsage()` counts for the whole process, so use it in a separate probe and not in a busy server.'
+      seenIn: '`fs.createReadStream` reads 64 KiB at a time. The variable `UV_THREADPOOL_SIZE` sets the number of threads.'
+  rust:
+    before:
+      file: receipts.rs
+      source: |
+        // receipts.rs: a receipt is 12 rows, spread over one large file
+        use std::os::unix::fs::FileExt;
+        use std::{fs::File, io, time::Instant};
+
+        pub struct Store {
+            file: File,
+        }
+
+        impl Store {
+            pub fn open() -> io::Result<Self> {
+                Ok(Self { file: File::open("/data/receipts.dat")? }) // on a network volume
+            }
+
+            pub fn receipt(&self, offsets: &[u64]) -> io::Result<Vec<Vec<u8>>> {
+                let start = Instant::now();
+                let mut rows = Vec::new();
+                for &off in offsets {
+                    let mut row = vec![0; 4096];
+                    self.file.read_exact_at(&mut row, off)?;
+                    rows.push(row);
+                }
+                observe("receipt", start.elapsed());
+                Ok(rows)
+            }
+        }
+      roles: { client: [10, 11], call: [17, 20], block: [11, 11], device: [11, 11] }
+      change:
+        - { line: 11, replace: '        Ok(Self { file: File::open("/mnt/nvme/receipts.dat")? }) // new, faster disks' }
+    after:
+      file: receipts.rs
+      source: |
+        // receipts.rs: the same rows, and each read says who answered it
+        use rustix::io::{preadv2, Errno, ReadWriteFlags};
+
+        impl Store {
+            pub fn receipt(&self, offsets: &[u64]) -> io::Result<Vec<Vec<u8>>> {
+                let mut rows = Vec::new();
+                for &off in offsets {
+                    let start = Instant::now();
+                    let (row, layer) = self.read_row(off)?;
+                    observe(layer, start.elapsed());
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+
+            fn read_row(&self, off: u64) -> io::Result<(Vec<u8>, &'static str)> {
+                let mut row = vec![0; 4096];
+                // Answers only if it can do so without waiting for the device.
+                match preadv2(&self.file, &mut [IoSliceMut::new(&mut row)], off, ReadWriteFlags::NOWAIT) {
+                    Ok(n) if n == row.len() => return Ok((row, "row from page cache")),
+                    Ok(_) | Err(Errno::AGAIN) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                self.file.read_exact_at(&mut row, off)?; // sleeps until the device has answered
+                Ok((row, "row from device"))
+            }
+        }
+      roles: { client: [5, 13], call: [19, 19], cache: [19, 20], hit: [20, 20], miss: [24, 24], device: [24, 24], block: [24, 24], sleep: [24, 24], record: [8, 10] }
+    again:
+      file: receipts.rs
+      source: |
+        // What a slow receipt looked like: 12 rows from the device, 1 ms each,
+        // one after another. So tell the kernel about all of them first.
+        use rustix::fs::{fadvise, Advice};
+
+        const ROW: Option<NonZeroU64> = NonZeroU64::new(4096);
+
+        pub fn receipt(&self, offsets: &[u64]) -> io::Result<Vec<Vec<u8>>> {
+            for &off in offsets {
+                let _ = fadvise(&self.file, off, ROW, Advice::WillNeed); // a hint, does not wait
+            }
+            // ... the loop is as it was
+        }
+    cost:
+      before: { text: "data moved to new disks · still 12 waits in a row", value: 0.85 }
+      after: { text: "1 wait of 1 ms where there were 12 · same disks", value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: '`File` has no buffer. `read_exact_at` blocks the thread, so in async code tokio runs file reads on a pool of blocking threads. A common use of `RWF_NOWAIT` is to try the read at once and to move it to such a pool only on `EAGAIN`. The `rustix` crate has `preadv2`, and `fadvise` behind its `fs` feature.'
+      seenIn: '`std::io::BufReader` holds 8 KiB by default. `tokio::fs` runs on `spawn_blocking`.'
+
+walk:
+  - text: "The program asks for 4 KiB at an offset. This is a system call, a fraction of a microsecond of fixed cost. The kernel finds the open file and looks up the page in the page cache."
+    nodes: [client, call, cache]
+    edges: [client>call, call>cache]
+    role: call
+  - text: "If the page is there, the kernel copies it into the program's memory and returns. That takes about 2 µs, and no other layer hears of it."
+    nodes: [cache]
+    edges: [call>cache]
+    role: hit
+  - text: "If it is missing, the kernel sets aside empty pages, often for a few neighbours too. The file system works out which blocks of the disk hold them, and the block layer passes a request to the driver."
+    nodes: [cache, block, device]
+    edges: [cache>block, block>device]
+    role: miss
+  - text: "The thread goes to sleep in state D and uses no CPU. The device puts the data into the pages and raises an interrupt. The kernel wakes the thread, which waits for a free core, copies the data and returns."
+    nodes: [sleep, device]
+    edges: [call>sleep, block>device]
+    role: miss
+  - text: "The time is now recorded under the name of the layer that answered. One average over both would describe neither."
+    nodes: [client, call]
+    edges: [client>call]
+    role: record
+
+checks:
+  overview:
+    question: "A program reads the same 4 KiB of a file twice. The first read takes 1 ms and the second 2 µs. What is the likely reason?"
+    options:
+      - text: "The device answered the first one. The second was answered from memory, where the first had left the data."
+        correct: true
+        why: "Right. The page cache kept the page. The second read never got as far as the device."
+      - text: "The disk had to warm up."
+        why: "The disk was not asked the second time. Nothing about it has to have changed."
+      - text: "The second call skipped the kernel."
+        why: "Without a buffer in the program, both are system calls. The second one ends at the page cache."
+  engineer:
+    question: "strace shows some reads of a file that take 9 ms. In the same seconds, biosnoop shows no request from this process and no request to that disk. Where do you look next?"
+    options:
+      - text: "Above the device: the time spent waiting for a core, for a lock, or for a CPU limit."
+        correct: true
+        why: "Right. The device did not take part, so it cannot be slow here. `runqlat` shows the wait for a core, and `offcputime` shows what a thread was blocked on."
+      - text: "At the disk, because 9 ms is a typical disk time."
+        why: "The time alone does not say who answered. The trace says that nobody asked the disk."
+      - text: "At the size of the page cache, because the reads must be misses."
+        why: "A miss sends a request to the device, and there was none."
+  deep:
+    question: "A read with RWF_NOWAIT fails with EAGAIN, although another thread asked for the same page a moment ago. How can that be?"
+    options:
+      - text: "The page is in the cache but its data is still on the way, so the read would have to wait."
+        correct: true
+        why: "Right. A page gets its place in the cache before its data arrives. Until then it is locked, and every reader waits for the same request to finish."
+      - text: "Each thread has its own page cache."
+        why: "The page cache belongs to the kernel and is shared by all threads and processes."
+      - text: "The flag works only with files that were opened with O_DIRECT."
+        why: "It is most useful for ordinary files. It asks for whatever is in the page cache now."
+
+reference:
+  roles:
+    - role: Buffer in the program
+      example: bufio.Reader, Python's open(), BufReader
+      job: Answers small reads without a system call.
+    - role: Page cache
+      example: 4 KiB pages in the kernel's memory
+      job: Answers for all processes and keeps repeated reads away from the device.
+    - role: File system
+      example: ext4, XFS
+      job: Turns an offset in a file into blocks on a device.
+    - role: Block layer and driver
+      example: blk-mq, nvme
+      job: Queue the request, hand it to the device, and report when it is done.
+    - role: Device
+      example: an NVMe SSD, a network volume
+      job: Answers what nobody above could.
+  useWhen:
+    - The same kind of read is sometimes a thousand times slower.
+    - Somebody wants to buy a faster disk, or blames one.
+    - You choose between a buffer, a warm-up, a larger memory limit and different storage.
+  avoidWhen:
+    - The slow part is not a file read. Measure where the request spends its time first.
+    - Reads are fast and only their number hurts. Then count system calls and leave the lower layers alone.
+  tradeoffs:
+    - Every layer costs memory, and data that is held twice is held twice in RAM.
+    - A layer that answers from an older copy can be stale. A buffer in the program does not see what others write to the file afterwards.
+    - Measuring each read costs time too. Record a sample if there are millions per second.
+  lookalikes:
+    - name: Page fault on a mapped file
+      how: Enters the same path from another door. A touch of memory finds the page in the cache, or waits for the device as a major fault.
+    - name: Direct I/O
+      how: Leaves out the page cache, so each read is answered by the device. Databases with their own cache use it.
+    - name: Buffer pool of a database
+      how: One more layer on top, inside the program, with pages in place of bytes.
+---
+
+## [concept] The read() path end to end
+
+**One read() can be answered at several depths. Each layer is there so that the next, slower one is asked less often.**
+
+Your program's buffer answers in a fraction of a microsecond. If it cannot, the read becomes a <Term id="system-call">system call</Term>, and the <Term id="page-cache">page cache</Term> answers in one or two microseconds. If it cannot either, the request goes down to the device. That takes about 0.1 ms on a local SSD and about 1 ms on a network volume.
+
+The call in your code looks the same each time. The time depends on who answers it.
+
+<Depth level={2}>
+So "how slow are our reads?" has no single answer. Split the reads by the layer that answered them, and each group has a steady time of its own. Then the two useful questions are easy to ask. How often does a read reach the slow layer? And when it does, is that layer slower than usual?
+
+The first is answered by asking less: a buffer, a warm cache, a larger request. The second is about [the disk itself](/performance/disk-io-latency/).
+</Depth>
+
+<Depth level={3}>
+There are other doors into the same path. A touch of a page in an [mmap](/linux/mmap-and-shared-memory/) enters at the page cache through a page fault, and becomes a <Term id="major-fault">major fault</Term> if the device has to answer. <Term id="direct-io">Direct I/O</Term> enters below the page cache. A read that is already on its way counts as a layer too: a second reader of the same page sends nothing and waits for the first request.
+</Depth>
+
+## [problem] A receipt made of twelve reads
+
+A service shows receipts. The rows of all receipts live in one large file on a network volume. For one receipt, the service reads 12 rows of 4 KiB, each at its own place in the file, and records how long the whole receipt took.
+
+Most receipts take about 25 µs. In tests they always did.
+
+<Depth level={2}>
+The code has one number for something that has two very different ways of happening. Nobody wrote down which layer the author had in mind, and the 25 µs in the tests show it only if you know what a disk costs. Twelve reads from a network volume cannot take 25 µs.
+</Depth>
+
+<Depth level={3}>
+There is no buffer in the program here, and that is fine. The rows are far apart and already 4 KiB in size, so a buffer would load data that nobody asks for. For many small reads in a row it is the other way around, as [the syscall path](/linux/syscall-path/) shows.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** one receipt in 25 takes 12 ms, and the rest take 25 µs. Move the file to faster disks.
+
+The marked line opens the file from another volume. That means copying the data, a day of careful work and a higher bill every month. Nobody has checked who answers the slow reads, or how often.
+
+<Depth level={2}>
+The average looks harmless, about half a millisecond. No receipt takes that long. 24 of 25 are twenty times faster, and one is twenty times slower. An average over two layers describes a read that does not exist.
+</Depth>
+
+<Depth level={3}>
+A faster disk would help a little: 12 waits of 0.1 ms are better than 12 of 1 ms. The number of waits stays at 12, though, and nothing in the request asks why there are so many.
+</Depth>
+
+## [morph] Open the box
+
+Drag the slider. The single step "read" falls apart into its layers. The code now records who answered each row.
+
+<Lang only="go">On Linux, `preadv2` with the flag <Term id="rwf-nowait">RWF_NOWAIT</Term> returns only what is in memory already. If it fails with `EAGAIN`, the page cache could not answer.</Lang>
+<Lang only="python">On Linux, `os.preadv` with the flag <Term id="rwf-nowait">RWF_NOWAIT</Term> returns only what is in memory already. If it raises `BlockingIOError`, the page cache could not answer.</Lang>
+<Lang only="typescript">Node has no call that asks the page cache alone. The probe uses the kernel's count of input from storage for the process. If it grows during a read, the device took part.</Lang>
+<Lang only="rust">On Linux, `preadv2` with the flag <Term id="rwf-nowait">RWF_NOWAIT</Term> returns only what is in memory already. If it fails with `EAGAIN`, the page cache could not answer.</Lang>
+
+The slow receipts now look like this: 12 rows from the device, 1 ms each. The volume is as fast as it always is. It is asked twelve times, and each time the service waits before it asks again.
+
+<Depth level={2}>
+You do not need to change the program to learn this. `strace -T` prints the time of each call. `biosnoop` prints one line for each request that reached a device, with the process that caused it. If a slow read has no line there, the device did not answer it.
+</Depth>
+
+<Depth level={3}>
+The flag was added in Linux 4.14. Not every file system supports it, and one that does not returns `EOPNOTSUPP`. The code passes that error on and does not count it as a miss. In Linux 5.9 and 5.10, a bug can make the call return 0 before the end of the file, and the code treats any short answer as "not in memory". In current kernels, a try that fails also starts reading the data ahead, so the wait after it can be a little shorter than a plain read.
+</Depth>
+
+## [walk] One row, from the call to the disk and back
+
+Follow one read down and up again. Use the numbered buttons.
+
+<Depth level={2}>
+Most of a slow read is one long wait. The work of the CPU is the same few microseconds as before. A thread that waits for storage is in <Term id="uninterruptible-sleep">uninterruptible sleep</Term>, shown as D. It costs no CPU, and Linux counts it in the load average. That is how a server can show a high load with idle cores.
+</Depth>
+
+<Depth level={3}>
+The path has names that you will meet in stack traces. `vfs_read` calls the file system's read function, which for most file systems leads to `filemap_read`. A miss goes to the readahead code. The file system looks up the extent that covers the offset and builds one <Term id="bio-request">bio</Term> or several. The <Term id="block-layer">block layer</Term> turns them into requests, merges neighbours and puts them on a queue of the driver. The device fills the pages by <Term id="dma-transfer">DMA</Term>. Its interrupt marks them as up to date and wakes everybody who waits for them.
+</Depth>
+
+## [again] The same receipts, asked for at once
+
+The rows do not depend on each other, so there is no reason to wait for one before asking for the next. The service tells the kernel about all twelve first. The device works on them side by side, and the receipt waits about 1 ms in place of 12.
+
+The file stays where it is.
+
+<Lang only="typescript">Node has no such hint, so the code starts all twelve reads together. Its file reads run on a pool of threads, 4 unless you change it. Twelve rows then take three waits.</Lang>
+
+<Depth level={2}>
+Two other cures would also fit, and the numbers tell you which. If the same receipts miss again and again, the cache is too small or is being emptied, so give it memory or [warm it](/linux/the-page-cache-and-readahead/). If each device read had taken 10 ms and not 1, the question would be what else is using the volume.
+</Depth>
+
+<Depth level={3}>
+After the change, the row that comes first often still waits, and the others find their page in the cache or almost there. The labels shift from "device" to "page cache", although the device did the same work. A label says who answered, and the count of requests at the device says how much it was asked. Watch both.
+</Depth>
+
+## [play] Who answers this read?
+
+One file, three layers and a program that reads small records. See who answers, switch a layer off, and find out who has to work in its place.
+
+## [lens] The top layer differs, the rest is the same
+
+Below the system call, all programs use the same path. Above it, each language has its own habits: whether a file has a buffer by default, and what else stands still while a thread waits for the device.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+| Language | Buffer by default | What waits with the read |
+|---|---|---|
+| Go | no, add `bufio` | the goroutine and its thread; other goroutines run on |
+| Python | yes, for `open()`; not for `os.read` | the thread; others can run, since the GIL is released |
+| Node.js | no for `FileHandle.read`; streams read 64 KiB at a time | one of the pool's 4 threads |
+| Rust | no, add `BufReader` | the thread |
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-the-read-path-end-to-end" />
+
+### Who answered, and how to see it
+
+| Answered by | Usual time | How to see it | To ask it less |
+|---|---|---|---|
+| Buffer in the program | under 0.1 µs | no system call in `strace` | read in larger pieces |
+| Page cache | 1 to 2 µs | a short call in `strace -T`, and no line in `biosnoop` | add a buffer in the program |
+| Request already on its way | up to one device read | a long call, and no request of its own | nothing to do, it shares the work |
+| Local SSD | about 0.1 ms | a line in `biosnoop`, `r_await` in `iostat -x` | more cache, larger or earlier requests |
+| Network volume | about 1 ms | the same | the same |
+
+The times are round numbers for a healthy, quiet machine. A queue in front of the device adds to them.
+
+### When the layers do not explain it
+
+- `cachestat` counts hits and misses of the page cache for the whole machine.
+- `biolatency` shows the times at the device as a histogram. With `-Q` it includes the time in the kernel's queue.
+- `runqlat` shows how long threads wait for a core after they were woken.
+- `offcputime` shows the stacks in which threads were blocked, whatever they waited for.
+- `/proc/<pid>/io` has two totals. `rchar` counts the bytes that read calls returned, and `read_bytes` counts what was fetched from storage.
