@@ -1,0 +1,532 @@
+---
+title: "QUIC: a transport built on UDP"
+track: networking
+group: Transport
+order: 24
+summary: QUIC joins the transport and TLS handshakes, gives each stream its own order, and names a connection by an id. So a connection opens in one round trip and survives a new address.
+intent: Count the round trips of a new connection, and say what a loss or a change of network does to it.
+changeRequest: "Couriers leave the depot while photos are uploading. The app must not start over when the phone changes from Wi-Fi to mobile."
+languages: [go, python, typescript, rust]
+glossary: [quic-transport, quic-connection-id, quic-connection-migration, quic-path-validation, quic-packet-number, quic-integrated-handshake, protocol-ossification, zero-rtt, http2-stream, head-of-line-blocking]
+
+prerequisites: [networking/udp, networking/tcp-congestion-control]
+skills: [networking, transport]
+depths: [overview, engineer, deep]
+
+playground:
+  model: networking-quic
+  scenarios:
+    - try: "Press Leave Wi-Fi after packet 10."
+      notice: "TCP opens a new connection and is silent for two round trips. QUIC goes on with the next packet, because the server knows it by its connection id."
+    - try: "Move the round trip from 100 to 300 ms."
+      notice: "Each round trip that QUIC does not need now saves 300 ms. In a depot with 20 ms you would hardly see a difference."
+    - try: "Press Stay on Wi-Fi, then Lose packet 5."
+      notice: "On TCP all four photos wait for the copy. On QUIC only photo A does, because the packet carried a piece of A."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: phone
+      kind: client
+      before: { x: 12, y: 100, w: 108, h: 56, title: phone, sub: on Wi-Fi }
+      after:  { x: 12, y: 36, w: 116, h: 56, title: phone, sub: now on mobile }
+    - id: link
+      kind: context
+      before: { x: 180, y: 40, w: 196, h: 180, title: TCP + TLS, sub: tied to two addresses }
+      after:  { x: 196, y: 36, w: 136, h: 56, title: QUIC packet, sub: from any address }
+    - id: id
+      kind: strategy
+      appears: after
+      before: { x: 196, y: 180, w: 136, h: 56, title: "" }
+      after:  { x: 196, y: 180, w: 136, h: 56, title: connection id, sub: finds the state }
+    - id: a
+      kind: concrete
+      before: { x: 440, y: 50, w: 108, h: 56, title: photo A, sub: lost a packet }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: stream A, sub: waits for a copy }
+    - id: b
+      kind: concrete
+      before: { x: 440, y: 160, w: 108, h: 56, title: photo B, sub: waits as well }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: stream B, sub: goes on }
+  edges:
+    - { from: phone, to: link }
+    - { from: link, to: id, label: read }
+    - { from: id, to: a }
+    - { from: id, to: b }
+
+code:
+  go:
+    before:
+      file: uplink.go
+      source: |
+        // uplink.go: all photos of a courier share one TLS connection
+        type Uplink struct {
+            mu   sync.Mutex
+            conn *tls.Conn
+        }
+
+        func (u *Uplink) Send(p Photo) error {
+            head := binary.BigEndian.AppendUint64(nil, p.ID)
+            head = binary.BigEndian.AppendUint32(head, uint32(len(p.Data)))
+            frame := net.Buffers{head, p.Data}
+
+            u.mu.Lock()
+            defer u.mu.Unlock()
+            _, err := frame.WriteTo(u.conn)
+            return err
+        }
+      roles: { phone: [7, 7], link: [2, 5], a: [14, 14], b: [14, 14] }
+      change:
+        - { line: 14, replace: '    if _, err := frame.WriteTo(u.conn); err != nil {' }
+        - { line: 15, replace: '        return u.dialAndResend() // everything not confirmed goes again' }
+        - { after: 15, add: ['    }', '    return nil'] }
+    after:
+      file: uplink.go
+      source: |
+        // uplink.go: one QUIC connection, one stream per photo
+        type Uplink struct {
+            conn *quic.Conn
+        }
+
+        func (u *Uplink) Send(ctx context.Context, p Photo) error {
+            stream, err := u.conn.OpenUniStreamSync(ctx)
+            if err != nil {
+                return err
+            }
+            head := binary.BigEndian.AppendUint64(nil, p.ID)
+            if _, err := stream.Write(append(head, p.Data...)); err != nil {
+                return err
+            }
+            return stream.Close() // the end of the stream is the end of the photo
+        }
+
+        // Moved takes the connection to a socket on another network.
+        func (u *Uplink) Moved(ctx context.Context, socket net.PacketConn) error {
+            path, err := u.conn.AddPath(&quic.Transport{Conn: socket})
+            if err != nil {
+                return err
+            }
+            if err := path.Probe(ctx); err != nil { // does the new path work?
+                return err
+            }
+            return path.Switch() // same connection, same streams
+        }
+      roles: { phone: [6, 6], link: [2, 4], id: [19, 27], a: [7, 7], b: [15, 15], open: [2, 4], stream: [7, 15], move: [19, 20], check: [24, 24] }
+    again:
+      file: uplink.go
+      source: |
+        // main.go: the phone reports a socket for each network it joins
+        func follow(ctx context.Context, u *Uplink, networks <-chan net.PacketConn) error {
+            for socket := range networks {
+                probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+                err := u.Moved(probe, socket)
+                cancel()
+                if err != nil {
+                    return err // the caller dials again, over TCP if UDP is blocked
+                }
+            }
+            return nil
+        }
+    cost:
+      before: { text: "a new connection for every change of network", value: 0.85 }
+      after: { text: "the same connection goes on", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: A library
+      note: '`quic-go` is the usual choice, and the client moves in three steps: `AddPath`, `Probe`, `Switch`. The server side follows a client that moved without any code. One `quic.Conn` replaces the lock, because each goroutine writes to a stream of its own.'
+      seenIn: '`quic-go`, and its `http3` package. The standard library has `tls.QUICClient`, which gives QUIC libraries the TLS handshake but no transport.'
+
+  python:
+    before:
+      file: uplink.py
+      source: |
+        # uplink.py: all photos of a courier share one TLS connection
+        import asyncio
+        import struct
+
+
+        class Uplink:
+            def __init__(self, writer: asyncio.StreamWriter) -> None:
+                self._writer = writer
+
+            async def send(self, photo: Photo) -> None:
+                head = struct.pack("!QI", photo.id, len(photo.data))
+                self._writer.write(head + photo.data)
+                await self._writer.drain()
+      roles: { phone: [10, 10], link: [6, 8], a: [12, 12], b: [12, 12] }
+      change:
+        - { line: 12, replace: '        try:' }
+        - { line: 13, replace: '            self._writer.write(head + photo.data)' }
+        - { after: 13, add: ['            await self._writer.drain()', '        except ConnectionError:', '            await self.dial_and_resend()  # everything not confirmed goes again'] }
+    after:
+      file: uplink.py
+      source: |
+        # uplink.py: one QUIC connection, one stream per photo
+        import struct
+
+        from aioquic.asyncio import QuicConnectionProtocol
+
+
+        class Uplink:
+            def __init__(self, quic: QuicConnectionProtocol) -> None:
+                self._quic = quic
+
+            async def send(self, photo: Photo) -> None:
+                _, writer = await self._quic.create_stream(is_unidirectional=True)
+                writer.write(struct.pack("!Q", photo.id) + photo.data)
+                writer.write_eof()  # the end of the stream is the end of the photo
+
+            async def moved(self) -> None:
+                """The phone has a new address. The socket is bound to all addresses,
+                so packets already leave from the new one."""
+                self._quic.change_connection_id()  # use an id not seen on the old path
+                await self._quic.ping()  # same connection, or an error
+      roles: { phone: [11, 11], link: [7, 9], id: [16, 20], a: [12, 12], b: [14, 14], open: [7, 9], stream: [12, 14], move: [16, 19], check: [20, 20] }
+    again:
+      file: uplink.py
+      source: |
+        # main.py: the phone reports each network it joins
+        async def follow(uplink: Uplink, networks: AsyncIterator[str]) -> None:
+            async for _network in networks:
+                async with asyncio.timeout(2):
+                    await uplink.moved()
+            # On TimeoutError the caller connects again, over TCP if UDP is blocked.
+    cost:
+      before: { text: "a new connection for every change of network", value: 0.85 }
+      after: { text: "the same connection goes on", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: A library
+      note: '`aioquic` brings QUIC to asyncio and hands out ordinary `StreamReader` and `StreamWriter` pairs, one pair per stream. Its client socket is bound to all local addresses, so the kernel picks the new source address after a change. `change_connection_id` keeps observers from linking the two networks.'
+      seenIn: '`aioquic`, also used by `mitmproxy` and `dnspython` for QUIC. `httpx` speaks HTTP/1.1 and HTTP/2 and no HTTP/3.'
+
+  typescript:
+    before:
+      file: uplink.ts
+      source: |
+        // uplink.ts: all photos of a courier share one WebSocket, so one TCP connection
+        export class Uplink {
+          constructor(private readonly socket: WebSocket) {}
+
+          send(photo: Photo): void {
+            this.socket.send(encode(photo));
+          }
+        }
+      roles: { phone: [5, 5], link: [3, 3], a: [6, 6], b: [6, 6] }
+      change:
+        - { after: 3, add: ['', '  /** Everything not confirmed goes again on a new connection. */', '  onClose(dialAndResend: () => void): void {', '    this.socket.addEventListener("close", dialAndResend);', '  }'] }
+    after:
+      file: uplink.ts
+      source: |
+        // uplink.ts: one QUIC connection, one stream per photo
+        export class Uplink {
+          private constructor(private readonly session: WebTransport) {}
+
+          static async open(url: string): Promise<Uplink> {
+            const session = new WebTransport(url); // HTTP/3, so QUIC
+            await session.ready;
+            return new Uplink(session);
+          }
+
+          // There is no code for a new address. The browser owns the UDP socket,
+          // and it decides whether the connection can go on.
+          async send(photo: Photo): Promise<void> {
+            const stream = await this.session.createUnidirectionalStream();
+            const writer = stream.getWriter();
+            await writer.write(encode(photo));
+            await writer.close(); // the end of the stream is the end of the photo
+          }
+        }
+      roles: { phone: [13, 13], link: [5, 9], id: [11, 12], a: [14, 14], b: [17, 17], open: [5, 9], stream: [14, 17], move: [11, 11], check: [12, 12] }
+    again:
+      file: uplink.ts
+      source: |
+        // main.ts: if QUIC cannot connect, for example because UDP is blocked,
+        // the photos go over TCP as before
+        async function connect(host: string): Promise<Uplink | SocketUplink> {
+          try {
+            return await Uplink.open(`https://${host}/photos`);
+          } catch {
+            return SocketUplink.open(`wss://${host}/photos`);
+          }
+        }
+    cost:
+      before: { text: "a new connection for every change of network", value: 0.85 }
+      after: { text: "the same connection goes on", value: 0.1 }
+    lens:
+      need: 4
+      needLabel: The browser does it
+      note: 'In a browser, `fetch` uses HTTP/3 by itself when the server offers it. `WebTransport` gives you the streams. Your code cannot move the connection, so be ready to open a new one when `session.closed` settles. Node.js has no stable QUIC API, so servers usually leave QUIC to a proxy or CDN in front.'
+      seenIn: '`WebTransport` in browsers. `performance.getEntriesByType("resource")` shows `nextHopProtocol`, which is `h3` for a request over QUIC.'
+
+  rust:
+    before:
+      file: uplink.rs
+      source: |
+        // uplink.rs: all photos of a courier share one TLS connection
+        pub struct Uplink {
+            conn: Mutex<TlsStream<TcpStream>>, // tokio
+        }
+
+        impl Uplink {
+            pub async fn send(&self, photo: &Photo) -> io::Result<()> {
+                let mut conn = self.conn.lock().await;
+                conn.write_u64(photo.id).await?;
+                conn.write_u32(photo.data.len() as u32).await?;
+                conn.write_all(&photo.data).await?;
+                conn.flush().await
+            }
+        }
+      roles: { phone: [7, 7], link: [2, 4], a: [11, 11], b: [11, 11] }
+      change:
+        - { line: 12, replace: '        if conn.flush().await.is_err() {' }
+        - { after: 12, add: ['            return self.dial_and_resend(conn).await; // everything not confirmed', '        }', '        Ok(())'] }
+    after:
+      file: uplink.rs
+      source: |
+        // uplink.rs: one QUIC connection, one stream per photo
+        pub struct Uplink {
+            endpoint: quinn::Endpoint, // owns the UDP socket
+            conn: quinn::Connection,
+        }
+
+        impl Uplink {
+            pub async fn send(&self, photo: &Photo) -> Result<(), Box<dyn Error>> {
+                let mut stream = self.conn.open_uni().await?;
+                stream.write_all(&photo.id.to_be_bytes()).await?;
+                stream.write_all(&photo.data).await?;
+                stream.finish()?; // the end of the stream is the end of the photo
+                Ok(())
+            }
+
+            /// Takes all connections of the endpoint to a socket on another network.
+            pub fn moved(&self, socket: std::net::UdpSocket) -> io::Result<()> {
+                self.endpoint.rebind(socket) // same connection, same streams
+            }
+        }
+      roles: { phone: [8, 8], link: [2, 5], id: [17, 18], a: [9, 9], b: [12, 12], open: [2, 5], stream: [9, 12], move: [17, 18], check: [18, 18] }
+    again:
+      file: uplink.rs
+      source: |
+        // main.rs: the phone reports a socket for each network it joins
+        async fn follow(uplink: &Uplink, mut networks: Receiver<UdpSocket>) -> io::Result<()> {
+            while let Some(socket) = networks.recv().await {
+                uplink.moved(socket)?;
+            }
+            Ok(())
+        }
+        // If a send fails later, the caller connects again, over TCP if UDP is blocked.
+    cost:
+      before: { text: "a new connection for every change of network", value: 0.85 }
+      after: { text: "the same connection goes on", value: 0.1 }
+    lens:
+      need: 3
+      needLabel: A library
+      note: '`quinn` runs QUIC on tokio. An `Endpoint` owns the UDP socket, and `rebind` swaps it below all open connections. Servers accept clients that move unless you turn it off with `ServerConfig::migration`. `open_uni` takes `&self`, so tasks share the connection without a lock.'
+      seenIn: '`quinn`, with `h3` on top for HTTP/3. Cloudflare''s `quiche` is a QUIC library that leaves the socket to you.'
+
+walk:
+  - text: The phone's first packet asks for a connection and already carries the start of the TLS handshake. The server answers both at once. After one round trip the phone sends photos.
+    nodes: [phone, link]
+    edges: [phone>link]
+    role: open
+  - text: Each photo has a stream of its own. A piece says "stream A, from byte 4,800", so the server can put A together without looking at B. If a packet is lost, only the streams with data in it wait.
+    nodes: [id, a, b]
+    edges: [id>a, id>b]
+    role: stream
+  - text: The phone leaves the depot and gets another address. Its next packet carries a connection id that the server gave out earlier. The server finds the connection by that id, and the keys and streams are still there.
+    nodes: [phone, link, id]
+    edges: [phone>link, link>id]
+    role: move
+  - text: One side checks that the new path works. It sends a random value, and the other side has to send it back. Until a client has passed this check, the server sends it only a limited amount of data.
+    nodes: [phone, link]
+    edges: [phone>link]
+    role: check
+
+checks:
+  overview:
+    question: "A phone changes from Wi-Fi to mobile while it uploads. Why can a QUIC connection go on when a TCP connection cannot?"
+    options:
+      - text: QUIC packets carry a connection id, and TCP is identified by the addresses and ports of both ends.
+        correct: true
+        why: Right. With a new address, TCP segments belong to no connection the server knows. A connection id does not depend on the address.
+      - text: QUIC runs over UDP, and UDP packets find their way to any address.
+        why: UDP on its own has no connections at all. QUIC adds the id that ties the packets together.
+      - text: QUIC sends all data over both networks at the same time.
+        why: QUIC as defined in RFC 9000 uses one path at a time for data. Using several is a separate extension.
+  engineer:
+    question: "You turn on QUIC behind a load balancer that picks a server by a hash of the client's address and port. Everything works, except that uploads break when phones change networks. Why?"
+    options:
+      - text: The new address gives another hash, so the packets reach a server that does not know the connection id.
+        correct: true
+        why: Right. The load balancer must route by the connection id as well. Servers can put routing information into the ids that they give out.
+      - text: The server has to accept a new TLS certificate for the new address.
+        why: The certificate belongs to the server's name. A new client address does not touch it, and the keys stay as they are.
+      - text: Phones cannot send UDP on mobile networks.
+        why: Then connections that start on mobile would fail too. Here only those break that change networks.
+  deep:
+    question: "In QUIC, the copy of lost data travels in a packet with a new number. TCP sends it again with the same sequence number. What does QUIC gain?"
+    options:
+      - text: An acknowledgement always says which transmission arrived, so the round-trip time is measured without doubt.
+        correct: true
+        why: Right. The packet number gives the order of sending, and the stream offset gives the place of the data. TCP uses one number for both.
+      - text: Lost data needs no copy, because the new number replaces it.
+        why: The data still has to be sent again. It goes into new frames in a new packet, at the same offset.
+      - text: The receiver can hand over a stream's data before the gap is filled.
+        why: Inside one stream the order holds, and a gap blocks what is behind it. This is also true for QUIC.
+
+reference:
+  roles:
+    - role: Connection id
+      example: "up to 20 bytes in QUIC version 1"
+      job: Tells the receiver to which connection a packet belongs, whatever address it came from.
+    - role: Stream
+      example: one photo, or one HTTP request
+      job: Has its own byte order and its own flow control. Opening one costs no round trip.
+    - role: Packet number
+      example: 1, 2, 3, never used twice
+      job: Orders what was sent, for loss detection and round-trip times.
+    - role: Joined handshake
+      example: one round trip
+      job: Sets up the transport and the TLS 1.3 keys together.
+  useWhen:
+    - Your users are on phones, on far or lossy networks, or change networks.
+    - Many independent transfers share one connection.
+    - You can get it without writing it. For the web, turn on HTTP/3 at the CDN or proxy.
+  avoidWhen:
+    - Do not drop TCP. Some networks block or limit UDP, so clients need a way back.
+    - Inside a data centre with short, clean links, there is little to gain, and the CPU cost can be higher.
+  tradeoffs:
+    - QUIC lives in the application, so it changes with a release and not with the kernel. You also have to keep it updated.
+    - Nearly everything is encrypted. Devices on the way cannot break it, and your own tools see less of it.
+    - A connection can move, so load balancers and firewalls that think in addresses need care.
+  lookalikes:
+    - name: UDP
+      how: Only the carrier. Reliability, order, flow control and congestion control come from QUIC.
+    - name: HTTP/3
+      how: HTTP on top of QUIC. QUIC itself can carry other protocols, for example DNS.
+    - name: Multipath TCP
+      how: Also survives a change of network, by adding several TCP paths to one connection. It keeps one ordered stream.
+---
+
+## [concept] QUIC: a transport built on UDP
+
+**QUIC does the job of TCP and TLS together, on top of UDP. It opens in one round trip, keeps each stream in its own order, and stays open when the client's address changes.**
+
+It is as reliable as TCP. Lost data is sent again, and a sender slows down when the network is full. UDP only carries the packets, because routers and firewalls everywhere already know it.
+
+<Depth level={2}>
+TCP gives you one ordered stream of bytes, so one lost packet holds up everything behind it. What this does to web pages is in [HTTP/1.1, HTTP/2 and HTTP/3](/networking/http-evolution/). This lesson is about the transport: how a connection starts, how data finds its place, and what a connection is when addresses change.
+</Depth>
+
+<Depth level={3}>
+TCP lives in kernels, and many middleboxes check its header. A new option can be dropped on the way, so TCP hardly changes anymore. This is called <Term id="protocol-ossification">ossification</Term>. <Term id="quic-transport">QUIC</Term> answers with encryption: apart from a few fields, even its headers are protected. What a middlebox cannot read, it cannot depend on.
+</Depth>
+
+## [problem] One connection for all photos
+
+A courier app uploads photos as proof of delivery. It opens one encrypted TCP connection in the morning and sends all photos over it, each with its id and its length in front.
+
+That is a sensible design. It pays for the handshakes once.
+
+<Depth level={2}>
+Two assumptions are hidden in it. All photos share one order, so a lost packet of one photo delays the others. And the connection is tied to the address that the phone had in the morning.
+</Depth>
+
+<Depth level={3}>
+A TCP connection is identified by [four numbers](/networking/ports-sockets-multiplexing/): address and port on both sides. No message in ordinary TCP can say "I am now at another address". A segment from the new address matches no connection, and the server answers it with a reset or not at all.
+</Depth>
+
+## [pain] The phone leaves the depot
+
+**Change request:** couriers leave the depot while photos are uploading. The app must not start over when the phone changes from Wi-Fi to mobile.
+
+The first idea is to dial again and resend whatever the server has not confirmed. This works, and each change of network costs a TCP handshake, a TLS handshake and some photos sent twice.
+
+It gets worse when nobody tells the app. The old connection does not report an error. It just goes quiet, until a timeout expires.
+
+<Depth level={2}>
+On a mobile link with a round trip of 100 ms, the new connection needs 200 ms before the first byte of a photo leaves. The new connection also starts with a small [congestion window](/networking/tcp-congestion-control/).
+</Depth>
+
+<Depth level={3}>
+The same happens without any movement. A NAT forgets an idle connection and gives the next packet a new port. For TCP the connection is over. RFC 9000 calls this a NAT rebinding, and QUIC treats it like a move.
+</Depth>
+
+## [morph] From two addresses to an id
+
+Drag the slider. The connection is no longer the pair of addresses. It is an entry at the server, and the <Term id="quic-connection-id">connection id</Term> in each packet leads to it. Behind it, each photo has its own stream.
+
+In the code the lock disappears, because photos no longer share an order. A small step for the change of network appears.
+
+<Depth level={2}>
+Each side hands out several ids during the connection. After a move, the client uses one that has not been seen on the old network. Otherwise an observer of both networks could follow the phone. This is called <Term id="quic-connection-migration">connection migration</Term>, and only the client can start it.
+</Depth>
+
+<Depth level={3}>
+A server can refuse active moves with the transport parameter `disable_active_migration`. The client also has to wait until the handshake is confirmed. After a move, both sides start again with a fresh congestion window and a fresh round-trip estimate, since the new path has nothing in common with the old one. If only the port changed, they may keep them.
+</Depth>
+
+## [walk] Follow a photo through a change of network
+
+One connection, from its first packet to its second address.
+
+<Depth level={3}>
+The check is called <Term id="quic-path-validation">path validation</Term>. Without it, somebody could send one packet with a false sender address and direct a flood of data at a victim. Until the client has answered, a server may send at most three times the bytes it received from that address. The same limit holds at the start of a connection, which is one reason why the client's first datagram is filled up to at least 1,200 bytes.
+</Depth>
+
+## [again] The courier comes back
+
+In the evening the phone joins the depot's Wi-Fi again. The app takes the same step as in the morning, and the uploads go on.
+
+A new path may not work. Some networks block UDP. Then the app opens a new connection, over TCP if it must.
+
+<Depth level={2}>
+Test this way back, since it is used rarely and matters then. Check your load balancer too. If it chooses a server by the client's address, a moved connection ends up at a server that has never heard of it.
+</Depth>
+
+<Depth level={3}>
+A packet that is lost during the move is not sent again as it was. QUIC puts the lost data into a new packet with a new <Term id="quic-packet-number">packet number</Term>. The stream id and the offset stay the same, so the receiver knows where the data belongs.
+</Depth>
+
+## [play] Walk out of the depot
+
+A phone uploads four photos, in pieces that take turns. The same upload runs over TCP with TLS 1.3 and over QUIC. You decide how long a round trip is, when the phone changes networks, and whether a packet is lost.
+
+Predict first: how long does each of them stay silent after the change?
+
+## [lens] How each language meets it
+
+No standard library here contains a complete QUIC transport. You use a library, or you let a browser, proxy or CDN speak it for you.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+The libraries differ in who moves the connection. In Go and Rust you hand over a new socket. In Python the socket already listens on all addresses. In a browser it is not your decision.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="networking-quic" />
+
+### Round trips before the first byte of data
+
+| Connection | First visit | With data from an earlier visit |
+|---|---|---|
+| TCP + TLS 1.2 | 3 | 2 |
+| TCP + TLS 1.3 | 2 | 1 with early data |
+| QUIC | 1 | 0 with early data |
+
+The <Term id="quic-integrated-handshake">joined handshake</Term> saves one round trip each time. <Term id="zero-rtt">0-RTT early data</Term> can be recorded and sent again by an attacker, so use it only for requests that may safely run twice. The messages of TLS itself are in [The TLS handshake](/networking/tls-handshake/).
+
+### See it on your machine
+
+- `curl --http3 -v https://example.com` uses QUIC if your curl was built with it.
+- `ss -uan` lists UDP sockets. A QUIC connection has no state there, because the kernel does not know about it.
+- `tcpdump -n udp port 443` shows that something is sent and little else. For the content, let the library write a qlog file or export the TLS keys for Wireshark.
