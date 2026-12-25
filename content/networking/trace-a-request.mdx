@@ -1,0 +1,561 @@
+---
+title: "Life of a request: curl https://..."
+track: networking
+group: HTTP
+order: 30
+summary: A call to a far server is a chain of round trips, taken one after the other. Most of them only prepare the connection, and an open connection needs none of them.
+intent: Split the time of an HTTPS call into its phases, count the round trips, and remove the ones that carry no request.
+changeRequest: Checkout opens in Singapore. The tax API stays in Virginia, one 200 ms round trip away.
+languages: [go, python, typescript, rust]
+glossary: [network-round-trip, connection-setup-cost, http-connection-pool, time-to-first-byte, three-way-handshake, session-resumption, zero-rtt, recursive-resolver]
+
+prerequisites: [networking/tcp-connection-lifecycle, networking/dns-resolution, networking/tls-handshake]
+skills: [networking, debugging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: networking-trace-a-request
+  scenarios:
+    - try: "Press Call the API twice. Then set the server to 4 ms and call again."
+      notice: "641 ms become 605. Three trips of 200 ms are still there, and faster code touches none of them."
+    - try: "Set the server back to 40 ms, choose Keeps it open and call twice."
+      notice: "The first call is as slow as before. The second takes 240 ms, because it is one trip and the work."
+    - try: "Choose Closes, switch to HTTP/3 and call."
+      notice: "TCP and TLS share one trip, so a new connection gets 200 ms cheaper. An open one is still better."
+    - try: "Set the round trip to 1 ms and compare 40 ms with 4 ms of server work."
+      notice: "Now the server is almost the whole call, and faster code pays off. Distance decides what to work on."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: app
+      kind: client
+      before: { x: 12, y: 107, w: 112, h: 56, title: checkout, sub: waits 40 ms }
+      after:  { x: 12, y: 107, w: 112, h: 56, title: checkout, sub: waits 700 ms }
+    - id: resolver
+      kind: concrete
+      appears: after
+      before: { x: 212, y: 18, w: 150, h: 56, title: "" }
+      after:  { x: 212, y: 18, w: 150, h: 56, title: resolver, sub: "name: 60 ms" }
+    - id: conn
+      kind: context
+      before: { x: 190, y: 50, w: 180, h: 170, title: the call, sub: one request }
+      after:  { x: 212, y: 107, w: 150, h: 56, title: connection, sub: "TCP, TLS: 400 ms" }
+    - id: pool
+      kind: strategy
+      appears: after
+      before: { x: 212, y: 196, w: 150, h: 56, title: "" }
+      after:  { x: 212, y: 196, w: 150, h: 56, title: pool, sub: keeps it open }
+    - id: api
+      kind: concrete
+      before: { x: 436, y: 107, w: 112, h: 56, title: tax api, sub: 40 ms of work }
+      after:  { x: 436, y: 107, w: 112, h: 56, title: tax api, sub: trip + 40 ms }
+  edges:
+    - { from: app, to: resolver }
+    - { from: app, to: conn }
+    - { from: conn, to: api }
+    - { from: conn, to: pool, label: idle }
+
+code:
+  go:
+    before:
+      file: tax.go
+      source: |
+        // tax.go: one call to the tax API for each checkout
+        func quoteTax(ctx context.Context, order Order) (Quote, error) {
+            // The tax API wants our client certificate, so it gets a client of its own.
+            client := &http.Client{
+                Timeout:   3 * time.Second,
+                Transport: &http.Transport{TLSClientConfig: taxTLS},
+            }
+            body, err := json.Marshal(order)
+            if err != nil {
+                return Quote{}, err
+            }
+            req, err := http.NewRequestWithContext(ctx, http.MethodPost, taxURL, bytes.NewReader(body))
+            if err != nil {
+                return Quote{}, err
+            }
+            res, err := client.Do(req)
+            if err != nil {
+                return Quote{}, err
+            }
+            defer res.Body.Close()
+            var q Quote
+            err = json.NewDecoder(res.Body).Decode(&q)
+            return q, err
+        }
+      roles: { app: [2, 2], conn: [4, 7], api: [16, 22] }
+      change:
+        - { line: 4, replace: '    client := &http.Client{ // an empty pool, made anew for every order' }
+        - { line: 16, replace: '    res, err := client.Do(req) // name 60 + TCP 200 + TLS 200 + request 200 + work 40 ms' }
+    after:
+      file: tax.go
+      source: |
+        // tax.go: one call to the tax API for each checkout
+
+        // One client for the whole process. The Transport inside it is the pool.
+        var taxClient = &http.Client{
+            Timeout: 3 * time.Second,
+            Transport: &http.Transport{
+                TLSClientConfig:     taxTLS,
+                MaxIdleConnsPerHost: 20,               // the default keeps only 2
+                IdleConnTimeout:     90 * time.Second, // longer than our quiet moments
+            },
+        }
+
+        func quoteTax(ctx context.Context, order Order) (Quote, error) {
+            ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+                GotConn: func(c httptrace.GotConnInfo) { countConn(c.Reused) },
+            })
+            body, err := json.Marshal(order)
+            if err != nil {
+                return Quote{}, err
+            }
+            req, err := http.NewRequestWithContext(ctx, http.MethodPost, taxURL, bytes.NewReader(body))
+            if err != nil {
+                return Quote{}, err
+            }
+            res, err := taxClient.Do(req)
+            if err != nil {
+                return Quote{}, err
+            }
+            defer res.Body.Close()
+            var q Quote
+            if err := json.NewDecoder(res.Body).Decode(&q); err != nil {
+                return Quote{}, err
+            }
+            _, err = io.Copy(io.Discard, res.Body) // read to the end, or it is not reused
+            return q, err
+        }
+      roles: { app: [13, 13], resolver: [21, 21], conn: [4, 7], pool: [8, 9], api: [25, 25], name: [21, 21], tcp: [6, 6], tls: [7, 7], ask: [25, 25], reuse: [8, 9] }
+    again:
+      file: tax.go
+      source: |
+        // tax.go: open connections before the first customer needs one
+        func warmTaxClient(ctx context.Context) error {
+            req, err := http.NewRequestWithContext(ctx, http.MethodHead, taxURL, nil)
+            if err != nil {
+                return err
+            }
+            res, err := taxClient.Do(req) // call this before the readiness check passes
+            if err != nil {
+                return err
+            }
+            return res.Body.Close()
+        }
+    cost:
+      before: { text: "700 ms, 40 of them useful", value: 0.95 }
+      after: { text: "240 ms on an open connection", value: 0.34 }
+    lens:
+      need: 2
+      needLabel: Share the client
+      note: '`http.Client` is safe to share, and `http.DefaultClient` already pools. The trap is a new `Transport` in each call. Its idle connections stay open with nobody left to use them, so it also leaks. With HTTP/1.1 set `MaxIdleConnsPerHost`: the default of 2 closes the rest after every burst.'
+      seenIn: '`httptrace.ClientTrace`, with hooks for DNS, connect, TLS and the first byte. `GotConnInfo.Reused` tells you whether a call paid for the setup.'
+
+  python:
+    before:
+      file: tax.py
+      source: |
+        # tax.py: one call to the tax API for each checkout
+        import requests
+
+        TAX_URL = "https://tax.example.com/v1/quotes"
+        CERT = ("/etc/tax/client.crt", "/etc/tax/client.key")
+
+
+        def quote_tax(order: dict) -> dict:
+            response = requests.post(TAX_URL, json=order, cert=CERT, timeout=3)
+            response.raise_for_status()
+            return response.json()
+      roles: { app: [8, 8], conn: [9, 9], api: [10, 11] }
+      change:
+        - { line: 9, replace: '    response = requests.post(TAX_URL, json=order, cert=CERT, timeout=3)  # new connection: 700 ms' }
+    after:
+      file: tax.py
+      source: |
+        # tax.py: one call to the tax API for each checkout
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        TAX_URL = "https://tax.example.com/v1/quotes"
+
+        # One session for the whole process. The adapter inside it is the pool.
+        session = requests.Session()
+        session.cert = ("/etc/tax/client.crt", "/etc/tax/client.key")
+        session.mount("https://", HTTPAdapter(pool_maxsize=20))  # the default keeps 10
+
+
+        def quote_tax(order: dict) -> dict:
+            response = session.post(TAX_URL, json=order, timeout=3)
+            response.raise_for_status()
+            return response.json()
+      roles: { app: [13, 13], resolver: [5, 5], conn: [8, 9], pool: [10, 10], api: [14, 16], name: [5, 5], tcp: [8, 8], tls: [9, 9], ask: [14, 16], reuse: [10, 10] }
+    again:
+      file: tax.py
+      source: |
+        # tax.py: open a connection before the first customer needs one
+        def warm_tax_session() -> None:
+            # Call this in every worker before the readiness check passes.
+            session.head(TAX_URL, timeout=3)
+    cost:
+      before: { text: "700 ms, 40 of them useful", value: 0.95 }
+      after: { text: "240 ms on an open connection", value: 0.34 }
+    lens:
+      need: 4
+      needLabel: Easy to get wrong
+      note: '`requests.post` and its siblings open a session, send one request and close it, so they never reuse a connection. Create a `Session` once per process, after the fork if your server forks workers. In asyncio code the same rule holds for `aiohttp.ClientSession` and `httpx.AsyncClient`.'
+      seenIn: 'urllib3 logs `Starting new HTTPS connection` at DEBUG level, which shows each cold call. `urllib3.PoolManager`, the pool below `requests`. `botocore`, which has a `max_pool_connections` setting.'
+
+  typescript:
+    before:
+      file: tax.ts
+      source: |
+        // tax.ts: one call to the tax API for each checkout
+        import { Agent, fetch } from "undici";
+
+        export async function quoteTax(order: Order): Promise<Quote> {
+          // The tax API wants our client certificate, so it gets an agent of its own.
+          const dispatcher = new Agent({ connect: { cert, key } });
+          const res = await fetch(TAX_URL, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(order),
+            dispatcher,
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (!res.ok) throw new Error(`tax API: ${res.status}`);
+          return (await res.json()) as Quote;
+        }
+      roles: { app: [4, 4], conn: [5, 6], api: [7, 15] }
+      change:
+        - { line: 6, replace: '  const dispatcher = new Agent({ connect: { cert, key } }); // an empty pool for every order' }
+        - { line: 7, replace: '  const res = await fetch(TAX_URL, { // name 60 + TCP 200 + TLS 200 + request 200 + work 40 ms' }
+    after:
+      file: tax.ts
+      source: |
+        // tax.ts: one call to the tax API for each checkout
+        import { Agent, fetch } from "undici";
+
+        // One agent for the whole process. It is the pool.
+        const taxAgent = new Agent({
+          connect: { cert, key },
+          keepAliveTimeout: 60_000, // the default closes after 4 idle seconds
+        });
+
+        export async function quoteTax(order: Order): Promise<Quote> {
+          const res = await fetch(TAX_URL, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(order),
+            dispatcher: taxAgent,
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (!res.ok) {
+            await res.body?.cancel();
+            throw new Error(`tax API: ${res.status}`);
+          }
+          return (await res.json()) as Quote;
+        }
+      roles: { app: [10, 10], resolver: [11, 11], conn: [5, 6], pool: [7, 8], api: [11, 17], name: [11, 11], tcp: [5, 5], tls: [6, 6], ask: [11, 17], reuse: [7, 8] }
+    again:
+      file: tax.ts
+      source: |
+        // tax.ts: open a connection before the first customer needs one
+        export async function warmTaxAgent(): Promise<void> {
+          // Call this before the readiness check passes.
+          const res = await fetch(TAX_URL, { method: "HEAD", dispatcher: taxAgent });
+          await res.body?.cancel();
+        }
+    cost:
+      before: { text: "700 ms, 40 of them useful", value: 0.95 }
+      after: { text: "240 ms on an open connection", value: 0.34 }
+    lens:
+      need: 3
+      needLabel: Mind the 4 seconds
+      note: 'Node.js `fetch` pools connections by default, through undici. It closes one after 4 idle seconds, unless the server sends a keep-alive hint with another time. A service that calls once in ten seconds therefore pays for the setup each time, with correct code.'
+      seenIn: '`undici.Agent` and `setGlobalDispatcher`. `https.Agent` with `keepAlive: true` for the older API. The `undici:client:connected` diagnostics channel, which reports each new connection.'
+
+  rust:
+    before:
+      file: tax.rs
+      source: |
+        // tax.rs: one call to the tax API for each checkout
+        use reqwest::{Client, Identity};
+        use std::time::Duration;
+
+        pub async fn quote_tax(identity: &Identity, order: &Order) -> reqwest::Result<Quote> {
+            // The tax API wants our client certificate, so it gets a client of its own.
+            let client = Client::builder()
+                .identity(identity.clone())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let response = client.post(TAX_URL).json(order).send().await?;
+            response.error_for_status()?.json().await
+        }
+      roles: { app: [5, 5], conn: [6, 10], api: [11, 12] }
+      change:
+        - { line: 7, replace: '    let client = Client::builder() // an empty pool, built anew for every order' }
+        - { line: 11, replace: '    let response = client.post(TAX_URL).json(order).send().await?; // 700 ms, 40 of them work' }
+    after:
+      file: tax.rs
+      source: |
+        // tax.rs: one call to the tax API for each checkout
+        use reqwest::{Client, Identity};
+        use std::time::Duration;
+
+        /// Built once at startup. A clone shares the pool of the original.
+        #[derive(Clone)]
+        pub struct TaxApi {
+            client: Client,
+        }
+
+        impl TaxApi {
+            pub fn new(identity: Identity) -> reqwest::Result<Self> {
+                let client = Client::builder()
+                    .identity(identity)
+                    .timeout(Duration::from_secs(3))
+                    .pool_idle_timeout(Duration::from_secs(90)) // longer than our quiet moments
+                    .build()?;
+                Ok(Self { client })
+            }
+
+            pub async fn quote(&self, order: &Order) -> reqwest::Result<Quote> {
+                let response = self.client.post(TAX_URL).json(order).send().await?;
+                response.error_for_status()?.json().await
+            }
+        }
+      roles: { app: [21, 21], resolver: [22, 22], conn: [12, 14], pool: [5, 9], api: [22, 23], name: [22, 22], tcp: [13, 13], tls: [14, 14], ask: [22, 23], reuse: [16, 16] }
+    again:
+      file: tax.rs
+      source: |
+        // tax.rs: open a connection before the first customer needs one
+        impl TaxApi {
+            /// Call this before the readiness check passes.
+            pub async fn warm(&self) -> reqwest::Result<()> {
+                self.client.head(TAX_URL).send().await?;
+                Ok(())
+            }
+        }
+    cost:
+      before: { text: "700 ms, 40 of them useful", value: 0.95 }
+      after: { text: "240 ms on an open connection", value: 0.34 }
+    lens:
+      need: 3
+      needLabel: Share the client
+      note: '`reqwest::Client` holds its pool behind an `Arc`, so cloning is cheap and shares the connections. The shortcut `reqwest::get` builds a new client for one request. Idle connections are closed after 90 seconds unless you change it.'
+      seenIn: '`reqwest::Client` and `hyper_util::client::legacy::Client`, which it is built on. `tonic::transport::Channel`, also cheap to clone and shared.'
+
+walk:
+  - text: "The name comes first. The local cache is empty, so the resolver has to find tax.example.com. That takes 60 ms here. For the next minutes the answer is cached."
+    nodes: [app, resolver]
+    edges: [app>resolver]
+    role: name
+  - text: "TCP needs one round trip. The client sends SYN and gets SYN-ACK 200 ms later. Nothing about the order has been sent."
+    nodes: [conn, api]
+    edges: [conn>api]
+    role: tcp
+  - text: "TLS 1.3 needs another one. Keys and certificates are exchanged, 200 ms. Two of the three trips are now used, and the API has not heard of the order."
+    nodes: [conn, api]
+    edges: [conn>api]
+    role: tls
+  - text: "The request travels, the API works for 40 ms, and the answer travels back. This is the only trip that the customer needs."
+    nodes: [app, conn, api]
+    edges: [app>conn, conn>api]
+    role: ask
+  - text: "The connection goes back to the pool, still open. The next order takes it from there and starts at step 4."
+    nodes: [conn, pool]
+    edges: [conn>pool]
+    role: reuse
+
+checks:
+  overview:
+    question: "An HTTPS call to a server on another continent takes 700 ms. The server reports 40 ms of work. Where did most of the time go?"
+    options:
+      - text: Into several round trips over the distance, most of them to set up the connection.
+        correct: true
+        why: Right. TCP, TLS and the request each wait for an answer from far away.
+      - text: Into encryption. TLS has to encrypt the request and the response.
+        why: Encrypting a small message takes far less than a millisecond. What costs time in TLS is the trip for the handshake.
+      - text: The server must be wrong about its 40 ms.
+        why: The server can only measure from the moment the request arrives. The trips before and after are not in its number.
+  engineer:
+    question: "curl -w prints time_namelookup 0.004, time_connect 0.184, time_appconnect 0.366, time_starttransfer 0.590. What does it tell you?"
+    options:
+      - text: "One round trip is about 180 ms. Setup took 366 ms, and the server worked for about 44 ms."
+        correct: true
+        why: Right. The numbers count from the start. The last step is 224 ms, which is one trip of 180 ms and the work.
+      - text: "The phases took 4, 184, 366 and 590 ms, so the server is the slowest part."
+        why: The values are cumulative. Subtract each from the next one to get the phases.
+      - text: "TLS is slow and needs a faster certificate algorithm."
+        why: TLS took 182 ms, the same as TCP. That is one round trip. The computation in it is too small to see.
+  deep:
+    question: "A team turns on TLS 1.3 session resumption for a new connection per call, without early data. How many round trips does a call save?"
+    options:
+      - text: "None. A resumed TLS 1.3 handshake still takes one round trip before the request."
+        correct: true
+        why: Right. Resumption saves the certificate exchange and its computation. Only early data (0-RTT) saves the trip, and a third party could replay that request.
+      - text: "One, because the keys are known already."
+        why: That was the gain in TLS 1.2, where resumption went from two trips to one. In TLS 1.3 the full handshake needs only one already.
+      - text: "Two, because TCP is resumed together with TLS."
+        why: TCP knows nothing about the TLS session. Its handshake happens for every new connection.
+
+reference:
+  roles:
+    - role: Name lookup
+      example: time_namelookup
+      job: Turns the host name into an address. Slow once, then cached for the TTL.
+    - role: Connection setup
+      example: "time_connect, time_appconnect"
+      job: One round trip for TCP and one for TLS 1.3. HTTP/3 does both in one.
+    - role: Request
+      example: time_starttransfer
+      job: One round trip plus the work of the server.
+    - role: Pool
+      example: "http.Transport, requests.Session, undici.Agent, reqwest::Client"
+      job: Keeps open connections, so that the next call needs only the request.
+  useWhen:
+    - A call is slow and the server's own numbers look fine. Split the time before anybody optimises code.
+    - A service moves to another region, or its dependency does. The same code now makes trips that are a hundred times longer.
+    - A new client library or a new deployment made calls slower. Count new connections per request.
+  avoidWhen:
+    - Do not keep hundreds of idle connections for a dependency in the same data centre that you call once an hour. A new one is cheap there.
+    - Do not send a request that changes something as TLS early data. It can be replayed.
+  tradeoffs:
+    - An open connection saves two trips, and it can be dead without telling you. The next request then fails or waits, so you need keepalives and a retry for safe requests.
+    - A long idle timeout gives more warm calls, and it keeps you on old addresses after the DNS record changed.
+    - More connections allow more parallel HTTP/1.1 requests, and each new one starts cold.
+  lookalikes:
+    - name: Slow server
+      how: The time is between the end of the TLS handshake and the first byte, and it is much more than one round trip.
+    - name: Low bandwidth
+      how: The first byte comes in good time, and the rest of a large response takes long. Here the response is small.
+    - name: Packet loss
+      how: Most calls are fine, and some take an extra 200 ms, one second or more because a segment is sent again.
+---
+
+## [concept] Life of a request
+
+**An HTTPS call to a far server is a chain of round trips. Each one starts when the one before has finished, and only the last carries your request.**
+
+First the name is resolved. Then TCP opens a connection, TLS agrees on keys, and at last the request goes out. An open connection skips straight to the last step.
+
+<Depth level={2}>
+Count in <Term id="network-round-trip">round trips</Term>. TCP takes one, TLS 1.3 one, the request one. If a trip is 200 ms, a new connection cannot answer in less than 600 ms, whatever the server does.
+</Depth>
+
+<Depth level={3}>
+Distance sets a floor. Light in fibre covers about 200 km in a millisecond, and a trip goes both ways, so 10,000 km of cable cost at least 100 ms. Real routes are longer than the straight line. More bandwidth does not change this number. [Delay, loss and throughput](/networking/delay-loss-throughput/) takes the delay of one hop apart.
+</Depth>
+
+## [problem] A client for each call
+
+Checkout asks a tax API for the tax on each order. The API wants a client certificate, so the author built a client with it, next to the call that needs it.
+
+In the first region the API is in the same data centre. A call takes about 45 ms, and nobody looks at it again.
+
+<Depth level={2}>
+The mental model is "a call costs what the server needs". Next door that is almost true. The three trips are there as well, and together they take about three milliseconds.
+</Depth>
+
+<Depth level={3}>
+There is also some computing in a new connection: signatures, a key exchange, checks of the certificate chain. It is usually a matter of a millisecond or a few on each side. You notice it as CPU load on a server that accepts many new connections. You do not see it in the time of a single far call.
+</Depth>
+
+## [pain] Same code, 700 ms
+
+**Change request:** checkout opens in Singapore. The tax API stays in Virginia, one 200 ms round trip away.
+
+The first page takes 700 ms longer. The API team looks at its dashboard, sees 40 ms and offers to make the code faster. That would bring 36 ms.
+
+The rest is 60 ms for the name and three trips of 200 ms. Two of the trips carry no order.
+
+<Depth level={2}>
+Do not argue about it. Measure from the client:
+
+`curl -o /dev/null -s -w '%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer}\n' https://tax.example.com/`
+
+The numbers count from the start, so subtract neighbours. If connect and appconnect each add the same amount, that amount is your round trip.
+</Depth>
+
+<Depth level={3}>
+Server dashboards cannot show this. Their clock starts when the request arrives, so the setup before it and both halves of the trip are missing. Compare the client's time with the server's time for the same request. The difference is the network plus the connection.
+</Depth>
+
+## [morph] From one call to a chain of trips
+
+Drag the slider. What looked like one step to the API is a lookup, a connection and a request. The pool below keeps the connection for the next order.
+
+The code change is a move. The client is created once and shared, so its pool survives the call.
+
+<Depth level={2}>
+The <Term id="http-connection-pool">pool</Term> has two limits that make calls cold again without an error: how many idle connections it keeps, and for how long. Set both from your traffic. If you call every 10 seconds and the pool forgets after 4, each call is a first call.
+</Depth>
+
+<Depth level={3}>
+An HTTP/1.1 connection goes back to the pool only after the response was read to its end. Go code that closes a body with data left in it usually loses the connection. With HTTP/2 many requests share one connection, so one is enough, and the number of idle connections matters less.
+</Depth>
+
+## [walk] Follow one call
+
+This is the first call of the day, with nothing cached and nothing open.
+
+<Depth level={2}>
+Each step also has its own errors. An unknown host belongs to step 1, a refused or timed-out connect to step 2, a certificate error to step 3, and a status code to step 4. If you have a status code, the first three steps worked. [Symptom to first command](/networking/troubleshooting-playbook/) starts from there.
+</Depth>
+
+<Depth level={3}>
+Two trips are the minimum before the request, and some setups need more. TLS 1.2 adds one to a full handshake. A response that does not fit in the first congestion window, about 14 kB, needs extra trips to arrive, and a connection that was in use has often a larger window already. See [congestion control](/networking/tcp-congestion-control/).
+</Depth>
+
+## [again] The next order
+
+The connection from the last order is still open. No lookup, no TCP handshake, no TLS handshake. The order arrives in Virginia after 100 ms, and the answer is back after 240.
+
+The first order after a deploy still pays 700 ms, because a new process starts with an empty pool. Open a connection at startup, before the service reports that it is ready.
+
+<Depth level={2}>
+240 ms is the limit for one call at this distance. To go lower, make fewer calls that wait for each other, send independent ones at the same time, or move the answer closer. A checkout that makes four of these calls in a row still waits almost a second.
+</Depth>
+
+<Depth level={3}>
+Connections that wait in a pool can be cut by a NAT or a load balancer without notice. Keep the idle timeout of the client below theirs. [NAT and connection tracking](/networking/nat-and-conntrack/) shows what happens otherwise.
+</Depth>
+
+## [play] Take a call apart
+
+Every V in the picture is one trip to the server and back. Call the API, change one thing, and call again.
+
+Predict first: how much does a call gain from a server that is ten times faster?
+
+## [lens] Where each language keeps its connections
+
+All four have a pool inside a client object. They differ in what happens when you do not think about it, and in how long an idle connection is kept.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={3}>
+HTTP/3 merges the TCP and TLS trips into one, because [QUIC](/networking/quic/) does both handshakes together. That helps new connections only. None of the standard clients shown here uses HTTP/3 by default.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="networking-trace-a-request" />
+
+### Read a call in one line
+
+| Subtract | You get | If it is too large |
+|---|---|---|
+| time_namelookup | name lookup | look at the resolver and the search list |
+| time_connect − time_namelookup | one round trip | distance, or a lost SYN when it is about 1 s more |
+| time_appconnect − time_connect | TLS, one trip with 1.3 | TLS 1.2, or a client that connects anew each time |
+| time_starttransfer − time_appconnect | one trip and the server's work | subtract the trip: the rest belongs to the server |
+
+The first table row can mislead. curl starts with an empty connection pool each time, so it always shows a cold call. Give it the same URL twice in one command to see the second one reuse the connection.
