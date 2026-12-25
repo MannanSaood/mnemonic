@@ -1,0 +1,633 @@
+---
+title: Blocking, lock-free, wait-free
+track: concurrency
+group: Synchronisation
+order: 9
+summary: "With a lock, one paused thread can stop everybody. Lock-free code promises that somebody always finishes, and wait-free code that everybody does, in a limited number of steps. The names are promises about pauses, not about speed."
+intent: Say for a piece of shared code what one paused thread does to the others, pick the promise you need, and avoid paying for a stronger one.
+changeRequest: A batch job now runs on the same hosts, so request threads lose their core more often. Sometimes all requests of a server stand still together for several milliseconds.
+languages: [go, python, typescript, rust]
+glossary: [progress-guarantee, lock-free, wait-free, obstruction-free, preemption, starvation, cas-retry-loop, compare-and-swap, atomic-operation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/mutual-exclusion, concurrency/cas-and-consensus]
+skills: [concurrency, lock-free]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-progress-conditions
+  scenarios:
+    - try: "With a lock: step A twice, stop A, and run the others for 30 steps."
+      notice: "Three threads use 30 steps and finish nothing. They all wait for A, and A does not run."
+    - try: "Choose the compare-and-swap loop. Step A once, stop it, and run the others."
+      notice: "They finish 5 operations. A holds nothing that they need, so its pause is only A's problem."
+    - try: "Predict, then press Work against A."
+      notice: "A gets ten steps and finishes nothing, and B finishes 5 operations. Somebody always gets through, and it need not be you."
+    - try: "Choose one atomic add and press Work against A again."
+      notice: "A finishes 10 operations in 10 steps. There is no gap between a read and a write that anybody could use."
+
+# ---------------------------------------------------------------- diagram
+# before: one lock in front of everything. after: each thread makes its change in steps that nobody waits for.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: a
+      kind: client
+      before: { x: 12, y: 36, w: 130, h: 52, title: thread A, sub: loses its core }
+      after:  { x: 12, y: 36, w: 130, h: 52, title: thread A, sub: loses its core }
+    - id: b
+      kind: client
+      before: { x: 12, y: 182, w: 130, h: 52, title: thread B, sub: has a request }
+      after:  { x: 12, y: 182, w: 130, h: 52, title: thread B, sub: has a request }
+    - id: stats
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: numbers, sub: "one lock, and A has it" }
+      after:  { x: 424, y: 36, w: 124, h: 52, title: numbers, sub: never locked }
+    - id: cells
+      kind: strategy
+      appears: after
+      before: { x: 218, y: 109, w: 126, h: 52, title: "" }
+      after:  { x: 218, y: 109, w: 126, h: 52, title: { go: atomics, python: queue, typescript: atomics, rust: atomics }, sub: { go: short steps, python: one put, typescript: short steps, rust: short steps } }
+    - id: page
+      kind: concrete
+      appears: after
+      before: { x: 424, y: 182, w: 124, h: 52, title: "" }
+      after:  { x: 424, y: 182, w: 124, h: 52, title: metrics page, sub: reads them }
+  edges:
+    - { from: a, to: cells, label: { go: add, python: put, typescript: add, rust: add } }
+    - { from: b, to: cells, label: { go: add, python: put, typescript: add, rust: add } }
+    - { from: cells, to: stats }
+    - { from: page, to: stats, label: read }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: latency.go
+      source: |
+        // latency.go: how long requests take, for the metrics page
+        type Latency struct {
+            mu                  sync.Mutex
+            count, total, worst int64 // times in milliseconds
+        }
+
+        // Record is called at the end of every request.
+        func (l *Latency) Record(ms int64) {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            l.count++
+            l.total += ms
+            l.worst = max(l.worst, ms)
+        }
+
+        func (l *Latency) Read() (count, total, worst int64) {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            return l.count, l.total, l.worst
+        }
+      roles: { a: [7, 14], b: [7, 14], stats: [2, 5] }
+      change:
+        - { line: 9, replace: "    l.mu.Lock() // every request waits here" }
+        - { line: 11, replace: "    l.count++ // and if the holder loses its core here, they all wait for it" }
+    after:
+      file: latency.go
+      source: |
+        // latency.go: how long requests take, for the metrics page
+        type Latency struct {
+            count, total, worst atomic.Int64 // times in milliseconds
+        }
+
+        // Record is called at the end of every request.
+        func (l *Latency) Record(ms int64) {
+            l.count.Add(1)
+            l.total.Add(ms)
+            for {
+                worst := l.worst.Load()
+                if ms <= worst {
+                    return
+                }
+                if l.worst.CompareAndSwap(worst, ms) {
+                    return
+                } // somebody raised it first: look again
+            }
+        }
+
+        // Read may see one part of a Record and not yet the rest.
+        func (l *Latency) Read() (count, total, worst int64) {
+            return l.count.Load(), l.total.Load(), l.worst.Load()
+        }
+      roles: { a: [6, 19], b: [6, 19], stats: [2, 4], cells: [8, 17], page: [21, 24], add: [8, 9], look: [11, 14], retry: [15, 17], read: [21, 24] }
+    again:
+      file: several values at once
+      source: |
+        // Slowest is never changed once it is shared. A new record gets a new object.
+        type Slowest struct {
+            Millis int64
+            Path   string
+        }
+
+        // Offer replaces the record if this request was slower.
+        func Offer(slowest *atomic.Pointer[Slowest], mine *Slowest) {
+            for {
+                old := slowest.Load()
+                if old != nil && mine.Millis <= old.Millis {
+                    return
+                }
+                if slowest.CompareAndSwap(old, mine) { // both fields change in one step
+                    return
+                }
+            }
+        }
+    cost:
+      before: { text: "1 thread paused · every request waits for it", value: 0.9 }
+      after: { text: "1 thread paused · 1 request waits", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'A goroutine can be stopped in the middle too, by the Go scheduler or by the operating system. For numbers like these the atomic types are simple enough. For anything larger, start with a mutex and keep the locked part short. A channel has a lock inside as well.'
+      seenIn: 'The atomic types in `sync/atomic`. `sync.Pool` keeps its spare items in a queue that the source calls lock-free.'
+
+  python:
+    before:
+      file: latency.py
+      source: |
+        # latency.py: how long requests take, for the metrics page
+        class Latency:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._count = self._total = self._worst = 0  # times in milliseconds
+
+            def record(self, ms: int) -> None:
+                """Called at the end of every request."""
+                with self._lock:
+                    self._count += 1
+                    self._total += ms
+                    self._worst = max(self._worst, ms)
+
+            def read(self) -> tuple[int, int, int]:
+                with self._lock:
+                    return self._count, self._total, self._worst
+      roles: { a: [7, 12], b: [7, 12], stats: [4, 5] }
+      change:
+        - { line: 9, replace: "        with self._lock:  # every request waits here" }
+        - { line: 10, replace: "            self._count += 1  # and if the holder is stopped here, they all wait for it" }
+    after:
+      file: latency.py
+      source: |
+        # latency.py: how long requests take, for the metrics page
+        class Latency:
+            def __init__(self) -> None:
+                self._new: queue.SimpleQueue[int] = queue.SimpleQueue()
+                self._count = self._total = self._worst = 0  # only read() touches these
+
+            def record(self, ms: int) -> None:
+                """Called at the end of every request."""
+                self._new.put(ms)
+
+            def read(self) -> tuple[int, int, int]:
+                """Called by one thread only, the one that serves the metrics page."""
+                for _ in range(self._new.qsize()):
+                    ms = self._new.get()
+                    self._count += 1
+                    self._total += ms
+                    self._worst = max(self._worst, ms)
+                return self._count, self._total, self._worst
+      roles: { a: [7, 9], b: [7, 9], stats: [5, 5], cells: [4, 4], page: [11, 18], add: [9, 9], look: [11, 14], retry: [13, 17], read: [11, 18] }
+    again:
+      file: when you cannot wait at all
+      source: |
+        # A signal handler runs in the main thread, between two of its instructions.
+        jobs: queue.SimpleQueue[str] = queue.SimpleQueue()
+
+        def on_stop(signum: int, frame: FrameType | None) -> None:
+            jobs.put("stop")  # a lock could be held by the very thread that we interrupted
+
+        signal.signal(signal.SIGTERM, on_stop)
+    cost:
+      before: { text: "1 thread stopped · every request waits for it", value: 0.9 }
+      after: { text: "1 thread stopped · 1 request waits", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'On the default build the GIL is itself a lock around all Python code, so threads can never be lock-free in the strict sense. The question is still useful for your own locks: do not make every request wait for a thread that may be stopped. Handing the work to one thread through a queue does that.'
+      seenIn: 'The documentation warns against `threading.Lock` in signal handlers, and says that `SimpleQueue.put` may be interrupted by another `put` in the same thread without a deadlock.'
+
+  typescript:
+    before:
+      file: latency.ts
+      source: |
+        // latency.ts: how long requests take. Shared by worker_threads.
+        const COUNT = 0, TOTAL = 1, WORST = 2; // times in milliseconds
+
+        export class Latency {
+          /** Both arrays are views of SharedArrayBuffers. */
+          constructor(private readonly n: Int32Array, private readonly lock: Lock) {}
+
+          /** Called at the end of every request. */
+          record(ms: number): void {
+            this.lock.lock();
+            this.n[COUNT] += 1;
+            this.n[TOTAL] += ms;
+            this.n[WORST] = Math.max(this.n[WORST], ms);
+            this.lock.unlock();
+          }
+
+          read(): number[] {
+            this.lock.lock();
+            const now = [...this.n];
+            this.lock.unlock();
+            return now;
+          }
+        }
+      roles: { a: [8, 15], b: [8, 15], stats: [4, 6] }
+      change:
+        - { line: 10, replace: "    this.lock.lock(); // every worker waits here" }
+        - { line: 11, replace: "    this.n[COUNT] += 1; // and if the holder loses its core here, they all wait for it" }
+    after:
+      file: latency.ts
+      source: |
+        // latency.ts: how long requests take. Shared by worker_threads.
+        const COUNT = 0, TOTAL = 1, WORST = 2; // times in milliseconds
+
+        export class Latency {
+          /** The array is a view of a SharedArrayBuffer. */
+          constructor(private readonly n: Int32Array) {}
+
+          /** Called at the end of every request. */
+          record(ms: number): void {
+            Atomics.add(this.n, COUNT, 1);
+            Atomics.add(this.n, TOTAL, ms);
+            let worst = Atomics.load(this.n, WORST);
+            while (ms > worst) {
+              const found = Atomics.compareExchange(this.n, WORST, worst, ms);
+              if (found === worst) return;
+              worst = found; // somebody raised it first: look again
+            }
+          }
+
+          /** May see one part of a record and not yet the rest. */
+          read(): number[] {
+            return [COUNT, TOTAL, WORST].map((i) => Atomics.load(this.n, i));
+          }
+        }
+      roles: { a: [8, 18], b: [8, 18], stats: [2, 6], cells: [10, 17], page: [20, 23], add: [10, 11], look: [12, 13], retry: [14, 16], read: [20, 23] }
+    again:
+      file: no loop at all
+      source: |
+        // One cell per worker for the worst time. Nobody else writes to it, so nothing can go wrong.
+        export function offer(worst: Int32Array, worker: number, ms: number): void {
+          if (ms > worst[worker]) Atomics.store(worst, worker, ms);
+        }
+
+        export function readWorst(worst: Int32Array): number {
+          let top = 0;
+          for (let i = 0; i < worst.length; i++) top = Math.max(top, Atomics.load(worst, i));
+          return top;
+        }
+    cost:
+      before: { text: "1 worker paused · every request waits for it", value: 0.9 }
+      after: { text: "1 worker paused · 1 request waits", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Workers that share memory meet the question as in Go or Rust. In a single event loop it has another form: a callback that computes for 200 ms stops every request, with no lock in sight. The cure there is short callbacks.'
+      seenIn: '`Atomics.add` and `Atomics.compareExchange` never wait. `Atomics.wait` does, and the browser forbids it on the main thread of a page.'
+
+  rust:
+    before:
+      file: latency.rs
+      source: |
+        // latency.rs: how long requests take, for the metrics page
+        #[derive(Default, Clone, Copy)]
+        pub struct Numbers {
+            count: u64,
+            total: u64, // milliseconds
+            worst: u64,
+        }
+
+        #[derive(Default)]
+        pub struct Latency(Mutex<Numbers>);
+
+        impl Latency {
+            /// Called at the end of every request.
+            pub fn record(&self, ms: u64) {
+                let mut n = self.0.lock().unwrap();
+                n.count += 1;
+                n.total += ms;
+                n.worst = n.worst.max(ms);
+            }
+
+            pub fn read(&self) -> Numbers {
+                *self.0.lock().unwrap()
+            }
+        }
+      roles: { a: [13, 19], b: [13, 19], stats: [2, 10] }
+      change:
+        - { line: 15, replace: "        let mut n = self.0.lock().unwrap(); // every request waits here" }
+        - { line: 16, replace: "        n.count += 1; // and if the holder loses its core here, they all wait for it" }
+    after:
+      file: latency.rs
+      source: |
+        // latency.rs: how long requests take, for the metrics page
+        #[derive(Default)]
+        pub struct Latency {
+            count: AtomicU64,
+            total: AtomicU64, // milliseconds
+            worst: AtomicU64,
+        }
+
+        impl Latency {
+            /// Called at the end of every request.
+            pub fn record(&self, ms: u64) {
+                self.count.fetch_add(1, Relaxed);
+                self.total.fetch_add(ms, Relaxed);
+                let mut worst = self.worst.load(Relaxed);
+                while ms > worst {
+                    match self.worst.compare_exchange_weak(worst, ms, Relaxed, Relaxed) {
+                        Ok(_) => return,
+                        Err(found) => worst = found, // somebody raised it first: look again
+                    }
+                }
+            }
+
+            /// May see one part of a `record` and not yet the rest.
+            pub fn read(&self) -> (u64, u64, u64) {
+                (self.count.load(Relaxed), self.total.load(Relaxed), self.worst.load(Relaxed))
+            }
+        }
+      roles: { a: [10, 21], b: [10, 21], stats: [2, 7], cells: [12, 20], page: [23, 26], add: [12, 13], look: [14, 15], retry: [16, 19], read: [23, 26] }
+    again:
+      file: the loop is in the library
+      source: |
+        /// Called at the end of every request.
+        pub fn record(&self, ms: u64) {
+            self.count.fetch_add(1, Relaxed);
+            self.total.fetch_add(ms, Relaxed);
+            self.worst.fetch_max(ms, Relaxed); // the same as the loop, without writing it
+        }
+    cost:
+      before: { text: "1 thread paused · every request waits for it", value: 0.9 }
+      after: { text: "1 thread paused · 1 request waits", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The documentation promises that the atomic types are lock-free where they exist, and says that their operations are not guaranteed to be wait-free. `fetch_or`, for example, may be a compare-and-swap loop inside. For larger structures use a tested crate.'
+      seenIn: '`fetch_add`, `fetch_max` and the other methods in `std::sync::atomic`. `crossbeam-epoch` helps to build structures of linked nodes without locks.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text:
+      go: Thread A finishes a request. It raises the count, one atomic step.
+      python: Thread A finishes a request. It puts the time into the queue, one call.
+      typescript: Worker A finishes a request. It raises the count, one atomic step.
+      rust: Thread A finishes a request. It raises the count, one atomic step.
+    nodes: [a, cells]
+    edges: [a>cells]
+    role: add
+  - text:
+      go: Now A loses its core. It owns nothing that others need. B raises the count and the total as if A did not exist.
+      python: Now A is stopped. It owns nothing that others need. B puts its own time into the queue as if A did not exist.
+      typescript: Now A loses its core. It owns nothing that others need. B raises the count and the total as if A did not exist.
+      rust: Now A loses its core. It owns nothing that others need. B raises the count and the total as if A did not exist.
+    nodes: [b, cells]
+    edges: [b>cells]
+    role: add
+  - text:
+      go: A runs again. Its request took 90 ms, and the worst so far is 40, so A wants to replace it.
+      python: The metrics page asks. Its thread sees how many times are waiting and takes that many out.
+      typescript: A runs again. Its request took 90 ms, and the worst so far is 40, so A wants to replace it.
+      rust: A runs again. Its request took 90 ms, and the worst so far is 40, so A wants to replace it.
+    nodes: [a, cells]
+    edges: [a>cells]
+    role: look
+  - text:
+      go: B stores 70 first. A's swap expected 40 and fails, so A looks again and swaps 70 for 90. A had to go round once more because B finished.
+      python: It adds them up in its own variables. No other thread touches these, so they need no lock.
+      typescript: B stores 70 first. A's swap expected 40 and fails, so A looks again and swaps 70 for 90. A had to go round once more because B finished.
+      rust: B stores 70 first. A's swap expected 40 and fails, so A looks again and swaps 70 for 90. A had to go round once more because B finished.
+    nodes: [a, b, cells]
+    edges: [a>cells, b>cells]
+    role: retry
+  - text:
+      go: The metrics page reads the three numbers one by one. It may see a request in the count and not yet in the total. For a graph that is fine.
+      python: The page gets three numbers that belong together. A time that arrived after the start is in the next answer.
+      typescript: The metrics page reads the three numbers one by one. It may see a request in the count and not yet in the total. For a graph that is fine.
+      rust: The metrics page reads the three numbers one by one. It may see a request in the count and not yet in the total. For a graph that is fine.
+    nodes: [page, stats]
+    edges: [page>stats]
+    role: read
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A piece of code is lock-free. What does that promise?
+    options:
+      - text: Some thread always finishes its operation, even if others are paused at the worst moment.
+        correct: true
+        why: Right. It promises progress for the group. One particular thread may have to try again many times.
+      - text: It is faster than the same code with a lock.
+        why: It may be, or not. The name says nothing about speed, and with few threads a short lock is often just as good.
+      - text: Every thread finishes in a limited number of steps.
+        why: That is the stronger promise, wait-free. Lock-free code can leave one thread behind.
+  engineer:
+    question: Where does it matter most that code does not wait for a lock?
+    options:
+      - text: In a signal handler, which may have interrupted the very thread that holds the lock.
+        correct: true
+        why: Right. The handler waits for the lock, and the thread that has it cannot go on until the handler returns. That is a deadlock with a single thread.
+      - text: In a request handler that takes a lock for a few instructions.
+        why: A pause there costs some milliseconds now and then. Measure whether that matters before you give up a simple lock.
+      - text: In a program with one thread and no signal handlers.
+        why: Nobody shares anything there, so every design is safe from pauses of others.
+  deep:
+    question: Is an atomic add wait-free?
+    options:
+      - text: "It depends on the processor. As one instruction yes, but where it is built as a retry loop it is only lock-free."
+        correct: true
+        why: Right. x86 has a single instruction for it. Older Arm processors build it from a load and a store that can fail and be repeated. That is why the Rust documentation promises lock-free and not wait-free.
+      - text: Yes, because it is atomic.
+        why: Atomic means that nobody sees it half done. It does not say how often it is tried before it works.
+      - text: No, it always takes a lock in the hardware.
+        why: One core has the cache line for the moment of the add. No thread can be paused while it holds it, which is the point here.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Blocking
+      example: "a mutex, a full channel, a spin lock"
+      job: A paused thread can stop the others for as long as its pause lasts.
+    - role: Lock-free
+      example: a compare-and-swap loop
+      job: "Somebody always finishes. A failed try means that another one worked."
+    - role: Wait-free
+      example: "an atomic add on x86, a store to a cell of your own"
+      job: Every thread finishes in a limited number of its own steps.
+    - role: Obstruction-free
+      example: some forms of transactional memory
+      job: A thread finishes if it runs alone for long enough. Two that run together can keep disturbing each other.
+  useWhen:
+    - Code runs where waiting is not allowed, as in a signal handler, an interrupt or an audio callback.
+    - A pause of one thread must not show up in the latency of all the others, and you have seen that it does.
+    - The change fits into one atomic operation. Then the stronger promise costs nothing.
+  avoidWhen:
+    - Several values must always fit together. A lock says that in one line.
+    - The reason is speed and nobody has measured it.
+    - You would have to write a linked structure yourself. Take one from a library.
+  tradeoffs:
+    - Readers can see a change that is half done, one number new and the next one old. With a lock they cannot.
+    - A retry loop does its work again after each failure. With many threads on one variable that adds up.
+    - The stronger the promise, the harder the code. Wait-free structures often make each thread help the others.
+  lookalikes:
+    - name: Starvation-free lock
+      how: Everybody gets in at some point, as long as each holder comes out. One paused holder breaks that.
+    - name: Asynchronous code
+      how: Non-blocking I/O means that a call returns at once instead of waiting for data. It says nothing about threads that share memory.
+    - name: Thread-safe
+      how: The results are right. It does not say who has to wait for whom.
+---
+
+## [concept] What one paused thread does to the others
+
+**Threads get paused at any point, for microseconds or for much longer. With a lock, a thread that is paused while it holds the lock stops everybody who needs it. Lock-free code promises that somebody always finishes. Wait-free code promises that every thread does, in a limited number of steps.**
+
+These names sound like a ranking by speed. They are not. They answer one question: when a thread stops in the middle, or has bad luck again and again, who else has to suffer?
+
+<Depth level={2}>
+The names are <Term id="progress-guarantee">progress guarantees</Term>:
+
+| Promise | One thread is paused | One thread has bad luck |
+|---|---|---|
+| Blocking (a lock) | Everybody may be stuck | It may wait for ever |
+| <Term id="lock-free">Lock-free</Term> | The others go on | It may retry for ever |
+| <Term id="wait-free">Wait-free</Term> | The others go on | It still finishes |
+
+Each line includes the promises of the one above it.
+</Depth>
+
+<Depth level={3}>
+There is a level between the first two, <Term id="obstruction-free">obstruction-free</Term>. A thread finishes if it gets to run alone for a while. A paused thread stops nobody, but two running ones can keep undoing each other's work, so such code needs a rule for who steps back.
+
+Locks have names for bad luck as well. [Deadlock-freedom and starvation-freedom](/concurrency/mutual-exclusion/) describe who gets in while every holder comes out again. They all assume that no holder is paused for ever, and this lesson is about what happens without that assumption.
+</Depth>
+
+## [problem] Three numbers behind one lock
+
+An API server measures how long requests take. At the end of each request it updates three numbers: the count, the total time and the worst time. The metrics page reads them.
+
+A lock keeps the three together. Nothing under it can block, and it is held for well under a microsecond. This is good code, and for most servers it is the right code.
+
+<Depth level={2}>
+The author checked the usual things. No I/O under the lock, no call into other code, no second lock. What is left is a handful of instructions, so a wait should be hard to measure.
+</Depth>
+
+<Depth level={3}>
+But a thread can be stopped between any two instructions. The operating system gives its core to somebody else. The next memory access needs a page that is not there. A virtual machine is paused by its host. A signal handler runs. None of these can be seen in the code.
+</Depth>
+
+## [pain] Everybody stops at once
+
+**What happened:** a batch job moved to the same hosts. Now and then, all requests of one server stand still for several milliseconds and then go on together. The lock is still held for less than a microsecond, whenever anybody measures it.
+
+The marked lines show the unlucky moment. A thread takes the lock and loses its core before it can finish. It keeps the lock while it is not running. Every request that ends in the meantime waits for a thread that is doing nothing.
+
+<Depth level={2}>
+<Lang only="go">A goroutine stops when its thread loses the core, and also when the Go scheduler takes its turn away. A server with thousands of requests a second collects a long queue in ten milliseconds.</Lang>
+<Lang only="python">In Python a second kind of pause is much more common. The interpreter lets another thread run after a switch interval, 5 ms by default, and it does not care whether the first one holds your lock.</Lang>
+<Lang only="typescript">When a worker waits for the lock, its whole event loop waits. One paused worker stops all requests of all the others.</Lang>
+<Lang only="rust">The compiler makes sure that nobody forgets the lock. It has no say in when the operating system stops the thread that holds it.</Lang>
+
+The chance of hitting the locked part is small, but there are many requests, so it happens. And one hit reaches everybody. That is why it shows in the slowest requests and not in the average.
+</Depth>
+
+<Depth level={3}>
+After the pause the trouble goes on for a while. All waiting threads are woken and want the lock one after the other. If requests end faster than the queue shrinks, it takes many times the length of the pause until things are normal again.
+</Depth>
+
+## [morph] Nothing to hold on to
+
+Drag the slider. The lock in front of the three numbers goes away. Each thread makes its change in steps that are complete in themselves, and between two steps it owns nothing.
+
+<Lang only="go">Count and total are one atomic add each. The worst time needs a decision, so it is a <Term id="cas-retry-loop">compare-and-swap loop</Term>.</Lang>
+<Lang only="python">A request puts its time into a queue and is done. One thread, the one that serves the metrics page, takes the times out and adds them up. Python has no compare-and-swap, and here it needs none.</Lang>
+<Lang only="typescript">Count and total are one atomic add each. The worst time needs a decision, so it is a <Term id="cas-retry-loop">compare-and-swap loop</Term>.</Lang>
+<Lang only="rust">Count and total are one atomic add each. The worst time needs a decision, so it is a <Term id="cas-retry-loop">compare-and-swap loop</Term>.</Lang>
+
+<Depth level={2}>
+<Lang only="go">The code now has both promises in it. The adds cannot be disturbed. The loop goes round again only if another thread raised the number in between, so each failure is somebody else's success.</Lang>
+<Lang only="python">Look at what a stopped thread can hold now. Before the `put` it holds nothing, and after it neither. The price is that the numbers are only as fresh as the last read, and that the queue grows until somebody reads. Read it at regular intervals.</Lang>
+<Lang only="typescript">The code now has both promises in it. The adds cannot be disturbed. The loop goes round again only if another worker raised the number in between, so each failure is somebody else's success.</Lang>
+<Lang only="rust">The code now has both promises in it. The adds cannot be disturbed. The loop goes round again only if another thread raised the number in between, so each failure is somebody else's success.</Lang>
+
+<Lang only="python">The old version kept the three numbers together at all times. This one does too, because only one thread changes them.</Lang>
+<Lang only="go">You give something up for it. The three numbers no longer change together. A reader can see the count of a request and not yet its time. If that matters, keep the lock, or put the values into one object and swap the pointer.</Lang>
+<Lang only="typescript">You give something up for it. The three numbers no longer change together. A reader can see the count of a request and not yet its time. If that matters, keep the lock, or pack the values into one cell.</Lang>
+<Lang only="rust">You give something up for it. The three numbers no longer change together. A reader can see the count of a request and not yet its time. If that matters, keep the lock, or pack the values into one word.</Lang>
+</Depth>
+
+<Depth level={3}>
+Is it faster? Sometimes. All threads still write to the same cache lines, one after the other, and [that queue](/concurrency/contention-and-counters/) is there with or without a lock. A short lock that is rarely contested is hard to beat. What changed is the worst case, not the usual one.
+
+A promise covers a whole operation, with everything it calls. A lock-free loop that allocates memory is no better than the allocator, which may take a lock. A log line in the middle has a lock too. And a garbage collector can stop threads that never touched each other.
+
+<Lang only="python">Strictly speaking, no Python code on the default build is lock-free, because the GIL is a lock. A thread that the operating system stops while it has the GIL stops all Python threads of the process. The queue removes your own lock, which the interpreter's 5 ms switch would otherwise hit.</Lang>
+</Depth>
+
+## [walk] Follow two threads and one pause
+
+A loses its core in the middle, and B has work to do. Step through what each can do without the other.
+
+<Depth level={3}>
+<Lang only="go">The loop ends early when the new time is not a record. That is the usual case, so most calls do three atomic operations and never retry.</Lang>
+<Lang only="python">`qsize()` is fixed at the start of the loop. Without that, a busy server could keep the reader in the loop for ever, since new times keep arriving.</Lang>
+<Lang only="typescript">`compareExchange` returns what it found, so the next round needs no extra load.</Lang>
+<Lang only="rust">The weak form may fail although nothing changed. In a loop that is fine, and it can be cheaper on processors that build it from a load and a store. `Relaxed` is enough, because the numbers publish no other data.</Lang>
+</Depth>
+
+## [again] The next pause
+
+The batch job takes a core again, and the thread on it was in the middle of `record`. Its own request is late. The others notice nothing.
+
+<Lang only="go">The added code extends the idea to values that belong together. The time and the path are in one object that never changes, and a single swap replaces both.</Lang><Lang only="python">The added code is a place where waiting is not just slow but wrong. The handler runs in the main thread, in the middle of whatever that was doing. If that was holding the lock, the handler would wait for ever.</Lang><Lang only="typescript">The added code goes one step up. Each worker writes only to its own cell, so no swap can fail, and every worker finishes in a fixed number of steps.</Lang><Lang only="rust">The added code does the same with one call. The loop still exists, in the library or in the processor.</Lang>
+
+<Depth level={2}>
+Before you remove a lock, look at how large the damage is. How often is a thread paused inside, for how long, and who waits? If only a background job waits, let it. The simple lock is easier to get right, and a wrong lock-free structure loses data without an error.
+</Depth>
+
+<Depth level={3}>
+How bad is it to be lock-free and not wait-free? In theory a thread can lose for ever. In practice the scheduler is not an enemy, and research supports what people see: with ordinary schedulers, lock-free code behaves nearly as if it were wait-free. Hard real-time systems need the real promise, because there "nearly" is not enough.
+
+Wait-free structures usually get there by helping. A thread announces what it wants, and the others do it for it if it falls behind. [The lock-free queue](/concurrency/lock-free-queue/) shows a small version of that, where a thread finishes what another one left half done.
+</Depth>
+
+## [play] Stop a thread, then try to starve it
+
+Four threads, one total, three designs. Stop A in the middle and see what the others can still do.
+
+Then turn it round. A is never stopped, and you are the scheduler that wants it to lose.
+
+## [lens] The same promise in four languages
+
+Go, Rust and JavaScript have the same atomic operations. Rust's documentation is the most careful about what it promises. Python has a lock around the interpreter, so there the useful question is which of your own locks everybody waits for.
+
+<Depth level={2}>
+The idea is not limited to threads. A worker that takes a job and dies must not block that job for ever, so queues give a job back after a time limit. A server that takes a lock in a database and pauses stops everybody who needs that row. Ask the same question: who is stuck if this one stops here?
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-progress-conditions" />
+
+### Which promise does this code give?
+
+1. Imagine a thread that stops for ever after any one of its steps. If others can then never finish, the code is blocking.
+2. If they can, look at the loops. If a round fails only because another thread finished its work, the code is lock-free.
+3. If there is no loop, or its rounds are limited whatever the others do, it is wait-free.
+4. Do the same with everything it calls, the allocator and the logger included.
