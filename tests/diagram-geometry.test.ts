@@ -73,3 +73,9 @@ test("labels that fit keep their size, wider ones shrink to fit, never below the
   assert.ok(s < 1 && "balances in memory".length * CHAR.sub * s <= 102.001);
   assert.equal(fitScale("x".repeat(200), CHAR.sub, 100), 0.72);
 });
+
+test("a label with one text per language gets the room of its longest text", () => {
+  const boxes = { a: box(0, 0), b: box(220, 0) };
+  const place = (label: string | Record<string, string>) => layoutEdges(boxes, [{ from: "a", to: "b", label }], size).labels["a>b"];
+  assert.deepEqual(place({ go: "points", rust: "borrows" }), place("borrows"));
+});

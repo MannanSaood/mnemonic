@@ -130,10 +130,12 @@ export function planEdge(a: Box, b: Box, others: Box[], size: { width: number; h
 /** The arrow for one frame. */
 export const drawEdge = (a: Box, b: Box, plan: Plan): Point[] => pointsOf(a, b, plan);
 
-export interface EdgeIn { from: string; to: string; label?: string; kind?: string }
+export interface EdgeIn { from: string; to: string; /** one text, or one per language */ label?: string | Partial<Record<string, string>>; kind?: string }
 export interface Label { x: number; y: number; /** how many boxes or labels it still covers */ hits: number }
 export interface Layout { plans: Record<string, Plan>; labels: Record<string, Label> }
 
+/** the longest text a label can show, so that its place has room for every language */
+const widest = (l: EdgeIn["label"]) => (typeof l === "string" ? l : Object.values(l ?? {}).reduce<string>((a, b) => (b && b.length > a.length ? b : a), ""));
 const keyOf = (e: EdgeIn) => `${e.from}>${e.to}`;
 const overlap = (p: Box, q: Box) => p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h;
 /** the space a label takes when its text is centred on x with its baseline at y */
@@ -162,7 +164,7 @@ export function layoutEdges(boxes: Record<string, Box>, edges: EdgeIn[], size: {
   const placed: Box[] = [];
   for (const e of calls) {
     if (!e.label) continue;
-    const key = keyOf(e), text = e.label, half = (text.length * CHAR.edge) / 2;
+    const key = keyOf(e), text = widest(e.label), half = (text.length * CHAR.edge) / 2;
     const { points } = drawn.find((d) => d.key === key)!;
     const a = boxes[e.from], b = boxes[e.to];
     const spots: Point[] = [];

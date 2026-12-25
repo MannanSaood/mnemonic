@@ -29,7 +29,7 @@ function diagramProblems(d: DiagramSpec): string[] {
   for (const e of d.edges) {
     if (e.kind === "implements") continue;
     const key = `${e.from}>${e.to}`;
-    if (labels[key]?.hits) out.push(`no room for the label "${e.label}" (${key}): shorten it or widen the gap`);
+    if (labels[key]?.hits) out.push(`no room for the label ${JSON.stringify(e.label)} (${key}): shorten it or widen the gap`);
     const a = d.nodes.find((n) => n.id === e.from)!.after, b = d.nodes.find((n) => n.id === e.to)!.after;
     const others = d.nodes.filter((n) => n.id !== e.from && n.id !== e.to);
     const points = drawEdge(a, b, plans[key]);

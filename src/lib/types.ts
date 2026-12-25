@@ -43,7 +43,7 @@ export interface DiagramNode {
   after: Box;
 }
 
-export interface DiagramEdge { from: string; to: string; label?: string; kind?: "uses" | "implements" }
+export interface DiagramEdge { from: string; to: string; label?: PerLang; kind?: "uses" | "implements" }
 
 export interface DiagramSpec { width: number; height: number; nodes: DiagramNode[]; edges: DiagramEdge[] }
 

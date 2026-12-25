@@ -124,7 +124,7 @@ export function Diagram({ spec, t, lang, change, litNodes = [], litEdges = [], m
                 className={"edge" + (litEdges.includes(id) ? " lit" : "")}
                 markerEnd={drawK > 0.9 ? (e.kind === "implements" ? "url(#mn-hollow)" : "url(#mn-arrow)") : undefined}
               />
-              {e.label && <text className="elabel" x={lx} y={ly} textAnchor="middle" opacity={clamp(t * 3 - 2)}>{e.label}</text>}
+              {e.label && <text className="elabel" x={lx} y={ly} textAnchor="middle" opacity={clamp(t * 3 - 2)}>{pick(e.label, lang)}</text>}
             </g>
           );
         })}
