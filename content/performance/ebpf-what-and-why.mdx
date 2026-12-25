@@ -1,0 +1,699 @@
+---
+title: "eBPF: ask the kernel itself"
+track: performance
+group: Measuring
+order: 21
+summary: A small checked program inside the kernel can add events up where they happen, so only the answer is copied out. Questions that were too costly to ask become cheap. It is safe because it is checked before it runs, and nobody has to trust it.
+intent: Answer questions about millions of kernel events with little overhead, on a running host, without changing the kernel or restarting the applications.
+changeRequest: The tool that shows who opens files works well. Point it at reads, because something on this host makes 400,000 tiny ones a second.
+languages: [go, python, typescript, rust]
+glossary: [ebpf, ebpf-verifier, ebpf-map, ebpf-hook, in-kernel-aggregation, system-call, event-tracing]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [linux/syscall-path, performance/counters-tracing-profiling]
+skills: [ebpf, os]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-ebpf-what-and-why
+  scenarios:
+    - try: "Make your prediction, then switch from file opens to reads."
+      notice: "Copying each event out loses 150,000 of 400,000 and still prints a table. Counting in the kernel copies 11 entries and loses none."
+    - try: "Go up to 2 million packets."
+      notice: "The counting side still copies 11 entries. It now uses 20% of a core, so it is cheap and not free."
+    - try: "Load the program that forgets a check, first as eBPF and then as a kernel module."
+      notice: "The verifier refuses it before it runs once. The module runs, and writes to address 0 inside the kernel."
+    - try: "Load the program that counts the wrong call."
+      notice: "It passes the check. The verifier knows that a program is safe. It has no idea what you wanted to know."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 96, h: 52, title: Process, sub: read() }
+      after:  { x: 12, y: 109, w: 96, h: 52, title: Process, sub: read() }
+    - id: context
+      kind: context
+      before: { x: 140, y: 18, w: 270, h: 236, title: Kernel, sub: a record per call }
+      after:  { x: 140, y: 109, w: 112, h: 52, title: Hook, sub: enter read }
+    - id: verifier
+      kind: concrete
+      before: { x: 160, y: 176, w: 230, h: 40, title: Verifier }
+      after:  { x: 284, y: 14, w: 122, h: 52, title: Verifier, sub: at load time }
+    - id: strategy
+      kind: strategy
+      before: { x: 160, y: 64, w: 230, h: 40, title: send(record) }
+      after:  { x: 284, y: 109, w: 122, h: 52, title: Program, sub: count += 1 }
+    - id: records
+      kind: concrete
+      appears: change
+      before: { x: 160, y: 120, w: 230, h: 40, title: "400,000 records/s" }
+      after:  { x: 284, y: 214, w: 122, h: 42, title: records, sub: not sent }
+    - id: map
+      kind: concrete
+      appears: after
+      before: { x: 440, y: 109, w: 108, h: 52, title: "" }
+      after:  { x: 440, y: 109, w: 108, h: 52, title: Map, sub: 11 counters }
+    - id: tool
+      kind: concrete
+      before: { x: 440, y: 109, w: 108, h: 52, title: Your tool, sub: adds up }
+      after:  { x: 440, y: 204, w: 108, h: 52, title: Your tool, sub: once a second }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: strategy }
+    - { from: verifier, to: strategy }
+    - { from: strategy, to: map }
+    - { from: map, to: tool }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: callers.go
+      source: |
+        // callers.go: which processes open the most files? Needs root, Linux only.
+        // The kernel half, callers.bpf.c, sends the process name for every call.
+        //go:generate go tool bpf2go -tags linux bpf callers.bpf.c
+
+        func Watch(report func(map[string]uint64)) error {
+            var objs bpfObjects
+            if err := loadBpfObjects(&objs, nil); err != nil {
+                return fmt.Errorf("load: %w", err)
+            }
+            defer objs.Close()
+
+            hook, err := link.Tracepoint("syscalls", "sys_enter_openat", objs.OnCall, nil)
+            if err != nil {
+                return fmt.Errorf("attach: %w", err)
+            }
+            defer hook.Close()
+
+            events, err := ringbuf.NewReader(objs.Events)
+            if err != nil {
+                return err
+            }
+            defer events.Close()
+
+            counts := map[string]uint64{}
+            for next := time.Now().Add(time.Second); ; {
+                rec, err := events.Read() // one record per call
+                if err != nil {
+                    return err
+                }
+                counts[unix.ByteSliceToString(rec.RawSample)]++
+                if time.Now().After(next) {
+                    report(counts)
+                    next = next.Add(time.Second)
+                }
+            }
+        }
+      roles: { client: [12, 12], context: [12, 16], strategy: [18, 22], verifier: [7, 9], tool: [24, 35] }
+      change:
+        - { line: 12, replace: "    hook, err := link.Tracepoint(\"syscalls\", \"sys_enter_read\", objs.OnCall, nil)" }
+    after:
+      file: callers.go
+      source: |
+        // callers.go: which processes make the most calls? Needs root, Linux only.
+        // The kernel half, callers.bpf.c, adds 1 to a counter per process.
+        //go:generate go tool bpf2go -tags linux bpf callers.bpf.c
+
+        type Counter struct {
+            objs bpfObjects
+            hook link.Link
+        }
+
+        func Open(syscall string) (*Counter, error) {
+            c := &Counter{}
+            if err := loadBpfObjects(&c.objs, nil); err != nil { // the kernel checks the program here
+                return nil, fmt.Errorf("load: %w", err)
+            }
+            hook, err := link.Tracepoint("syscalls", "sys_enter_"+syscall, c.objs.OnCall, nil)
+            if err != nil {
+                c.objs.Close()
+                return nil, fmt.Errorf("attach: %w", err)
+            }
+            c.hook = hook
+            return c, nil
+        }
+
+        func (c *Counter) Close() error {
+            return errors.Join(c.hook.Close(), c.objs.Close())
+        }
+
+        // Totals reads one entry per process, however many calls there were.
+        func (c *Counter) Totals() (map[string]uint64, error) {
+            totals := map[string]uint64{}
+            var name [16]byte
+            var perCPU []uint64
+            entries := c.objs.Counts.Iterate()
+            for entries.Next(&name, &perCPU) {
+                for _, n := range perCPU {
+                    totals[unix.ByteSliceToString(name[:])] += n
+                }
+            }
+            return totals, entries.Err()
+        }
+      roles: { client: [15, 15], context: [15, 19], verifier: [12, 14], strategy: [2, 3], map: [33, 38], tool: [29, 40], load: [12, 14], attach: [15, 15], count: [2, 2], read: [29, 40] }
+    again:
+      file: callers_test.go
+      source: |
+        // callers_test.go: needs root on Linux
+        func TestCountsEveryRead(t *testing.T) {
+            counter, err := Open("read")
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer counter.Close()
+
+            me, err := os.ReadFile("/proc/self/comm")
+            if err != nil {
+                t.Fatal(err)
+            }
+            zero, err := os.Open("/dev/zero")
+            if err != nil {
+                t.Fatal(err)
+            }
+            defer zero.Close()
+            for range 400_000 {
+                if _, err := zero.Read(make([]byte, 1)); err != nil {
+                    t.Fatal(err)
+                }
+            }
+
+            totals, err := counter.Totals()
+            if err != nil {
+                t.Fatal(err)
+            }
+            if got := totals[strings.TrimSpace(string(me))]; got < 400_000 {
+                t.Fatalf("counted %d reads, want at least 400000", got)
+            }
+        }
+    cost:
+      before: { text: "250,000 records/s · 3 in 8 lost", value: 1 }
+      after: { text: "11 entries/s · 0 lost", value: 0.04 }
+    lens:
+      need: 3
+      needLabel: User half
+      note: 'The kernel half is written in C. Go needs a runtime with a garbage collector, which does not fit in an eBPF program. `bpf2go` compiles the C at build time and embeds it, so you ship one Go binary with no compiler on the host.'
+      seenIn: '`cilium/ebpf`. Cilium and Tetragon are built on it. `bpftool prog show` lists what is loaded on a host.'
+
+  python:
+    before:
+      file: callers.py
+      source: |
+        # callers.py: which processes open the most files? Needs root, Linux only.
+        PROGRAM = r"""
+        struct caller { char comm[16]; };
+        BPF_RINGBUF_OUTPUT(events, 64);
+
+        TRACEPOINT_PROBE(syscalls, sys_enter_openat) {
+            struct caller who = {};
+            bpf_get_current_comm(&who.comm, sizeof(who.comm));
+            events.ringbuf_output(&who, sizeof(who), 0);  // one record per call
+            return 0;
+        }
+        """
+
+        def watch(report: Callable[[Counter[bytes]], None]) -> None:
+            bpf = BPF(text=PROGRAM)
+            counts: Counter[bytes] = Counter()
+
+            def on_event(ctx, data, size) -> None:
+                counts[bpf["events"].event(data).comm] += 1
+
+            bpf["events"].open_ring_buffer(on_event)
+            due = time.monotonic() + 1
+            while True:
+                bpf.ring_buffer_poll(timeout=100)
+                if time.monotonic() >= due:
+                    report(counts)
+                    due += 1
+      roles: { client: [6, 6], context: [6, 11], strategy: [8, 9], verifier: [15, 15], tool: [18, 27] }
+      change:
+        - { line: 6, replace: "TRACEPOINT_PROBE(syscalls, sys_enter_read) {" }
+    after:
+      file: callers.py
+      source: |
+        # callers.py: which processes make the most calls? Needs root, Linux only.
+        PROGRAM = r"""
+        struct caller { char comm[16]; };
+        BPF_HASH(counts, struct caller, u64, 1024);
+
+        TRACEPOINT_PROBE(syscalls, sys_enter_SYSCALL) {
+            struct caller who = {};
+            bpf_get_current_comm(&who.comm, sizeof(who.comm));
+            counts.atomic_increment(who);  // stays in the kernel
+            return 0;
+        }
+        """
+
+        def open_counter(syscall: str) -> BPF:
+            """Compile, load and attach. The kernel checks the program while loading."""
+            return BPF(text=PROGRAM.replace("SYSCALL", syscall))
+
+        def totals(bpf: BPF) -> dict[str, int]:
+            """Read one entry per process, however many calls there were."""
+            return {who.comm.decode(): n.value for who, n in bpf["counts"].items()}
+      roles: { client: [6, 6], context: [6, 11], verifier: [14, 16], strategy: [7, 9], map: [4, 4], tool: [18, 20], load: [14, 16], attach: [6, 6], count: [8, 9], read: [18, 20] }
+    again:
+      file: test_callers.py
+      source: |
+        # test_callers.py: needs root on Linux
+        def test_counts_every_read():
+            bpf = open_counter("read")
+            me = Path("/proc/self/comm").read_text().strip()
+
+            zero = os.open("/dev/zero", os.O_RDONLY)
+            for _ in range(400_000):
+                os.read(zero, 1)
+            os.close(zero)
+
+            assert totals(bpf)[me] >= 400_000
+    cost:
+      before: { text: "250,000 records/s · 3 in 8 lost", value: 1 }
+      after: { text: "11 entries/s · 0 lost", value: 0.04 }
+    lens:
+      need: 2
+      needLabel: Good for scripts
+      note: 'BCC keeps both halves in one file and compiles the C string with LLVM when the script starts. That is handy for a one-off question. It also means every host needs BCC and usually kernel headers, and start-up takes a while, so agents that run everywhere tend to ship compiled programs.'
+      seenIn: '`bcc` and its tools `opensnoop`, `biolatency` and `runqlat`.'
+
+  typescript:
+    before:
+      file: callers.ts
+      source: |
+        // callers.ts: which processes open the most files? Needs root, Linux and bpftrace.
+        const PROGRAM = `
+          tracepoint:syscalls:sys_enter_openat { printf("%s\\n", comm); }
+        `;
+
+        export async function watch(report: (counts: Map<string, number>) => void): Promise<void> {
+          const child = spawn("bpftrace", ["-f", "json", "-e", PROGRAM], { stdio: ["ignore", "pipe", "inherit"] });
+          const counts = new Map<string, number>();
+          let due = Date.now() + 1000;
+
+          for await (const line of createInterface({ input: child.stdout })) {
+            const message = JSON.parse(line) as { type: string; data: unknown };
+            if (message.type !== "printf") continue;
+            const name = String(message.data).trim(); // one message per call
+            counts.set(name, (counts.get(name) ?? 0) + 1);
+            if (Date.now() >= due) {
+              report(counts);
+              due += 1000;
+            }
+          }
+        }
+      roles: { client: [3, 3], context: [3, 3], strategy: [2, 4], verifier: [7, 7], tool: [11, 20] }
+      change:
+        - { line: 3, replace: "  tracepoint:syscalls:sys_enter_read { printf(\"%s\\\\n\", comm); }" }
+    after:
+      file: callers.ts
+      source: |
+        // callers.ts: which processes make the most calls? Needs root, Linux and bpftrace.
+        const program = (syscall: string) => `
+          tracepoint:syscalls:sys_enter_${syscall} { @calls[comm] = count(); }
+          interval:s:1 { print(@calls); }
+        `;
+
+        /** Yields the totals once a second: one entry per process, however many calls there were. */
+        export async function* totals(syscall: string): AsyncGenerator<Record<string, number>> {
+          const child = spawn("bpftrace", ["-f", "json", "-e", program(syscall)], { stdio: ["ignore", "pipe", "inherit"] });
+          try {
+            for await (const line of createInterface({ input: child.stdout })) {
+              const message = JSON.parse(line) as { type: string; data: Record<string, Record<string, number>> };
+              if (message.type === "map") yield message.data["@calls"];
+            }
+          } finally {
+            child.kill("SIGINT"); // detaches the program
+          }
+        }
+      roles: { client: [3, 3], context: [3, 3], verifier: [9, 9], strategy: [3, 3], map: [4, 4], tool: [11, 14], load: [9, 9], attach: [3, 3], count: [3, 3], read: [11, 14] }
+    again:
+      file: callers.test.ts
+      source: |
+        // callers.test.ts: needs root on Linux, and bpftrace
+        test("counts every read", async () => {
+          const me = readFileSync("/proc/self/comm", "utf8").trim();
+          const seconds = totals("read");
+          await seconds.next(); // the program is attached once the first totals arrive
+
+          const zero = openSync("/dev/zero", "r");
+          for (let i = 0; i < 400_000; i++) readSync(zero, Buffer.alloc(1));
+          closeSync(zero);
+
+          let seen = 0;
+          for (let i = 0; i < 5 && seen < 400_000; i++) seen = (await seconds.next()).value?.[me] ?? 0;
+          await seconds.return(undefined);
+          assert.ok(seen >= 400_000);
+        });
+    cost:
+      before: { text: "250,000 records/s · 3 in 8 lost", value: 1 }
+      after: { text: "11 entries/s · 0 lost", value: 0.04 }
+    lens:
+      need: 1
+      needLabel: Call a tool
+      note: 'Node is rarely the host for eBPF. The practical route is to run `bpftrace` as a child process and read its JSON lines, one object per line. The kernel half is then a few lines of the bpftrace language, and `count()` is the part that keeps the events inside the kernel.'
+      seenIn: '`bpftrace -f json`. The one-liners in the bpftrace tutorial.'
+
+  rust:
+    before:
+      file: callers.rs
+      source: |
+        // callers.rs, kernel half (aya-ebpf): which processes open the most files?
+        #[map]
+        static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+        #[tracepoint]
+        pub fn on_call(_ctx: TracePointContext) -> u32 {
+            let Ok(comm) = bpf_get_current_comm() else { return 0 };
+            if let Some(mut record) = EVENTS.reserve::<[u8; 16]>(0) {
+                record.write(comm); // one record per call
+                record.submit(0);
+            }
+            0
+        }
+
+        // user half (aya). Needs root, Linux only.
+        pub fn watch(ebpf: &mut Ebpf, mut report: impl FnMut(&HashMap<[u8; 16], u64>)) -> anyhow::Result<()> {
+            let hook: &mut TracePoint = ebpf.program_mut("on_call").context("no program")?.try_into()?;
+            hook.load()?;
+            hook.attach("syscalls", "sys_enter_openat")?;
+
+            let mut events = RingBuf::try_from(ebpf.map_mut("EVENTS").context("no map")?)?;
+            let mut counts = HashMap::new();
+            loop {
+                let due = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < due {
+                    while let Some(record) = events.next() {
+                        let comm: [u8; 16] = record[..16].try_into()?;
+                        *counts.entry(comm).or_insert(0) += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                report(&counts);
+            }
+        }
+      roles: { client: [19, 19], context: [17, 19], strategy: [5, 13], verifier: [18, 18], tool: [21, 33] }
+      change:
+        - { line: 19, replace: "    hook.attach(\"syscalls\", \"sys_enter_read\")?;" }
+    after:
+      file: callers.rs
+      source: |
+        // callers.rs, kernel half (aya-ebpf): which processes make the most calls?
+        #[map]
+        static COUNTS: PerCpuHashMap<[u8; 16], u64> = PerCpuHashMap::with_max_entries(1024, 0);
+
+        #[tracepoint]
+        pub fn on_call(_ctx: TracePointContext) -> u32 {
+            let Ok(comm) = bpf_get_current_comm() else { return 0 };
+            match COUNTS.get_ptr_mut(&comm) {
+                Some(n) => unsafe { *n += 1 }, // stays in the kernel
+                None => { let _ = COUNTS.insert(&comm, &1, 0); }
+            }
+            0
+        }
+
+        // user half (aya). Needs root, Linux only.
+        pub fn attach(ebpf: &mut Ebpf, syscall: &str) -> anyhow::Result<()> {
+            let hook: &mut TracePoint = ebpf.program_mut("on_call").context("no program")?.try_into()?;
+            hook.load()?; // the kernel checks the program here
+            hook.attach("syscalls", &format!("sys_enter_{syscall}"))?;
+            Ok(())
+        }
+
+        /// Reads one entry per process, however many calls there were.
+        pub fn totals(ebpf: &Ebpf) -> anyhow::Result<HashMap<[u8; 16], u64>> {
+            let counts = maps::PerCpuHashMap::try_from(ebpf.map("COUNTS").context("no map")?)?;
+            let mut totals = HashMap::new();
+            for entry in counts.iter() {
+                let (comm, per_cpu): ([u8; 16], PerCpuValues<u64>) = entry?;
+                totals.insert(comm, per_cpu.iter().sum());
+            }
+            Ok(totals)
+        }
+      roles: { client: [19, 19], context: [16, 21], verifier: [18, 18], strategy: [5, 13], map: [2, 3], tool: [23, 32], load: [18, 18], attach: [19, 19], count: [8, 11], read: [23, 32] }
+    again:
+      file: tests/callers.rs
+      source: |
+        // tests/callers.rs: needs root on Linux
+        #[test]
+        fn counts_every_read() -> anyhow::Result<()> {
+            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/callers")))?;
+            attach(&mut ebpf, "read")?;
+
+            let me = std::fs::read("/proc/thread-self/comm")?; // ends with a newline
+            let mut comm = [0u8; 16];
+            comm[..me.len() - 1].copy_from_slice(&me[..me.len() - 1]);
+
+            let mut zero = File::open("/dev/zero")?;
+            for _ in 0..400_000 {
+                zero.read_exact(&mut [0u8; 1])?;
+            }
+
+            assert!(totals(&ebpf)?[&comm] >= 400_000);
+            Ok(())
+        }
+    cost:
+      before: { text: "250,000 records/s · 3 in 8 lost", value: 1 }
+      after: { text: "11 entries/s · 0 lost", value: 0.04 }
+    lens:
+      need: 4
+      needLabel: Both halves
+      note: 'Rust can be used on both sides. With aya, the kernel half is a `no_std` crate compiled for the BPF target, and the two halves can share types. The compiler does not replace the verifier. Writing through a map pointer still needs `unsafe`, and the kernel checks the resulting bytecode the same way.'
+      seenIn: '`aya` and `aya-ebpf`. `libbpf-rs` for a C kernel half with a Rust user half.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The tool hands its program to the kernel. The verifier follows the paths through it, checks each memory access and makes sure it ends. Only then is it accepted.
+    nodes: [verifier, strategy]
+    edges: [verifier>strategy]
+    role: load
+  - text: The program is attached to a hook, the start of the read system call. No application is changed or restarted, and processes in containers pass the same hook.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: attach
+  - text: The log agent calls read(). The hook runs the program, which looks up the name of the process and adds 1 to its counter in a map. Then the read goes on.
+    nodes: [client, context, strategy, map]
+    edges: [client>context, context>strategy, strategy>map]
+    role: count
+  - text: "Once a second the tool reads the map. 400,000 calls came from 11 processes, so 11 entries are copied. More than half of the calls belong to the log agent."
+    nodes: [map, tool]
+    edges: [map>tool]
+    role: read
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: What makes it acceptable to run your own eBPF program inside a production kernel?
+    options:
+      - text: The kernel examines the program before it runs and refuses it if it could crash or hang.
+        correct: true
+        why: Right. The verifier decides from the program itself. Who wrote it plays no part in that check.
+      - text: Only trusted people can write eBPF programs.
+        why: Loading one does need privileges. A trusted author still makes mistakes, and those are what the verifier stops.
+      - text: The program runs in a separate process, so it cannot harm the kernel.
+        why: It runs inside the kernel, in the path of the event. That is why it has to be checked first.
+  engineer:
+    question: You want the distribution of read sizes on a host with 500,000 reads a second. Which design fits?
+    options:
+      - text: Keep one counter per size range in a map, and read the map once a second.
+        correct: true
+        why: Right. The answer is a few dozen numbers. Each event adds 1 to one of them, and nothing else has to leave the kernel.
+      - text: Send each size through a ring buffer and build the histogram in the tool.
+        why: That moves 500,000 records a second to make a few dozen numbers, and a tool that falls behind loses some of them.
+      - text: Attach to only one CPU to reduce the load.
+        why: It cuts the cost by dropping most of the evidence. Counting in the kernel keeps every event.
+  deep:
+    question: An eBPF program passes the verifier. Which of these can still be true?
+    options:
+      - text: It counts the wrong thing, and slows down a very frequent event.
+        correct: true
+        why: Right. The verifier limits how much a program can do per run and checks that it is safe. It knows neither your question nor how often the event fires.
+      - text: It reads past the end of a packet when a short one arrives.
+        why: Packet access has to be compared with the end of the packet first. Without that comparison the program is not loaded.
+      - text: It loops forever on some inputs.
+        why: The verifier has to be able to show that every loop ends. If it cannot, it rejects the program.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Hook
+      example: { go: "link.Tracepoint", python: "TRACEPOINT_PROBE", typescript: "tracepoint:syscalls:...", rust: "TracePoint::attach" }
+      job: The event that runs the program, such as a system call, a kernel function, a packet or a timer.
+    - role: Program
+      example: { go: "callers.bpf.c", python: "the C string", typescript: "the bpftrace script", rust: "fn on_call" }
+      job: A few instructions that run at the hook. It decides what to keep.
+    - role: Map
+      example: { go: "objs.Counts", python: "BPF_HASH", typescript: "@calls", rust: "PerCpuHashMap" }
+      job: Holds the state between events, and is how the answer gets out.
+    - role: Verifier
+      example: { go: "loadBpfObjects", python: "BPF(text=...)", typescript: "bpftrace", rust: "TracePoint::load" }
+      job: Accepts or refuses the program at load time.
+  useWhen:
+    - The question is about something the kernel sees, such as system calls, disk requests, packets or scheduling, across every process on the host.
+    - The event is frequent and the answer is small, such as a count, a sum or a histogram.
+    - You cannot change or restart the applications.
+  avoidWhen:
+    - A counter for it exists already. Reading `/proc` or `ss` costs less than any program.
+    - The question is about your own business logic. A metric or a span in the code knows the order id, and the kernel does not.
+    - You cannot get root or `CAP_BPF` on the host, which is common on managed platforms.
+  tradeoffs:
+    - Each event still runs your program. A tenth of a microsecond at two million events a second is a fifth of a core.
+    - The check costs expressiveness. Memory access needs explicit tests, and loops must be shown to end.
+    - Programs that read internal kernel structures depend on the kernel version. Tracepoints change less often than functions.
+  lookalikes:
+    - name: Kernel module
+      how: Also runs in the kernel, with full access and no such check. A bug can crash the host or corrupt data.
+    - name: strace
+      how: Stops the process at each system call and prints it. Needs no program, and slows a busy process down a lot.
+    - name: Kernel counters
+      how: Totals the kernel already keeps, in /proc and /sys. They are the cheapest source, for the questions somebody foresaw.
+---
+
+## [concept] Send the question to the data
+
+**<Term id="ebpf">eBPF</Term> runs a small program of yours inside the Linux kernel each time an event happens. The program adds the event to a total, and only the total is copied out.**
+
+The usual way to watch something is to copy every event to a tool and add it up there. At hundreds of thousands of events a second, the copying can cost more than the work being watched. With eBPF the adding up moves to where the events are, and the kernel allows it because it checks the program before it runs.
+
+<Depth level={2}>
+Three parts work together. A <Term id="ebpf-hook">hook</Term> decides when the program runs. A <Term id="ebpf-map">map</Term> keeps state between runs, and your tool reads it. The <Term id="ebpf-verifier">verifier</Term> examines the program at load time. The same parts serve networking, where the program can drop or redirect a packet, and security, where it can refuse an operation.
+</Depth>
+
+<Depth level={3}>
+A tool loads its program with the `bpf()` system call, as bytecode for a small register machine. After the check, a just-in-time compiler turns it into machine instructions on most architectures, so it runs at about the speed of compiled kernel code. It cannot call any kernel function it likes. It gets a list of helpers, such as "current process name" or "look up in map", and that list depends on the type of program.
+</Depth>
+
+## [problem] A tool that copies every event
+
+A tool answers which processes open the most files. Its kernel half sends the name of the process for each call through a ring buffer, and the tool counts the names. A host opens about 200 files a second, and the tool costs next to nothing.
+
+<Depth level={2}>
+Nothing is wrong with this for rare events. You also get each event with its details, in order, which a total cannot give you. For opened files, failed logins or new processes, this is the right design.
+</Depth>
+
+<Depth level={3}>
+Even this uses eBPF. Running a program in the kernel does not make a tool cheap. What the program sends out decides that.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the tool works well. Point it at reads, because something on this host makes 400,000 tiny ones a second.
+
+The marked line is the whole change. The tool now receives 400,000 records a second. In the model below it can read 250,000, using a full core, and the rest are dropped. It prints a table as if nothing had happened.
+
+<Depth level={2}>
+The kernel does not hold up a read because a tool is slow. When the ring buffer is full, reserving space fails, the program returns, and that event is gone. If the program does not count its failures, nobody finds out. The counts look plausible and are too low.
+</Depth>
+
+<Depth level={3}>
+A larger buffer helps with bursts. Here the reader is slower than the writer all the time, so any buffer fills up. At 150,000 records too many per second, a buffer for a million records lasts about seven seconds.
+</Depth>
+
+## [morph] Count in the kernel
+
+Drag the slider. The stream of records is gone. The program keeps a counter per process in a map, and the tool reads the map once a second.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+This is <Term id="in-kernel-aggregation">in-kernel aggregation</Term>. The amount copied now depends on the size of the answer, 11 processes, and no longer on the number of events. It opens up questions nobody would have asked before, such as the latency of every disk request or the wait of every thread for a CPU.
+</Depth>
+
+<Depth level={3}>
+Several CPUs run the program at the same time, so a shared counter needs an atomic add. A per-CPU map avoids the contention. Each CPU has its own copy of the value, and the tool adds the copies up when it reads. Maps also have a fixed maximum size. If more processes show up than there is room for, inserting fails, and such failures are worth counting too.
+</Depth>
+
+## [walk] One read, counted
+
+From loading the program to the first answer. Step through it with the numbered buttons.
+
+<Depth level={2}>
+Everything in the walk happens while the applications run. When the tool exits, its link to the hook is closed and the program is removed, unless you pinned it to stay.
+</Depth>
+
+<Depth level={3}>
+The verifier simulates the program instruction by instruction and follows both sides of each branch that could go either way. It keeps track of what each register can hold: a number in some range, a pointer into a map value, or a pointer that may still be null. A lookup returns the last kind, and using it before a test ends in `invalid mem access 'map_value_or_null'`. Since Linux 5.3 it accepts loops that it can see the end of. Since 5.2 it gives up after about a million simulated instructions.
+</Depth>
+
+## [again] The same question again
+
+Reads, 400,000 of them, asked of the new tool. The test makes that many reads of one byte and expects to find every one in the total. The next question, about another system call, needs only another name.
+
+<Depth level={2}>
+The answer here was a log agent that reads its files a few bytes at a time. That is a one-line fix in its configuration, a larger buffer. The hard part was seeing it, because each read is quick and nothing about it looks wrong from the inside.
+</Depth>
+
+<Depth level={3}>
+Keep the event stream for the cases that need it, and filter in the kernel first. Count all reads, and send a record only for those that took longer than 100 ms. The map gives you the whole picture, and the few records give you the examples.
+</Depth>
+
+## [play] Where should the counting happen?
+
+One question, two tools, and four kinds of events. After that, load some programs into the kernel, with the check and without it.
+
+## [lens] How each language does it
+
+An eBPF tool has two halves. The kernel half is small and restricted, and is written in C, in Rust, or in the bpftrace language. The user half loads it and reads the maps, and can be written in anything.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Try a question with `bpftrace` first. One line shows whether the event exists and how often it fires. Write a proper tool when the question has to be answered every day.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-what-and-why" />
+
+### The kernel half, in C
+
+This is `callers.bpf.c` for the Go version. The test of `n` is not optional. Without it the verifier refuses the program.
+
+```c
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, char[16]);
+    __type(value, __u64);
+} counts SEC(".maps");
+
+SEC("tracepoint/syscalls/sys_enter_read")
+int on_call(void *ctx) {
+    char comm[16] = {};
+    bpf_get_current_comm(comm, sizeof(comm));
+
+    __u64 one = 1, *n = bpf_map_lookup_elem(&counts, comm);
+    if (n)
+        *n += 1;
+    else
+        bpf_map_update_elem(&counts, comm, &one, BPF_ANY);
+    return 0;
+}
+```
+
+### What the check covers
+
+| The verifier makes sure that | It does not know whether |
+|---|---|
+| the program ends | it answers your question |
+| memory is read and written within bounds | the event fires so often that the program costs too much |
+| pointers that may be null are tested first | the map is large enough for your data |
+| only helpers allowed for this type are called | the person loading it should see what it reads |
+
+Loading needs root, or `CAP_BPF` together with the capabilities for the kind of program. The verifier is software and has had bugs, so a host should not let everyone load programs. That is what the setting `kernel.unprivileged_bpf_disabled` is for.
+
+To place this among other tools, see [Counters, tracing and profiling](/performance/counters-tracing-profiling/). For what a system call costs by itself, see [the syscall path](/linux/syscall-path/).
