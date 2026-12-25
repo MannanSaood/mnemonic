@@ -1,0 +1,546 @@
+---
+title: Work stealing
+track: concurrency
+group: Foundations
+order: 24
+summary: "Split the work into a tree of tasks and let idle workers steal from busy ones. A thief takes the oldest task, because it is the largest. The speed then has one limit left, the longest chain of steps that have to follow each other."
+intent: Write work as forks and joins, know why a stealing scheduler spreads it well, and find the step that keeps more cores from helping.
+changeRequest: The index job moves from 4 cores to 16, because the log has grown. The sort was supposed to be four times as fast, and it got about one and a half times as fast.
+languages: [go, python, typescript, rust]
+glossary: [fork-join, work-stealing, stealing-deque, dag-total-work, dag-longest-chain, ws-parallelism, ws-grain, divide-and-conquer, double-ended-queue]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/thread-pools, concurrency/amdahl-and-scaling]
+skills: [concurrency, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-work-stealing-schedulers
+  scenarios:
+    - try: "Predict, then run 16 workers with whole merges."
+      notice: "3.9 times as fast as one worker. Three quarters of the workers' time is empty, because the last merge is one long task."
+    - try: "Split the merges as well."
+      notice: "11.6 times as fast. The longest chain fell from 516 ticks to 110, and nothing else changed."
+    - try: "Take 4 workers and whole merges. Let thieves take the newest task, then the oldest."
+      notice: "20 thefts of 74,000 records each, or 5 thefts of 256,000. The oldest task is the largest, so a thief is busy for longer."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: job
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 52, title: index job, sub: wants it sorted }
+      after:  { x: 12, y: 40, w: 124, h: 52, title: index job, sub: wants it sorted }
+    - id: merge
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: last merge, sub: one core for all records }
+      after:  { x: 212, y: 180, w: 130, h: 52, title: merge, sub: also a tree }
+    - id: deque
+      kind: strategy
+      appears: after
+      before: { x: 212, y: 40, w: 130, h: 52, title: "" }
+      after:  { x: 212, y: 40, w: 130, h: 52, title: { go: own queue, python: task list, typescript: task list, rust: own deque }, sub: { go: one per P, python: shared by all, typescript: shared by all, rust: one per worker } }
+    - id: thief
+      kind: concrete
+      appears: after
+      before: { x: 424, y: 40, w: 124, h: 52, title: "" }
+      after:  { x: 424, y: 40, w: 124, h: 52, title: idle worker, sub: takes the oldest }
+  edges:
+    - { from: job, to: deque, label: fork }
+    - { from: thief, to: deque, label: steal }
+    - { from: deque, to: merge, label: join }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: sort.go
+      source: |
+        // sort.go: sorts the entries of a log index by time
+        const grain = 1 << 14 // below this, one core is quicker alone
+
+        // fork runs both functions, if possible at the same time.
+        func fork(f, g func()) {
+            done := make(chan struct{})
+            go func() { defer close(done); g() }()
+            f()
+            <-done
+        }
+
+        func Sort(a, tmp []Entry) {
+            if len(a) <= grain {
+                slices.SortFunc(a, byTime)
+                return
+            }
+            m := len(a) / 2
+            fork(func() { Sort(a[:m], tmp[:m]) }, func() { Sort(a[m:], tmp[m:]) })
+            mergeInto(a[:m], a[m:], tmp)
+            copy(a, tmp)
+        }
+      roles: { job: [12, 21], merge: [19, 20] }
+      change:
+        - { line: 19, replace: '    mergeInto(a[:m], a[m:], tmp) // the last one goes over every entry, on one core' }
+    after:
+      file: sort.go
+      source: |
+        // sort.go: sorts the entries of a log index by time
+        const grain = 1 << 14 // below this, one core is quicker alone
+
+        // fork runs both functions, if possible at the same time.
+        func fork(f, g func()) {
+            done := make(chan struct{})
+            go func() { defer close(done); g() }() // g waits in this P's queue
+            f()
+            <-done
+        }
+
+        func Sort(a, tmp []Entry) {
+            if len(a) <= grain {
+                slices.SortFunc(a, byTime)
+                return
+            }
+            m := len(a) / 2
+            fork(func() { Sort(a[:m], tmp[:m]) }, func() { Sort(a[m:], tmp[m:]) })
+            merge(a[:m], a[m:], tmp)
+            copy(a, tmp)
+        }
+
+        // merge cuts the longer run in the middle, finds the same place in the other, and forks.
+        func merge(x, y, out []Entry) {
+            if len(x) < len(y) {
+                x, y = y, x
+            }
+            if len(x)+len(y) <= grain {
+                mergeInto(x, y, out)
+                return
+            }
+            i := len(x) / 2
+            j, _ := slices.BinarySearchFunc(y, x[i], byTime)
+            fork(
+                func() { merge(x[:i], y[:j], out[:i+j]) },
+                func() { merge(x[i:], y[j:], out[i+j:]) },
+            )
+        }
+      roles: { deque: [5, 10], fork: [5, 10], thief: [7, 7], steal: [7, 7], join: [9, 9], job: [12, 21], merge: [19, 38], split: [24, 38] }
+    again:
+      file: sort_test.go
+      source: |
+        // Measure with 1, 4 and 16 cores. If the numbers stop falling, look for the longest chain.
+        //   go test -bench Sort -cpu 1,4,16
+        func BenchmarkSort(b *testing.B) {
+            input, tmp := randomEntries(10_000_000), make([]Entry, 10_000_000)
+            for b.Loop() {
+                b.StopTimer()
+                a := slices.Clone(input)
+                b.StartTimer()
+                Sort(a, tmp)
+            }
+        }
+    cost:
+      before: { text: "16 cores · 3.9 times as fast as one", value: 0.8 }
+      after: { text: "16 cores · 11.6 times as fast as one", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Built in
+      note: 'Every Go program runs on a work-stealing scheduler. You write `go`, and idle Ps steal. What is left for you is the shape of the tasks: a size below which you stop forking, and no long step at the end.'
+      seenIn: 'The run queues of the runtime. An idle P takes half of another P''s queue, from the old end.'
+
+  python:
+    before:
+      file: sort_index.py
+      source: |
+        # sort_index.py: sorts the entries of a log index by time
+        def sort_index(entries: list[Entry], pool: ProcessPoolExecutor, cores: int) -> list[Entry]:
+            """Sort one piece per core, then merge the pieces."""
+            size = math.ceil(len(entries) / cores)
+            pieces = [entries[i : i + size] for i in range(0, len(entries), size)]
+            runs = pool.map(sorted, pieces)
+            return list(heapq.merge(*runs))
+      roles: { job: [2, 6], merge: [7, 7] }
+      change:
+        - { line: 7, replace: '    return list(heapq.merge(*runs))  # goes over every entry, on one core' }
+    after:
+      file: sort_index.py
+      source: |
+        # sort_index.py: sorts the entries of a log index by time
+        def sort_index(entries: list[Entry], pool: ProcessPoolExecutor, cores: int) -> list[Entry]:
+            """Cut by time first, so that nothing is left to merge."""
+            sample = sorted(random.sample(entries, min(len(entries), 100 * cores)))
+            pieces = 4 * cores  # more pieces than cores evens out the uneven ones
+            cuts = [sample[i * len(sample) // pieces] for i in range(1, pieces)]
+
+            ranges: list[list[Entry]] = [[] for _ in range(pieces)]
+            for entry in entries:
+                ranges[bisect.bisect(cuts, entry)].append(entry)
+
+            runs = pool.map(sorted, ranges)  # a free process takes the next range
+            return list(itertools.chain.from_iterable(runs))
+      roles: { job: [2, 4], fork: [4, 10], deque: [5, 10], thief: [12, 12], steal: [12, 12], merge: [13, 13], split: [13, 13], join: [13, 13] }
+    again:
+      file: how large is a task?
+      source: |
+        # Sending a task to another process costs time. A task has to be worth the trip.
+        def worth_forking(entries: list[Entry]) -> bool:
+            return len(entries) > 50_000  # measure this for your data
+    cost:
+      before: { text: "16 cores · all wait for one merge", value: 0.8 }
+      after: { text: "16 cores · no merge at the end", value: 0.35 }
+    lens:
+      need: 2
+      needLabel: Shared queue
+      note: '`concurrent.futures` has one queue that all workers share, and no stealing. With tasks of many milliseconds that works just as well. Because each piece is copied to another process and back, a long loop in the parent remains here too.'
+      seenIn: 'Dask''s distributed scheduler steals tasks between workers.'
+
+  typescript:
+    before:
+      file: sort-index.ts
+      source: |
+        // sort-index.ts: sorts the times of a log index. pool.run sends a task to a worker thread.
+        export async function sortIndex(times: Float64Array, pool: Pool, cores: number): Promise<Float64Array> {
+          const size = Math.ceil(times.length / cores);
+          const pieces = Array.from({ length: cores }, (_, i) => times.slice(i * size, (i + 1) * size));
+          const runs = await Promise.all(pieces.map((p) => pool.run(p)));
+          return mergeRuns(runs);
+        }
+      roles: { job: [2, 7], merge: [6, 6] }
+      change:
+        - { line: 6, replace: '  return mergeRuns(runs); // goes over every entry, on the main thread' }
+    after:
+      file: sort-index.ts
+      source: |
+        // sort-index.ts: sorts the times of a log index. pool.run sends a task to a worker thread.
+        export async function sortIndex(times: Float64Array, pool: Pool, cores: number): Promise<Float64Array> {
+          // Cut by time first, so that nothing is left to merge.
+          const pieces = 4 * cores; // more pieces than cores evens out the uneven ones
+          const sample = Float64Array.from({ length: 100 * cores }, () => times[Math.floor(Math.random() * times.length)]).sort();
+          const cuts = Array.from({ length: pieces - 1 }, (_, i) => sample[Math.floor(((i + 1) * sample.length) / pieces)]);
+
+          const ranges: number[][] = Array.from({ length: pieces }, () => []);
+          for (const t of times) ranges[upperBound(cuts, t)].push(t);
+
+          const runs = await Promise.all(ranges.map((r) => pool.run(Float64Array.from(r)))); // a free worker takes the next
+          const out = new Float64Array(times.length);
+          let at = 0;
+          for (const run of runs) { out.set(run, at); at += run.length; }
+          return out;
+        }
+      roles: { job: [2, 16], deque: [4, 9], fork: [4, 9], thief: [11, 11], steal: [11, 11], merge: [12, 15], split: [12, 15], join: [12, 15] }
+    again:
+      file: how large is a task?
+      source: |
+        // Sending a task to a worker costs time. A small index is sorted right here.
+        export async function sortAny(times: Float64Array, pool: Pool, cores: number) {
+          return times.length < 100_000 ? times.slice().sort() : sortIndex(times, pool, cores);
+        }
+    cost:
+      before: { text: "16 cores · all wait for one merge", value: 0.8 }
+      after: { text: "16 cores · no merge at the end", value: 0.35 }
+    lens:
+      need: 1
+      needLabel: Shared queue
+      note: 'Worker pools for Node.js have one queue for all threads. Tasks have to be large, because their data is copied or handed over. The main thread still cuts and joins, so keep those loops simple.'
+      seenIn: 'Libraries such as Piscina. Node.js itself has a small thread pool with one shared queue for file system work.'
+
+  rust:
+    before:
+      file: sort.rs
+      source: |
+        // sort.rs: sorts the entries of a log index by time
+        const GRAIN: usize = 1 << 14; // below this, one core is quicker alone
+
+        pub fn sort(a: &mut [Entry], tmp: &mut [Entry]) {
+            if a.len() <= GRAIN {
+                return a.sort_unstable();
+            }
+            let m = a.len() / 2;
+            let ((a1, a2), (t1, t2)) = (a.split_at_mut(m), tmp.split_at_mut(m));
+            rayon::join(|| sort(a1, t1), || sort(a2, t2));
+            merge_into(a1, a2, tmp);
+            a.copy_from_slice(tmp);
+        }
+      roles: { job: [4, 13], merge: [11, 12] }
+      change:
+        - { line: 11, replace: '    merge_into(a1, a2, tmp); // the last one goes over every entry, on one core' }
+    after:
+      file: sort.rs
+      source: |
+        // sort.rs: sorts the entries of a log index by time
+        const GRAIN: usize = 1 << 14; // below this, one core is quicker alone
+
+        pub fn sort(a: &mut [Entry], tmp: &mut [Entry]) {
+            if a.len() <= GRAIN {
+                return a.sort_unstable();
+            }
+            let m = a.len() / 2;
+            let ((a1, a2), (t1, t2)) = (a.split_at_mut(m), tmp.split_at_mut(m));
+            // join puts the second closure into this worker's deque and runs the first.
+            rayon::join(|| sort(a1, t1), || sort(a2, t2));
+            merge(a1, a2, tmp);
+            a.copy_from_slice(tmp);
+        }
+
+        /// Cuts the longer run in the middle, finds the same place in the other, and forks.
+        fn merge(mut x: &[Entry], mut y: &[Entry], out: &mut [Entry]) {
+            if x.len() < y.len() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            if out.len() <= GRAIN {
+                return merge_into(x, y, out);
+            }
+            let i = x.len() / 2;
+            let j = y.partition_point(|e| *e < x[i]);
+            let (o1, o2) = out.split_at_mut(i + j);
+            rayon::join(|| merge(&x[..i], &y[..j], o1), || merge(&x[i..], &y[j..], o2));
+        }
+      roles: { job: [4, 14], deque: [10, 11], fork: [10, 11], thief: [11, 11], steal: [11, 11], join: [11, 11], merge: [12, 28], split: [17, 28] }
+    again:
+      file: the one to ship
+      source: |
+        // rayon has done all of this already.
+        use rayon::prelude::*;
+
+        pub fn sort_index(entries: &mut [Entry]) {
+            entries.par_sort_unstable();
+        }
+    cost:
+      before: { text: "16 cores · 3.9 times as fast as one", value: 0.8 }
+      after: { text: "16 cores · 11.6 times as fast as one", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: A crate away
+      note: '`rayon::join` is the plain form of fork and join. If nobody steals the second half, the same thread takes it back and runs it, which costs very little. The borrow checker makes sure that the two halves do not overlap.'
+      seenIn: 'rayon for computing, and the multi-threaded runtime of tokio for async tasks. Both steal.'
+
+# ---------------------------------------------------------------- one sort, step by step
+walk:
+  - text:
+      go: A worker splits its range. It puts the right half into its own queue and starts with the left one. The left half is split again, and so on, down to a piece that is worth sorting.
+      python: The parent cuts the entries by time, into four times as many ranges as there are cores. All of them go into one list.
+      typescript: The main thread cuts the entries by time, into four times as many ranges as there are cores. All of them go into one list.
+      rust: A worker splits its range. It puts the right half into its own deque and starts with the left one. The left half is split again, and so on, down to a piece that is worth sorting.
+    nodes: [job, deque]
+    edges: [job>deque]
+    role: fork
+  - text:
+      go: Another worker has nothing to do. It looks into the queues of the others and takes from the old end. There lie the halves that were put aside first, the largest ones.
+      python: A process that has finished its range takes the next one. A large range keeps one process busy, and the others go on without it.
+      typescript: A worker that has finished its range takes the next one. A large range keeps one worker busy, and the others go on without it.
+      rust: Another worker has nothing to do. It looks into the deques of the others and takes from the old end. There lie the halves that were put aside first, the largest ones.
+    nodes: [thief, deque]
+    edges: [thief>deque]
+    role: steal
+  - text:
+      go: Both halves are sorted, and the worker that waited goes on. While it waits, its P runs other goroutines, so no core stands still.
+      python: The ranges come back in order. Every entry of one range is older than every entry of the next, so they only have to be put in a row.
+      typescript: The ranges come back in order. Every entry of one range is older than every entry of the next, so they only have to be put in a row.
+      rust: Both halves are sorted, and the worker that forked goes on. While it waits, it steals other tasks, so no core stands still.
+    nodes: [deque, merge]
+    edges: [deque>merge]
+    role: join
+  - text:
+      go: The merge is a tree as well. It is cut at a time that both runs share, and the parts are merged independently. Idle workers steal from here too.
+      python: There is no merge. The one long step has become many short ones in front.
+      typescript: There is no merge. The one long step has become many short ones in front.
+      rust: The merge is a tree as well. It is cut at a time that both runs share, and the parts are merged independently. Idle workers steal from here too.
+    nodes: [merge]
+    edges: []
+    role: split
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: What does a worker do when its own queue is empty?
+    options:
+      - text: It takes a task from the queue of another worker.
+        correct: true
+        why: Right. Busy workers do not have to do anything for that. Only the ones without work go looking.
+      - text: It waits until a central scheduler sends it something.
+        why: There is none. That is the point, because a central queue is a place where all workers would meet.
+      - text: It helps the busiest worker by taking over half of the task that is running.
+        why: A running task cannot be cut from outside. Only tasks that were put aside can move.
+  engineer:
+    question: All tasks of a job add up to 100 seconds. The longest chain of tasks that wait for each other takes 20 seconds. How fast can it get with 64 cores?
+    options:
+      - text: 20 seconds at best, five times as fast.
+        correct: true
+        why: Right. No schedule can go below the longest chain. Work divided by that chain, here 5, is the most cores that can help.
+      - text: 100 divided by 64, about 1.6 seconds.
+        why: That would need all tasks to be independent. This chain alone takes 20 seconds.
+      - text: 20 plus 1.6 seconds, and never less.
+        why: That is close to the upper limit for a good scheduler. The lower limit is the chain itself.
+  deep:
+    question: The owner of a deque works on the newest task, and thieves take the oldest. What is the gain besides larger loot?
+    options:
+      - text: The two work at opposite ends, so they only have to coordinate when the deque is nearly empty. And the newest task's data is still in the owner's cache.
+        correct: true
+        why: Right. The owner's path stays cheap, and it is taken for every task. Thefts are rare, so they may cost more.
+      - text: The tasks finish in the order in which they were created.
+        why: They do not, and with fork and join the order does not matter.
+      - text: No atomic operation is ever needed.
+        why: When one task is left, the owner and a thief may both want it. One of them has to win, and a compare-and-swap decides.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Fork
+      example: { go: "go g()", python: "pool.map", typescript: "pool.run", rust: "rayon::join" }
+      job: Marks work that may run at the same time. It does not promise that it will.
+    - role: Deque
+      example: { go: "run queue of a P", python: one shared queue, typescript: one shared queue, rust: "deque of a worker" }
+      job: Holds what a worker has put aside. The owner takes the newest, thieves the oldest.
+    - role: Join
+      example: { go: "<-done", python: "results of map", typescript: "Promise.all", rust: "end of rayon::join" }
+      job: Waits until both parts are done, before the next step uses them.
+    - role: Grain
+      example: { go: grain, python: size of a range, typescript: size of a range, rust: GRAIN }
+      job: The size below which forking costs more than it brings.
+  useWhen:
+    - The work splits into parts of unknown or uneven size, such as trees, sorts, searches and compilers.
+    - The tasks mostly compute, and there are many more of them than cores.
+  avoidWhen:
+    - Tasks block on the network or on a lock. A blocked worker keeps its thread, and its deque waits for a thief.
+    - Tasks must run in order of arrival. Stealing does not keep any order.
+    - The tasks are tiny. Then the forking itself is most of the work.
+  tradeoffs:
+    - A small grain spreads work better and costs more forks.
+    - A stolen task leaves the cache where its data was. That is the price of not standing still.
+  lookalikes:
+    - name: Shared queue
+      how: All workers take from one queue. Simple, fair, and good for large tasks. With small ones, all cores meet at its lock.
+    - name: Work sharing
+      how: Busy workers hand tasks to others. They have to do that even when nobody needs it.
+    - name: Fixed split
+      how: One equal part for each core, decided in advance. Best when all parts really take the same time.
+---
+
+## [concept] Idle workers go looking
+
+**Cut the work into a tree of tasks. Each worker keeps its own tasks, and one that runs dry steals the oldest task of another. What limits the speed then is the longest chain of steps that have to wait for each other.**
+
+Nobody has to plan who does what. A worker with too much to do goes on as if it were alone, and the idle ones come and take something. The oldest task is the best one to take. It was put aside first, so it is the largest, and the thief will not be back soon.
+
+<Depth level={2}>
+Writing work this way is called <Term id="fork-join">fork and join</Term>. Fork means that two things may run at the same time. Join means wait for both. How [the Go scheduler steals](/go-internals/work-stealing/) is a lesson of its own. Here it is about the tasks and about how fast they can get.
+</Depth>
+
+<Depth level={3}>
+Two numbers describe a tree of tasks. The <Term id="dag-total-work">total work</Term> is the time one worker needs. The <Term id="dag-longest-chain">longest chain</Term> is the time that infinitely many workers would need, also called the span. A stealing scheduler comes close to the best possible: about the work divided by the number of workers, plus a small multiple of the span.
+</Depth>
+
+## [problem] Sort a log index
+
+Each night a job sorts the index of a log by time. It cuts the entries in half, sorts both halves at the same time, and merges them. The halves are cut again, down to pieces that one core sorts alone.
+
+On 4 cores this was between two and three times as fast as on one. Good enough, and the code is short.
+
+<Depth level={2}>
+<Lang only="go">Each `fork` starts a goroutine for one half. There are far more goroutines than cores, and the runtime spreads them out.</Lang>
+<Lang only="rust">Each `rayon::join` offers one half to other threads. There are far more halves than cores, and rayon spreads them out.</Lang>
+<Lang only="python">The Python version has one piece per core and one merge at the end. It uses processes, because threads would take turns under the GIL.</Lang>
+<Lang only="typescript">The TypeScript version has one piece per core and one merge at the end. `pool` is a pool of worker threads with a shared queue.</Lang>
+</Depth>
+
+<Depth level={3}>
+Why between two and three on 4 cores? While the halves are sorted, everybody is busy. At the end there is one merge over all entries, and before that two merges over half of them. During these, most cores have nothing to do. It was there from the start, and with 4 cores nobody complained.
+</Depth>
+
+## [pain] Four times the cores
+
+**What happened:** the log has grown, and the job moved to a machine with 16 cores. It got only about one and a half times as fast. The monitoring shows 16 busy cores for a short while, then eight, four, two, and one for the longest time.
+
+The marked line is the last merge. It has to look at every entry, and it does so on one core. No scheduler can help, because there is nothing to steal.
+
+<Depth level={2}>
+Count it for a million entries, in the units of the playground. All the work is 2,304 ticks. The chain that goes through one small sort and then through every merge up to the top is 516. So the most you can ever get is 2,304 divided by 516, about 4.5 times. This ratio is called the <Term id="ws-parallelism">parallelism</Term> of the job. With 4 cores you are just below it. With 16 you have bought 11 cores too many.
+</Depth>
+
+<Depth level={3}>
+This is [Amdahl's law](/concurrency/amdahl-and-scaling/) in a form that you can compute from the code. For the serial fraction you have to guess or measure. For the span you add up along one path of the tree. The merges cost n, n/2, n/4 and so on, which adds up to 2n. The sort is parallel, and its span still grows with the number of entries.
+</Depth>
+
+## [morph] Split the last step too
+
+Drag the slider. The one large merge is gone. The merge has become a tree of small tasks as well, and idle workers can take part.
+
+<Lang only="go">`merge` takes the middle of the longer run and finds the place where it belongs in the other run. Everything before goes to one task, everything after to a second.</Lang>
+<Lang only="rust">`merge` takes the middle of the longer run and finds the place where it belongs in the other run. Everything before goes to one task, everything after to a second.</Lang>
+<Lang only="python">The entries are divided by time before the sort. A sample tells where to cut. Each range is sorted on its own, and the ranges only have to be put in a row.</Lang>
+<Lang only="typescript">The entries are divided by time before the sort. A sample tells where to cut. Each range is sorted on its own, and the ranges only have to be put in a row.</Lang>
+
+<Depth level={2}>
+How small should a task be? If a task takes a few microseconds, forking it costs a noticeable part of that. If it takes a second, some cores will stand still at the end. This lower limit is the <Term id="ws-grain">grain</Term>. A common aim is some ten to a hundred times as many tasks as cores, each of them long compared with the cost of a fork. Then measure.
+</Depth>
+
+<Depth level={3}>
+The queue of a worker is a <Term id="stealing-deque">deque</Term>. The owner adds and removes at one end without any lock. Thieves come to the other end and take with a compare-and-swap. The two only meet when one task is left.
+
+The usual design is by Chase and Lev, from 2005. The owner lowers its end first and then looks at the thieves' end. This store and this read must not trade places, so on current processors a full fence is needed there. It is the one expensive step on the owner's side.
+
+A stealing scheduler also needs few steals. In theory the number grows with workers times span, not with the number of tasks. That is why a tree with a short span costs little to spread.
+</Depth>
+
+## [walk] Follow one sort
+
+From the first cut to the last join. Step through it.
+
+<Depth level={3}>
+<Lang only="go">The new goroutine goes to a slot from which this P runs next, and the older ones move to the queue behind it. An idle P takes half of that queue in one go.</Lang>
+<Lang only="rust">If nobody has stolen the second closure, `join` takes it back from the deque and calls it like a normal function. That is the usual case, and it is why forking costs so little.</Lang>
+<Lang only="python">`pool.map` returns the results in the order of the pieces, whichever finishes first. It sends each piece as pickled bytes, which for millions of entries is a cost of its own.</Lang>
+<Lang only="typescript">`Promise.all` keeps the order too. The typed arrays are copied to the worker unless you put them on the transfer list.</Lang>
+</Depth>
+
+## [again] Sixteen cores, again
+
+The same sort on the same machine keeps all 16 cores busy until close to the end. In the playground's model it is 11.6 times as fast as one core.
+
+<Lang only="go">The added benchmark runs with 1, 4 and 16 cores. Do that before you buy a larger machine.</Lang><Lang only="rust">The added code is what you should ship. The library's sort does all this and is tuned.</Lang><Lang only="python">The added check keeps small jobs in one process.</Lang><Lang only="typescript">The added check keeps small jobs on the main thread.</Lang>
+
+<Depth level={2}>
+Why not 16 times? The longest chain is now 110 ticks, and the thefts at the end take time. Something else will become the limit soon. In a sort it is often memory, since all cores read and write large arrays through the same channels.
+
+<Lang only="go">The `copy` at the end of `Sort` is still one step for all entries. It is a plain memory copy and much faster than a merge. You can avoid it by sorting back and forth between the two arrays.</Lang>
+<Lang only="rust">The `copy_from_slice` at the end is still one step for all entries. It is a plain memory copy and much faster than a merge.</Lang>
+<Lang only="python">Here the loop that divides the entries is what remains. It runs in the parent. NumPy could do it in a fraction of the time.</Lang>
+<Lang only="typescript">Here the loop that divides the entries is what remains. It runs on the main thread. The workers could each divide a part of it.</Lang>
+</Depth>
+
+<Depth level={3}>
+Swapping the two runs in `merge` gives up stability. Entries with the same time may change places. If that matters, compare by time and position, or treat ties differently on the two sides.
+</Depth>
+
+## [play] Who steals what
+
+Workers sort a million records. Predict what 16 of them can do, then run it.
+
+Change the merges, and see which bars disappear. Then change which end the thieves take from, and count the thefts.
+
+## [lens] Who steals for you
+
+Go and rayon steal, each for its own tasks. Pools in Python and Node.js share one queue.
+
+<Depth level={2}>
+That matters less than it sounds. For tasks of milliseconds, a shared queue is fine. What you have to do yourself is the same everywhere. Cut finely enough, and look for the one step that nobody can share.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-work-stealing-schedulers" />
+
+### Work and longest chain
+
+| Job on n items | Work | Longest chain | Can use |
+|---|---|---|---|
+| Sum up a list, in halves | n | log n | Nearly any number of cores |
+| Merge sort with whole merges | n log n | 2n | About half of log n cores |
+| Merge sort with split merges | n log n | Some power of log n | Nearly any number of cores |
+| Each step needs the one before | n | n | One core |
