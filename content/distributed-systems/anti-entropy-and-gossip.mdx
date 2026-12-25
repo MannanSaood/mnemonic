@@ -1,0 +1,559 @@
+---
+title: Anti-entropy, read repair and gossip
+track: distributed-systems
+group: Replication
+order: 13
+summary: Tell a few random peers in each round, and news reaches everybody in a number of rounds that grows with the logarithm of the cluster, with nobody in charge. Comparing hash trees then finds the few rows that differ without sending all the data.
+intent: Bring drifted copies back together often and cheaply, without a central job that has to reach every machine.
+changeRequest: Support sees old order data for up to a week, until the Sunday repair. Repair every hour.
+languages: [go, python, typescript, rust]
+glossary: [gossip-protocol, anti-entropy, merkle-tree, read-repair, hinted-handoff, replica-divergence, ds-delete-marker, eventual-consistency]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/quorums-and-leaderless]
+skills: [replication]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: distributed-systems-anti-entropy-and-gossip
+  scenarios:
+    - try: "Run until everybody knows with 32 machines, then with 1,024."
+      notice: "6 rounds, then 11. A cluster 32 times as large needs about twice the rounds. One machine that tells all the others needs 16 and then 512."
+    - try: "With 1,024 machines, press Lose half of all messages, then One round a few times. Crash the first machine and run it to the end."
+      notice: "It takes more rounds, and everybody still finds out. No machine was needed for it to work."
+    - try: "In part 2, press Miss 1 order and read the table. Then miss 40 scattered orders."
+      notice: "One order is found with 25 hashes. 40 scattered orders touch all 16 ranges of the coarse tree, which then sends everything. The fine tree sends about 180 KB of 16 MB."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 10, y: 111, w: 98, h: 48, title: Main copy, sub: every Sunday }
+      after:  { x: 10, y: 28, w: 98, h: 48, title: Any node, sub: every minute }
+    - id: context
+      kind: context
+      before: { x: 132, y: 18, w: 262, h: 236, title: Repair job, sub: sends every row }
+      after:  { x: 186, y: 28, w: 112, h: 48, title: Random peer, sub: one per round }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 404, y: 21, w: 142, h: 62, title: "" }
+      after:  { x: 404, y: 21, w: 142, h: 62, title: Hash trees, sub: walk down }
+    - id: same
+      kind: concrete
+      appears: after
+      before: { x: 280, y: 196, w: 118, h: 48, title: Equal, sub: skip branch }
+      after:  { x: 280, y: 196, w: 118, h: 48, title: Equal, sub: skip branch }
+    - id: replica
+      kind: concrete
+      before: { x: 446, y: 111, w: 98, h: 48, title: Replicas, sub: 2 TB each }
+      after:  { x: 428, y: 196, w: 118, h: 48, title: Different, sub: swap rows }
+  edges:
+    - { from: client, to: context, label: pick }
+    - { from: context, to: strategy, label: hashes }
+    - { from: strategy, to: same }
+    - { from: strategy, to: replica }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: repair.go
+      source: |
+        // repair.go: one job brings all replicas up to date
+        const repairEvery = 7 * 24 * time.Hour
+
+        func (j *RepairJob) Run(ctx context.Context) error {
+            for _, replica := range j.replicas {
+                for row, err := range j.source.AllRows(ctx) {
+                    if err != nil {
+                        return err
+                    }
+                    if err := replica.PutIfNewer(ctx, row); err != nil {
+                        return err
+                    }
+                }
+            }
+            return nil
+        }
+      roles: { client: [2, 2], context: [4, 15], replica: [10, 10] }
+      change:
+        - { line: 2, replace: "const repairEvery = time.Hour // a week is too long" }
+    after:
+      file: repair.go
+      source: |
+        // repair.go: runs on every node, once a minute
+        func (n *Node) Round(ctx context.Context) error {
+            peer := n.peers[rand.IntN(len(n.peers))]
+            ranges, err := n.diff(ctx, peer)
+            if err != nil {
+                return err
+            }
+            for _, r := range ranges {
+                theirs, err := peer.Rows(ctx, r)
+                if err != nil {
+                    return err
+                }
+                if err := peer.PutNewer(ctx, n.store.Rows(r)); err != nil {
+                    return err
+                }
+                n.store.PutNewer(theirs) // the higher version wins, on both sides
+            }
+            return nil
+        }
+
+        // diff walks down the two hash trees, one level per call.
+        // Node 1 is the root, and node i has the children 2i and 2i+1.
+        func (n *Node) diff(ctx context.Context, peer Peer) ([]int, error) {
+            level := []int{1}
+            for len(level) > 0 {
+                theirs, err := peer.Hashes(ctx, level)
+                if err != nil {
+                    return nil, err
+                }
+                var differ, next []int
+                for k, i := range level {
+                    if theirs[k] != n.tree[i] { // equal hashes: skip the branch
+                        differ = append(differ, i)
+                        next = append(next, 2*i, 2*i+1)
+                    }
+                }
+                if level[0] >= firstLeaf {
+                    return differ, nil
+                }
+                level = next
+            }
+            return nil, nil
+        }
+      roles: { client: [2, 18], context: [3, 3], strategy: [21, 42], same: [32, 32], replica: [8, 16], pick: [3, 3], descend: [24, 40], swap: [8, 16] }
+    again:
+      file: members.go
+      source: |
+        // members.go: the list of nodes spreads in the same way
+        func (n *Node) GossipMembers(ctx context.Context) {
+            for _, i := range rand.Perm(len(n.peers))[:min(3, len(n.peers))] {
+                go n.peers[i].MergeMembers(ctx, n.members.Snapshot())
+            }
+        }
+    cost:
+      before: { text: "2 TB to every replica, every hour", value: 0.95 }
+      after: { text: "a few hashes when nothing differs · rows only where it does", value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Use a library
+      note: "A hash tree needs the same input bytes on both sides. Go visits a map in no fixed order, so sort the keys before you hash them. For the list of live nodes, `hashicorp/memberlist` does all of this. Its LAN defaults send gossip to 3 random nodes every 200 ms, and swap the full state with one node every 30 seconds."
+      seenIn: "`hashicorp/memberlist` (`GossipNodes`, `GossipInterval`, `PushPullInterval`)."
+
+  python:
+    before:
+      file: repair.py
+      source: |
+        # repair.py: one job brings all replicas up to date
+        REPAIR_EVERY = timedelta(days=7)
+
+
+        class RepairJob:
+            async def run(self) -> None:
+                for replica in self.replicas:
+                    async for row in self.source.all_rows():
+                        await replica.put_if_newer(row)
+      roles: { client: [2, 2], context: [5, 9], replica: [9, 9] }
+      change:
+        - { line: 2, replace: "REPAIR_EVERY = timedelta(hours=1)  # a week is too long" }
+    after:
+      file: repair.py
+      source: |
+        # repair.py: runs on every node, once a minute
+        class Node:
+            async def round(self) -> None:
+                peer = random.choice(self.peers)
+                for r in await self.diff(peer):
+                    theirs = await peer.rows(r)
+                    await peer.put_newer(self.store.rows(r))
+                    self.store.put_newer(theirs)  # the higher version wins, on both sides
+
+            async def diff(self, peer: Peer) -> list[int]:
+                """Walks down the two hash trees, one level per call.
+
+                Node 1 is the root, and node i has the children 2i and 2i+1.
+                """
+                level = [1]
+                while level:
+                    theirs = await peer.hashes(level)
+                    # Equal hashes: skip the branch.
+                    differ = [i for i, h in zip(level, theirs) if h != self.tree[i]]
+                    if level[0] >= FIRST_LEAF:
+                        return differ
+                    level = [child for i in differ for child in (2 * i, 2 * i + 1)]
+                return []
+      roles: { client: [3, 8], context: [4, 4], strategy: [10, 23], same: [18, 19], replica: [5, 8], pick: [4, 4], descend: [15, 22], swap: [5, 8] }
+    again:
+      file: members.py
+      source: |
+        # members.py: the list of nodes spreads in the same way
+        async def gossip_members(self) -> None:
+            chosen = random.sample(self.peers, k=min(3, len(self.peers)))
+            async with asyncio.TaskGroup() as tasks:
+                for peer in chosen:
+                    tasks.create_task(peer.merge_members(self.members.snapshot()))
+    cost:
+      before: { text: "2 TB to every replica, every hour", value: 0.95 }
+      after: { text: "a few hashes when nothing differs · rows only where it does", value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Use a library
+      note: "Do not use the built-in `hash()` for the tree. For strings and bytes it is salted with a random value in each process, so two nodes with the same rows would never agree. Use `hashlib.sha256` over bytes that you build yourself, with the keys in sorted order."
+      seenIn: "OpenStack Swift. Its object replicator compares one hash per suffix directory, and syncs only the directories that differ."
+
+  typescript:
+    before:
+      file: repair.ts
+      source: |
+        // repair.ts: one job brings all replicas up to date
+        const REPAIR_EVERY_MS = 7 * 24 * 60 * 60 * 1000;
+
+        export class RepairJob {
+          async run(): Promise<void> {
+            for (const replica of this.replicas) {
+              for await (const row of this.source.allRows()) {
+                await replica.putIfNewer(row);
+              }
+            }
+          }
+        }
+      roles: { client: [2, 2], context: [4, 8], replica: [8, 8] }
+      change:
+        - { line: 2, replace: "const REPAIR_EVERY_MS = 60 * 60 * 1000; // a week is too long" }
+    after:
+      file: repair.ts
+      source: |
+        // repair.ts: runs on every node, once a minute
+        export class Node {
+          async round(): Promise<void> {
+            const peer = this.peers[Math.floor(Math.random() * this.peers.length)];
+            for (const r of await this.diff(peer)) {
+              const theirs = await peer.rows(r);
+              await peer.putNewer(this.store.rows(r));
+              this.store.putNewer(theirs); // the higher version wins, on both sides
+            }
+          }
+
+          /**
+           * Walks down the two hash trees, one level per call.
+           * Node 1 is the root, and node i has the children 2i and 2i+1.
+           */
+          private async diff(peer: Peer): Promise<number[]> {
+            let level = [1];
+            while (level.length > 0) {
+              const theirs = await peer.hashes(level);
+              // Equal hashes: skip the branch.
+              const differ = level.filter((i, k) => theirs[k] !== this.tree[i]);
+              if (level[0] >= FIRST_LEAF) return differ;
+              level = differ.flatMap((i) => [2 * i, 2 * i + 1]);
+            }
+            return [];
+          }
+        }
+      roles: { client: [3, 8], context: [4, 4], strategy: [16, 25], same: [20, 21], replica: [5, 8], pick: [4, 4], descend: [17, 23], swap: [5, 8] }
+    again:
+      file: members.ts
+      source: |
+        // members.ts: the list of nodes spreads in the same way
+        async gossipMembers(): Promise<void> {
+          const chosen = sample(this.peers, 3); // three different peers, at random
+          await Promise.allSettled(
+            chosen.map((peer) => peer.mergeMembers(this.members.snapshot())),
+          );
+        }
+    cost:
+      before: { text: "2 TB to every replica, every hour", value: 0.95 }
+      after: { text: "a few hashes when nothing differs · rows only where it does", value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Use a library
+      note: "`JSON.stringify` writes keys in the order in which they were added, apart from integer-like keys. Two equal rows that were built differently give different text and different hashes. Sort the keys first. `Promise.allSettled` fits gossip well, because one unreachable peer does not matter."
+      seenIn: "Hypercore, an append-only log for peer-to-peer apps that checks its data with signed Merkle trees."
+
+  rust:
+    before:
+      file: repair.rs
+      source: |
+        // repair.rs: one job brings all replicas up to date
+        const REPAIR_EVERY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+        impl RepairJob {
+            pub async fn run(&self) -> Result<(), RepairError> {
+                for replica in &self.replicas {
+                    let mut rows = self.source.all_rows();
+                    while let Some(row) = rows.next().await {
+                        replica.put_if_newer(row?).await?;
+                    }
+                }
+                Ok(())
+            }
+        }
+      roles: { client: [2, 2], context: [4, 12], replica: [9, 9] }
+      change:
+        - { line: 2, replace: "const REPAIR_EVERY: Duration = Duration::from_secs(60 * 60); // a week is too long" }
+    after:
+      file: repair.rs
+      source: |
+        // repair.rs: runs on every node, once a minute
+        impl Node {
+            pub async fn round(&mut self) -> Result<(), RepairError> {
+                let peer = &self.peers[rand::random_range(0..self.peers.len())];
+                for r in self.diff(peer).await? {
+                    let theirs = peer.rows(r).await?;
+                    peer.put_newer(self.store.rows(r)).await?;
+                    self.store.put_newer(theirs); // the higher version wins, on both sides
+                }
+                Ok(())
+            }
+
+            /// Walks down the two hash trees, one level per call.
+            /// Node 1 is the root, and node i has the children 2i and 2i + 1.
+            async fn diff(&self, peer: &Peer) -> Result<Vec<usize>, RepairError> {
+                let mut level = vec![1];
+                while !level.is_empty() {
+                    let theirs = peer.hashes(&level).await?;
+                    let at_leaves = level[0] >= FIRST_LEAF;
+                    // Equal hashes: skip the branch.
+                    let differ = level.into_iter().zip(theirs)
+                        .filter(|(i, hash)| *hash != self.tree[*i])
+                        .map(|(i, _)| i);
+                    if at_leaves {
+                        return Ok(differ.collect());
+                    }
+                    level = differ.flat_map(|i| [2 * i, 2 * i + 1]).collect();
+                }
+                Ok(Vec::new())
+            }
+        }
+      roles: { client: [3, 10], context: [4, 4], strategy: [13, 29], same: [20, 23], replica: [5, 8], pick: [4, 4], descend: [16, 27], swap: [5, 8] }
+    again:
+      file: members.rs
+      source: |
+        // members.rs: the list of nodes spreads in the same way
+        pub async fn gossip_members(&self) {
+            let chosen = sample(&self.peers, 3); // three different peers, at random
+            let calls = chosen.iter().map(|peer| peer.merge_members(self.members.snapshot()));
+            futures::future::join_all(calls).await; // an unreachable peer does not matter
+        }
+    cost:
+      before: { text: "2 TB to every replica, every hour", value: 0.95 }
+      after: { text: "a few hashes when nothing differs · rows only where it does", value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Use a library
+      note: "Do not send values from `DefaultHasher` to another node. The docs say that its algorithm is not specified and may change between releases, so two nodes built with different compilers could disagree about equal rows. Use a named hash such as SHA-256."
+      seenIn: "The `chitchat` crate, which keeps cluster membership with gossip. Each node sends a digest of versions, and gets back only what it is missing."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Once a minute, a node picks one of its peers at random. No machine plans who talks to whom, so there is no planner that can fail.
+    nodes: [client, context]
+    edges: [client>context]
+    role: pick
+  - text: The two compare the root hashes of their trees. If the roots are equal, all the rows are equal, and the round is over after one small message.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: descend
+  - text: If the roots differ, they compare the two hashes below. An equal hash clears its whole branch. They follow only the branches that differ, down to small ranges of rows.
+    nodes: [strategy, same]
+    edges: [strategy>same]
+    role: descend
+  - text: They swap the rows of those ranges, and each side keeps the higher version of every row. Later rounds with other peers carry the fix further.
+    nodes: [strategy, replica]
+    edges: [strategy>replica]
+    role: swap
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: In a gossip protocol every node tells a few random peers per round. Your cluster grows from 100 to 10,000 nodes. What happens to the time until everybody has heard?
+    options:
+      - text: It grows a little, to roughly twice as many rounds.
+        correct: true
+        why: Right. Everybody who has heard helps to spread it, so the number of informed nodes multiplies in each round. 10,000 is 100 times 100, so it takes about twice as many multiplications.
+      - text: It takes about 100 times as many rounds.
+        why: That would be true for one node that tells all the others by itself.
+      - text: It stays the same, because every node does the same work.
+        why: The work per node and round does stay the same. A larger cluster still needs some more rounds.
+  engineer:
+    question: Two replicas hold a billion rows. The hash tree has 16 ranges at the bottom, and 1,000 rows differ, spread evenly over all keys. What does a repair send?
+    options:
+      - text: Almost all rows, because nearly every range contains a difference.
+        correct: true
+        why: Right. The tree can only point at ranges. With 16 ranges and 1,000 scattered differences, every range is hit. Use more and smaller ranges, or repair more often so that fewer rows differ.
+      - text: About 1,000 rows, because the tree finds exactly the rows that differ.
+        why: It would, if each row had its own hash at the bottom. A range is sent as a whole when one of its rows differs.
+      - text: Only hashes, because the trees repair themselves.
+        why: Hashes show where the copies differ. The rows still have to be sent.
+  deep:
+    question: A replica was offline for three weeks. The other replicas removed a row during that time, and dropped the delete marker after ten days. What does the next repair do?
+    options:
+      - text: It brings the deleted row back to every replica.
+        correct: true
+        why: Right. Nothing is left to say that the row was deleted. The old replica has a row, the others have none, and that looks like a row that they missed. Rebuild such a replica from empty.
+      - text: It deletes the row on the old replica, because the majority does not have it.
+        why: Repair compares versions, and does not vote. A missing row has no version that could win.
+      - text: It reports a conflict.
+        why: One side has a value and the other has nothing. Without a marker, this looks like an ordinary missed write.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Node
+      example: Node.Round, once a minute
+      job: Starts a round by itself. All nodes run the same code.
+    - role: Peer
+      example: one node, chosen at random
+      job: Answers with its hashes and rows, and takes over newer rows.
+    - role: Hash tree
+      example: Node.tree, a Merkle tree over ranges of rows
+      job: Shows in a few steps which ranges differ.
+    - role: Version
+      example: the version stored with every row, and with every delete marker
+      job: Decides which copy of a row is kept, in the same way on every node.
+  useWhen:
+    - Several replicas accept writes, or can miss some, and must agree in the end.
+    - Many nodes need the same slowly changing information, such as who is in the cluster.
+    - No single machine may be required for repairs to happen.
+  avoidWhen:
+    - One leader sends an ordered log. A replica then asks for everything after its last position, which is simpler and exact.
+    - Everybody has to know before the next step. Gossip never tells you when the last node has heard.
+    - The cluster has five nodes. Telling all of them directly is simpler and as fast.
+  tradeoffs:
+    - Gossip sends the same news to a node many times. That repetition is why lost messages and crashed nodes do not matter.
+    - Small ranges send fewer rows and need more hashes to store and keep up to date.
+    - Building a tree reads all the data. Frequent repairs cost disk reads even when nothing differs, unless the tree is updated with every write.
+  lookalikes:
+    - name: Read repair
+      how: Fixes a row when somebody reads it and the replicas disagree. Rows that nobody reads stay wrong.
+    - name: Hinted handoff
+      how: A neighbour keeps the writes that a down node missed, and delivers them later. If the hint is lost too, only anti-entropy finds the gap.
+    - name: Log shipping
+      how: A leader numbers all changes and followers catch up from a position. Nothing has to be compared.
+    - name: Broadcast
+      how: One sender tells everybody. It is fast in a small cluster, and it depends on that one sender.
+---
+
+## [concept] Anti-entropy, read repair and gossip
+
+**Tell a few random peers in each round, and news reaches everybody in a number of rounds that grows with the logarithm of the cluster, with nobody in charge. Comparing hash trees then finds the few rows that differ without sending all the data.**
+
+Copies of data drift apart. A node restarts and misses some writes, or a message gets lost. <Term id="anti-entropy">Anti-entropy</Term> is background work that compares copies and fixes the differences. <Term id="gossip-protocol">Gossip</Term> is a way to spread something by random conversations. They fit together well.
+
+<Depth level={2}>
+Leaderless stores use three layers. <Term id="hinted-handoff">Hinted handoff</Term> keeps writes for a node that is down for a moment. <Term id="read-repair">Read repair</Term> fixes a row when a read finds a stale copy. Both are quick, and both miss things. Anti-entropy walks over all the data and catches the rest. Cassandra's docs call the first two best-effort, and rely on repair to guarantee that replicas agree in the end.
+</Depth>
+
+<Depth level={3}>
+The names come from a 1987 paper by Demers and others at Xerox, about keeping hundreds of copies of a name database in step. They compared three ways to spread an update. Mail it to everybody directly, which is fast and can miss some. Compare whole databases with a random partner, which misses nothing and is expensive. Or spread it as a rumour that people stop telling once it is old. They combined them, and systems still do.
+</Depth>
+
+## [problem] One job copies everything on Sunday
+
+An order store has replicas in several data centres. They drift a little. So every Sunday, a job reads all rows of the main copy and sends them to each replica, which keeps a row if it is newer than its own.
+
+Read it once. It is easy to see that it works, and it does.
+
+<Depth level={2}>
+The job takes no interest in what is already right. If one row in a million is stale, it sends a million rows to fix it. Once a week, at night, nobody minds.
+</Depth>
+
+<Depth level={3}>
+There is a quieter fault. The job copies from the main copy to the others. A write that reached only a replica never gets back to the main copy. Repair has to work in both directions, with a version on each row to decide which one is kept.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** support sees old order data for up to a week, until the Sunday repair. Repair every hour.
+
+The change is one number, the marked line. The store holds 2 TB. Sending that to one replica within an hour needs about 4.4 Gbit/s, all day long, for each replica. Almost every row that arrives is one that the replica already had.
+
+<Depth level={2}>
+The job also has a single place where it runs. If that machine is down, no replica is repaired. If one replica is slow, the ones after it in the loop wait. Adding a replica makes the whole run longer.
+</Depth>
+
+<Depth level={3}>
+The amount of <Term id="replica-divergence">divergence</Term> depends on how many writes were missed since the last repair. The cost of the job depends on how much data there is. A good repair costs something like the first number. That takes a way to ask "are these million rows the same?" with one short message.
+</Depth>
+
+## [morph] Ask a random peer, compare hashes
+
+Drag the slider. The job disappears. Every node now runs the same small loop, and two hash trees stand between it and the rows.
+
+A <Term id="merkle-tree">Merkle tree</Term> has a hash for each small range of rows at the bottom. Every node above holds a hash of the two hashes below it. The root therefore covers all rows. Two copies with the same root have the same data.
+
+<Depth level={2}>
+If one row differs, its range hash differs, and so does every hash on the way up. All other branches are equal, and the walk skips them. With 4,096 ranges there are 12 levels below the root, so one stale row is found with 25 hashes. The size of the ranges matters as well. If the differences are scattered over most ranges, the tree saves nothing, because each of those ranges is sent as a whole.
+</Depth>
+
+<Depth level={3}>
+Random partners do more than avoid a planner. After a node has been fixed, it can fix others, so repairs spread like gossip. Each node talks to one peer a minute, however large the cluster is. In a store that splits its data, a node only repairs with the nodes that hold the same range. Dynamo keeps one tree per key range for this reason, because two nodes share only some of their ranges.
+</Depth>
+
+## [walk] Follow one round
+
+A node wakes up and picks a peer that missed a few orders during a restart. Use the numbered buttons.
+
+<Depth level={2}>
+Both sides must split the rows in the same way and hash the same bytes. The usual bug is a hash over something that is equal in meaning and different in bytes, such as fields in another order. Then every range differs in every round, and the repair turns back into a full copy without telling anyone. Watch how many rows each round sends.
+</Depth>
+
+<Depth level={3}>
+The walk reads a tree that must match the data. Some systems build it for each repair, which reads every row from disk. Others update the path from the changed range to the root on every write, which costs a little all the time. Writes also go on during a round. A row that has just arrived on one side looks like a difference, gets swapped for nothing, and does no harm, because the higher version wins.
+</Depth>
+
+## [again] The same idea, for the list of nodes
+
+A new node joins, and everybody has to learn about it. A central list would be one more thing that can fail. So each node sends its list to three random peers every so often, and each peer merges it with its own.
+
+<Depth level={2}>
+There is no tree here, because the list is short. The entries carry versions, so an old list cannot overwrite a newer entry. Cassandra spreads its membership this way. Each node starts a round every second, and picks a random peer to swap state with.
+</Depth>
+
+<Depth level={3}>
+For the simplest form, in which every informed node tells one random other node per round, the expected number of rounds for n nodes is close to log₂ n + ln n. The first part is the doubling at the start. The second part is the end, when most calls reach somebody who already knows. Asking works better there than telling. A node that has not heard yet asks a random peer, and almost everybody can answer. So many systems do both in one exchange.
+</Depth>
+
+## [play] Spread the news, then find the gaps
+
+First, let one machine's news travel through three sizes of cluster, and try to stop it. Then make a replica miss some orders, and see how much each tree has to send to repair it.
+
+## [lens] The same bytes on both sides
+
+The code is short in all four languages. The trap is the hash, because each language has a convenient one that gives different answers for equal data.
+
+Switch the language at the top of the page. The code and the note follow.
+
+<Depth level={2}>
+Take the hash from a named algorithm, and put a version number on the format of the hashed bytes. If a deploy changes that format, old and new nodes disagree about everything while the deploy runs. With a format number, they can see that and skip the comparison.
+</Depth>
+
+<Depth level={3}>
+Deletes need care. A row that is simply removed looks like a row that was missed, and a repair brings it back. So a delete writes a <Term id="ds-delete-marker">marker</Term> with a version, and the marker spreads like any other write. It cannot be kept for ever. Cassandra drops markers after a grace period, ten days by default, and its docs tell you to repair every node more often than that. A replica that was away for longer should be rebuilt from empty.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-anti-entropy-and-gossip" />
+
+### Who fixes what
+
+| | Runs when | Fixes | Misses |
+|---|---|---|---|
+| Hinted handoff | A node was down for a short time | Writes that a neighbour kept for it | Everything, if the hints expire or the neighbour is lost |
+| Read repair | Somebody reads a row | That row, on the replicas that were asked | Rows that nobody reads |
+| Anti-entropy | In the background | Any row that differs | Rows whose delete marker is already gone |
