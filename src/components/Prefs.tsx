@@ -44,3 +44,5 @@ export function readProgress(id: string): Progress {
 export function writeProgress(id: string, p: Progress) {
   write("mn:progress:" + id, JSON.stringify(p));
 }
+/** The home page offers the last lesson again. */
+export const rememberLesson = (id: string, title: string) => write("mn:last", JSON.stringify({ id, title }));

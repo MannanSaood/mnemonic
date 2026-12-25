@@ -6,7 +6,7 @@ import { animate } from "motion";
 import { Diagram, edgeId, type ChangeMode } from "./Diagram";
 import { CodePanel } from "./CodePanel";
 import { Inline } from "./Inline";
-import { usePrefs, readProgress, writeProgress } from "./Prefs";
+import { usePrefs, readProgress, rememberLesson, writeProgress } from "./Prefs";
 import { Playground } from "@/playgrounds/Playground";
 import { DEPTH_LABEL, LANG_LABEL, STEP_KEYS, STEP_LABEL, depthName, depthNumber, pick, type Lang, type PreparedCode, type PreparedLang, type Range, type StepKey, type TopicMeta } from "@/lib/types";
 
@@ -80,7 +80,7 @@ export function Lesson({ id, meta, code, steps }: { id: string; meta: TopicMeta;
     setHover(null);
     setSeen((s) => {
       const next = s.includes(i) ? s : [...s, i];
-      writeProgress(id, { ...readProgress(id), seen: next });
+      writeProgress(id, { ...readProgress(id), seen: next }); rememberLesson(id, meta.title);
       return next;
     });
     const v = VISUALS[STEP_KEYS[i]];

@@ -32,7 +32,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <div className="wrap">
               <Link href="/" className="brand">Mnemonic<span>.</span></Link>
               <nav className="head-links" aria-label="Site">
-                <Link href="/">Tracks</Link>
+                <Link href="/#topics">Topics</Link>
                 <Link href="/roadmaps/">Roadmaps</Link>
                 <Link href="/glossary/">Glossary</Link>
               </nav>
