@@ -1,0 +1,504 @@
+---
+title: "B-trees in the real world"
+track: databases
+group: Indexes
+order: 11
+summary: "An index page gets its space back when a new key lands in it, or when it is empty. With rising keys, no new key ever returns to an old page, so a few rows left behind keep it for good. Delete whole ranges, and rebuild when an index has grown thin."
+intent: "Tell why an index is much larger than its rows, and choose keys, purges and rebuilds that keep its pages full."
+changeRequest: "Keep failed deliveries for a year. Delete the others after a week, as before."
+languages: [go, python, typescript, rust]
+glossary: [page-split, fillfactor, leaf-density, table-bloat, vacuum, concurrent-reindex, index-latch, latch-crabbing]
+
+prerequisites: [databases/b-tree-lookup-and-splits, databases/buffer-pool]
+skills: [indexing, concurrency]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-b-tree-practicalities
+  scenarios:
+    - try: "Predict, then press Run 8 weeks twice."
+      notice: "Both indexes hold the same 300 rows. The rising one uses 194 pages at 15%, the random one 70 pages at 43%."
+    - try: "Choose Move them out and run one more week."
+      notice: "The rising index drops to 14 pages, because all the old ones are empty. The random one still needs 60. The file keeps its size until you rebuild."
+    - try: "Reset, run 16 weeks, rebuild at 100% and run a week. Then do the same with 70%."
+      notice: "The full pages of the random index split 32 times in one week, the looser ones 10 times. The rising index does not care."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: purge job, sub: every night }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: purge job, sub: every night }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: deliveries_pkey, sub: "old pages stay, almost empty" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: old ids, sub: all deleted }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: empty leaf, sub: free for reuse }
+    - id: kept
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "leaf 17", sub: "4 failed rows, room for 400" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: failed table, sub: full pages }
+    - id: edge
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "right edge", sub: "all new ids go here" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: right edge, sub: takes new ids }
+  edges:
+    - { from: client, to: context, label: delete }
+    - { from: context, to: kept, label: move }
+    - { from: context, to: strategy, label: frees }
+    - { from: strategy, to: edge }
+
+code:
+  go:
+    before:
+      file: purge.go
+      source: |
+        // purge.go: runs every night
+        const purge = `
+        DELETE FROM deliveries
+        WHERE created_at < now() - interval '7 days'`
+
+        func (s *Store) Purge(ctx context.Context) (int64, error) {
+            tag, err := s.db.Exec(ctx, purge)
+            return tag.RowsAffected(), err
+        }
+      roles: { context: [3, 4], kept: [3, 4], edge: [4, 4], client: [6, 9] }
+      change:
+        - { line: 4, replace: "WHERE created_at < now() - interval '7 days' AND status <> 'failed'`" }
+    after:
+      file: purge.go
+      source: |
+        // purge.go: runs every night. Failed rows move out, so every old id can go.
+        const purge = `
+        WITH old AS (
+            DELETE FROM deliveries
+            WHERE created_at < now() - interval '7 days'
+            RETURNING id, endpoint_id, payload, status, created_at
+        )
+        INSERT INTO failed_deliveries (id, endpoint_id, payload, status, created_at)
+        SELECT id, endpoint_id, payload, status, created_at FROM old WHERE status = 'failed'`
+
+        // Purge returns how many failed deliveries it moved.
+        func (s *Store) Purge(ctx context.Context) (int64, error) {
+            tag, err := s.db.Exec(ctx, purge)
+            return tag.RowsAffected(), err
+        }
+      roles: { context: [3, 6], range: [3, 5], strategy: [5, 5], free: [5, 5], edge: [5, 5], append: [5, 5], move: [6, 9], kept: [8, 9], client: [12, 15] }
+    again:
+      file: shrink.go
+      source: |
+        // shrink.go: run once, after the first purge that moved the old failures out
+        func (s *Store) Shrink(ctx context.Context) error {
+            // not inside a transaction: this command commits several times on its own
+            _, err := s.db.Exec(ctx, `REINDEX INDEX CONCURRENTLY deliveries_pkey`)
+            return err
+        }
+    cost:
+      before: { text: "about 80 GB of index for 0.8 GB of entries", value: 0.95 }
+      after: { text: "one week of ids, pages about 90% full", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "One statement"
+      note: "`pgxpool.Pool.Exec` outside `BeginTx` runs a single statement as its own transaction, which is what `REINDEX ... CONCURRENTLY` needs. The count of a `WITH ... INSERT` is the number of inserted rows. If you want the deleted ones too, select `count(*)` from the CTE."
+      seenIn: "`pgxpool.Pool.Exec`, `pgconn.CommandTag.RowsAffected`, `pgstatindex('deliveries_pkey')` in a health check."
+
+  python:
+    before:
+      file: purge.py
+      source: |
+        # purge.py: runs every night
+        import psycopg
+
+        PURGE = """
+        DELETE FROM deliveries
+        WHERE created_at < now() - interval '7 days'
+        """
+
+
+        def purge(conn: psycopg.Connection) -> int:
+            with conn.transaction():
+                return conn.execute(PURGE).rowcount
+      roles: { context: [5, 6], kept: [5, 6], edge: [6, 6], client: [10, 12] }
+      change:
+        - { line: 6, replace: "WHERE created_at < now() - interval '7 days' AND status <> 'failed'" }
+    after:
+      file: purge.py
+      source: |
+        # purge.py: runs every night. Failed rows move out, so every old id can go.
+        import psycopg
+
+        PURGE = """
+        WITH old AS (
+            DELETE FROM deliveries
+            WHERE created_at < now() - interval '7 days'
+            RETURNING id, endpoint_id, payload, status, created_at
+        )
+        INSERT INTO failed_deliveries (id, endpoint_id, payload, status, created_at)
+        SELECT id, endpoint_id, payload, status, created_at FROM old WHERE status = 'failed'
+        """
+
+
+        def purge(conn: psycopg.Connection) -> int:
+            """Returns how many failed deliveries it moved."""
+            with conn.transaction():
+                return conn.execute(PURGE).rowcount
+      roles: { context: [5, 8], range: [5, 7], strategy: [7, 7], free: [7, 7], edge: [7, 7], append: [7, 7], move: [8, 11], kept: [10, 11], client: [15, 18] }
+    again:
+      file: shrink.py
+      source: |
+        # shrink.py: run once, after the first purge that moved the old failures out
+        import psycopg
+
+
+        def shrink(dsn: str) -> None:
+            # autocommit: this command commits several times on its own and refuses a transaction
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("REINDEX INDEX CONCURRENTLY deliveries_pkey")
+    cost:
+      before: { text: "about 80 GB of index for 0.8 GB of entries", value: 0.95 }
+      after: { text: "one week of ids, pages about 90% full", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "One statement"
+      note: "psycopg starts a transaction with your first `execute`, unless the connection is in autocommit mode. That is right for the purge and wrong for `REINDEX ... CONCURRENTLY`, which refuses to run inside a transaction. Open a separate connection with `autocommit=True` for it."
+      seenIn: "`Connection.transaction()`, `Cursor.rowcount`, `psycopg.connect(..., autocommit=True)`."
+
+  typescript:
+    before:
+      file: purge.ts
+      source: |
+        // purge.ts: runs every night
+        import type { Pool } from "pg";
+
+        const PURGE = `
+        DELETE FROM deliveries
+        WHERE created_at < now() - interval '7 days'`;
+
+        export async function purge(db: Pool): Promise<number> {
+          const { rowCount } = await db.query(PURGE);
+          return rowCount ?? 0;
+        }
+      roles: { context: [5, 6], kept: [5, 6], edge: [6, 6], client: [8, 11] }
+      change:
+        - { line: 6, replace: "WHERE created_at < now() - interval '7 days' AND status <> 'failed'`;" }
+    after:
+      file: purge.ts
+      source: |
+        // purge.ts: runs every night. Failed rows move out, so every old id can go.
+        import type { Pool } from "pg";
+
+        const PURGE = `
+        WITH old AS (
+          DELETE FROM deliveries
+          WHERE created_at < now() - interval '7 days'
+          RETURNING id, endpoint_id, payload, status, created_at
+        )
+        INSERT INTO failed_deliveries (id, endpoint_id, payload, status, created_at)
+        SELECT id, endpoint_id, payload, status, created_at FROM old WHERE status = 'failed'`;
+
+        /** Returns how many failed deliveries it moved. */
+        export async function purge(db: Pool): Promise<number> {
+          const { rowCount } = await db.query(PURGE);
+          return rowCount ?? 0;
+        }
+      roles: { context: [5, 8], range: [5, 7], strategy: [7, 7], free: [7, 7], edge: [7, 7], append: [7, 7], move: [8, 11], kept: [10, 11], client: [14, 17] }
+    again:
+      file: shrink.ts
+      source: |
+        // shrink.ts: run once, after the first purge that moved the old failures out
+        import type { Pool } from "pg";
+
+        export async function shrink(db: Pool): Promise<void> {
+          // not inside BEGIN: this command commits several times on its own
+          await db.query("REINDEX INDEX CONCURRENTLY deliveries_pkey");
+        }
+    cost:
+      before: { text: "about 80 GB of index for 0.8 GB of entries", value: 0.95 }
+      after: { text: "one week of ids, pages about 90% full", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "One statement"
+      note: "`pool.query` runs a single statement outside a transaction, so both functions work as they are. Migration tools often wrap each file in `BEGIN` and `COMMIT`. Look up how yours turns that off before you put a `REINDEX ... CONCURRENTLY` in a migration."
+      seenIn: "`pool.query`, `QueryResult.rowCount`, the no-transaction option of your migration tool."
+
+  rust:
+    before:
+      file: purge.rs
+      source: |
+        // purge.rs: runs every night
+        use sqlx::PgPool;
+
+        const PURGE: &str = "
+        DELETE FROM deliveries
+        WHERE created_at < now() - interval '7 days'";
+
+        pub async fn purge(db: &PgPool) -> sqlx::Result<u64> {
+            Ok(sqlx::query(PURGE).execute(db).await?.rows_affected())
+        }
+      roles: { context: [5, 6], kept: [5, 6], edge: [6, 6], client: [8, 10] }
+      change:
+        - { line: 6, replace: "WHERE created_at < now() - interval '7 days' AND status <> 'failed'\";" }
+    after:
+      file: purge.rs
+      source: |
+        // purge.rs: runs every night. Failed rows move out, so every old id can go.
+        use sqlx::PgPool;
+
+        const PURGE: &str = "
+        WITH old AS (
+            DELETE FROM deliveries
+            WHERE created_at < now() - interval '7 days'
+            RETURNING id, endpoint_id, payload, status, created_at
+        )
+        INSERT INTO failed_deliveries (id, endpoint_id, payload, status, created_at)
+        SELECT id, endpoint_id, payload, status, created_at FROM old WHERE status = 'failed'";
+
+        /// Returns how many failed deliveries it moved.
+        pub async fn purge(db: &PgPool) -> sqlx::Result<u64> {
+            Ok(sqlx::query(PURGE).execute(db).await?.rows_affected())
+        }
+      roles: { context: [5, 8], range: [5, 7], strategy: [7, 7], free: [7, 7], edge: [7, 7], append: [7, 7], move: [8, 11], kept: [10, 11], client: [14, 16] }
+    again:
+      file: shrink.rs
+      source: |
+        // shrink.rs: run once, after the first purge that moved the old failures out
+        use sqlx::PgPool;
+
+        pub async fn shrink(db: &PgPool) -> sqlx::Result<()> {
+            // on the pool, not in a transaction: this command commits several times on its own
+            sqlx::query("REINDEX INDEX CONCURRENTLY deliveries_pkey").execute(db).await?;
+            Ok(())
+        }
+    cost:
+      before: { text: "about 80 GB of index for 0.8 GB of entries", value: 0.95 }
+      after: { text: "one week of ids, pages about 90% full", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "One statement"
+      note: "`execute(db)` on the pool runs the statement outside a transaction. With `execute(&mut *tx)` the rebuild would be refused. In a sqlx migration file, the first line `-- no-transaction` does the same for you."
+      seenIn: "`PgQueryResult::rows_affected`, `Pool::begin`, `-- no-transaction` in sqlx migrations."
+
+walk:
+  - text: "The purge deletes every delivery older than a week, whatever its status. The old ids are neighbours in the index, so the deletes hit one run of pages at the left."
+    nodes: [client, context]
+    edges: [client>context]
+    role: range
+  - text: "The failed rows go into their own table in the same statement. There they are appended one after another, so the index of that table has full pages too."
+    nodes: [context, kept]
+    edges: [context>kept]
+    role: move
+  - text: "The old pages now hold only dead entries. VACUUM removes those, finds the pages empty, and takes them out of the tree. They stay in the file as free pages."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: free
+  - text: "New ids fill the last page. When the index needs one more page, it takes a free one. The file stops growing at about one week of deliveries and a day of slack."
+    nodes: [strategy, edge]
+    edges: [strategy>edge]
+    role: append
+
+checks:
+  overview:
+    question: "A nightly job deletes 99 of every 100 old rows, spread evenly. Ids rise. What happens to the primary key index?"
+    options:
+      - text: "It keeps nearly all its pages, each with a few entries"
+        correct: true
+        why: "Right. A page can be reused only when it is completely empty, and new ids never land between the old ones."
+      - text: "It shrinks to about one percent of its size"
+        why: "The deleted entries go away, and the pages stay. The database does not move entries together from neighbouring pages."
+      - text: "It splits pages more often than before"
+        why: "Splits come from inserts into full pages. The inserts still go to the right edge, and the old pages have plenty of room."
+  engineer:
+    question: "You rebuild an index on random keys with fillfactor 100. It is smaller than ever, and inserts get slower for some days. Why?"
+    options:
+      - text: "Every page is full, so nearly each insert splits one until the pages have room again"
+        correct: true
+        why: "Right. Random keys settle at roughly 70% full. A rebuild at 100 takes that room away, and the inserts pay to make it again."
+      - text: "The rebuild leaves the entries out of order"
+        why: "A rebuild sorts all entries. The order is better than before. The missing free space is what costs."
+      - text: "A smaller index has more levels to descend"
+        why: "Fewer pages can only mean the same height or less. The extra work is in the splits."
+  deep:
+    question: "Many sessions insert rising ids at once. The data fits in memory, and they still wait for each other. For what?"
+    options:
+      - text: "For the latch on the rightmost leaf, which each insert needs alone for a moment"
+        correct: true
+        why: "Right. All inserts want the same page, and only one can change it at a time. Random keys spread this over many pages."
+      - text: "For row locks on the newest row"
+        why: "Different new rows do not share a row lock. The conflict is over the page in memory and lasts microseconds."
+      - text: "For the disk, because each insert reads its page first"
+        why: "The rightmost page is in memory all the time. This is the one page that is never read from disk."
+
+reference:
+  roles:
+    - role: Purge job
+      example: "the nightly DELETE"
+      job: "Decides which pages can empty out. Whole ranges free pages, scattered deletes only thin them."
+    - role: Leaf page
+      example: "8 KB, some 400 bigint entries"
+      job: "Belongs to one range of keys. Its free space is of use only to a key from that range."
+    - role: VACUUM
+      example: autovacuum
+      job: "Removes dead entries and puts empty pages back into circulation. It does not merge half-empty ones."
+    - role: Rebuild
+      example: "REINDEX INDEX CONCURRENTLY"
+      job: "Writes a new, packed index and swaps it in. The only way to shrink the file."
+  useWhen:
+    - "An index is many times larger than its number of rows explains, or `avg_leaf_density` is far below 50."
+    - "You design retention: what is deleted when, and which rows stay behind."
+    - "You are about to choose a fillfactor or schedule rebuilds, and want to know if it will help."
+  avoidWhen:
+    - "The index is at 60 to 70% and its keys arrive in random order. That is its normal state, and a rebuild will not last."
+    - "The table is small. A thin index of a few megabytes costs nothing you could measure."
+    - "Old data goes in fixed periods. Then partition the table by time and drop a partition, which takes its indexes along."
+  tradeoffs:
+    - "Moving kept rows out gives them a second table that some queries now have to know about."
+    - "Rising keys keep the pages full and send every insert to one page. Random keys spread the inserts and use more pages."
+    - "A low fillfactor delays splits for keys that land in the middle. For rising keys it only wastes space."
+    - "A concurrent rebuild leaves traffic alone and needs room for a second copy of the index while it runs."
+  lookalikes:
+    - name: "Table bloat"
+      how: "Dead space in the table itself. A new row can go to any page with room, so the table recovers after VACUUM. An index entry has one place."
+    - name: "Unused index"
+      how: "An index that no query reads. It may be perfectly packed. Drop it rather than rebuild it."
+    - name: "LSM compaction"
+      how: "An LSM tree rewrites its files all the time, so space comes back without a rebuild. You pay for it with steady background writes."
+---
+
+## [concept] B-trees in the real world
+
+**Each page of an index is responsible for one range of keys. The free space on a page helps only a new key from that range. If no such key ever comes, the page stays as it is until its last entry is gone.**
+
+[B+-trees: lookup and splits](/databases/b-tree-lookup-and-splits/) showed where inserts land: rising keys fill the last page and move on, random keys split pages all over the tree. This lesson looks at the same index a year later, after millions of deletes. Now the order of the keys decides something else as well, namely whether the space of deleted rows is ever used again.
+
+<Depth level={2}>
+Two kinds of keys behave in opposite ways. Random keys never pack a page well, because a <Term id="page-split">split</Term> leaves two half-full pages, and they return to every page and fill the holes that deletes leave. Rising keys pack pages well and never come back. So the good key for inserts is the one that depends on a good purge.
+</Depth>
+
+<Depth level={3}>
+The measure for this is <Term id="leaf-density">leaf density</Term>, the share of leaf page space that holds entries. The PostgreSQL extension `pgstattuple` reports it as `avg_leaf_density` through the function `pgstatindex`. A fresh index is at about 90, the default <Term id="fillfactor">fillfactor</Term>. An index on random keys sits near 70. A value of 5 or 10 on a large index means that most of the file is air.
+</Depth>
+
+## [problem] A table that forgets after a week
+
+A webhook service writes one row per delivery, ten million a day. Nobody needs a successful delivery after a week, so a job deletes everything older each night. The ids come from a sequence and rise with time.
+
+This works well for years. Each night the job deletes one full day at the old end of the index. The pages of that day become empty and are used again for new ids. The index stays at the size of about a week.
+
+<Depth level={2}>
+Nobody planned this, and it is worth seeing why it works. The rows that go are neighbours in time, and the ids follow time, so they are neighbours in the index too. Whole pages empty out. <Term id="vacuum">VACUUM</Term> finds them and marks them as free.
+</Depth>
+
+<Depth level={3}>
+How large is a week? A bigint entry takes about 20 bytes, so a page at 90% holds about 366. Ten million deliveries need about 27,000 leaf pages, 224 MB per day. The rightmost page of the tree is never given back, and a freed page can be reused only when no running query could still be on its way to it. In a busy system both are details.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** keep failed deliveries for a year, delete the others after a week, as before.
+
+It takes one more condition in the DELETE. About one delivery in 100 fails, so the table should grow by one percent of the traffic. The table does. The index on the ids grows by almost its full daily size, every day.
+
+Each old page held 366 entries. About four of them are failures, and they stay. The page is not empty, so it cannot be reused, and no new id will ever fall between two old ones.
+
+<Depth level={2}>
+Do the sum for a year. The kept rows, 36.5 million, would fit into about 0.8 GB of index. If failures are spread evenly, only one old page in 40 happens to have none, so nearly all pages of the year remain: about 80 GB. A lookup by id does not notice, since the tree is hardly taller. The others pay. Reading 100 failed deliveries in a row takes 27 pages in place of one. The backup copies the pages, and VACUUM reads the whole index each time it cleans up.
+</Depth>
+
+<Depth level={3}>
+The table itself recovers, and this is the difference to remember. A new row may go to any table page with room, and PostgreSQL keeps a map of free space for that. An index entry has exactly one place. The index on `created_at` thins out in the same way, because it has the same order. An index on `endpoint_id` does better: new deliveries for old endpoints land among the survivors and use some of the room. The PostgreSQL manual describes the bad pattern as deleting most, but not all, keys in each range.
+</Depth>
+
+## [morph] Move what you keep, delete the rest whole
+
+Drag the slider. The survivors leave the old pages, the pages become empty, and the right edge gets them back.
+
+The new statement deletes every old row again, as in the beginning. In the same step it writes the failed ones to a table of their own. That table grows by appending, so its pages are full, and after a year it can drop its oldest rows as a whole range as well.
+
+<Depth level={2}>
+It is one statement, so a row cannot be lost or doubled between the two tables. The first run is large, because it also moves the failures that piled up. Do that one in batches by day. Every query that shows failures has to read the new table from then on, so deploy that part first. If the periods are fixed, partitioning by day does the same without any DELETE: drop the partition, and its index files are gone.
+</Depth>
+
+<Depth level={3}>
+Why does the database not simply merge two thin neighbours? It would have to move entries between pages while others are reading along the chain, and change the parent at the same moment. PostgreSQL's nbtree avoids that. It deletes a page only when it is empty, in two steps, and hands its key range to the right neighbour. InnoDB does merge: it tries when a page falls below a threshold, 50% by default, and the two then fit on one page. There the same purge leaves a much smaller mess.
+</Depth>
+
+## [walk] Follow one night of purging
+
+Delete the range, move the failures, free the pages, use them again. Use the numbered buttons.
+
+<Depth level={2}>
+Nothing is freed at the moment of the DELETE. The rows are only marked as dead, and a long transaction that can still see them holds the cleanup back. If old pages do not come back, look for old transactions first and at your autovacuum settings second.
+</Depth>
+
+<Depth level={3}>
+All this happens while others read and write the same pages. A page in memory is protected by a <Term id="index-latch">latch</Term>, a lock held for microseconds. The classic way down a tree is <Term id="latch-crabbing">latch crabbing</Term>: take the latch of the child, and only then let go of the parent. PostgreSQL needs less, because every page has a link to its right neighbour. A search holds one latch at a time, and if a page was split under it, it follows the link. LMDB goes another way. It copies the changed pages from the leaf up to the root and then switches to the new root, so readers need no latches at all.
+</Depth>
+
+## [again] The file is still 80 GB
+
+After the first new purge the old pages are free, and new ids will use them. The file does not get smaller, because free pages in the middle stay where they are. To return the space, build the index once more. <Term id="concurrent-reindex">REINDEX CONCURRENTLY</Term> writes a packed copy next to the old one, lets traffic go on, and swaps them.
+
+<Depth level={2}>
+Do it after the purge is fixed, and once. A rebuild under the old purge is a treadmill: in the playground, eight weeks take the index from 30 pages back to more than 110. Leave the fillfactor alone here. For keys that arrive in random order, set it to 70 or 80 before a rebuild. At 100 nearly every insert would split a page in the days after.
+</Depth>
+
+<Depth level={3}>
+Plain `REINDEX` blocks writes to the table, and nearly all queries too, because the planner wants a lock on every index of a table. The concurrent form lets both continue. It reads the table twice, and it waits for older transactions, so it can take long. If it fails, it leaves an invalid index behind, with a suffix such as `_ccnew`. Drop that one and start again. Since version 19 there is also `REPACK (CONCURRENTLY)`, which rewrites a whole table and its indexes without blocking reads and writes.
+</Depth>
+
+## [play] Run half a year of purges
+
+Two indexes hold the same rows. One has rising keys, the other random ones. Each week adds 120 rows and purges the older ones. The boxes are the leaf pages, filled as far as they have entries.
+
+Leave the failed rows in place first and watch the left index. Then move them out. Last, rebuild both and see how long it holds.
+
+## [lens] One statement, and one that wants no transaction
+
+The purge is plain SQL and looks the same everywhere. The rebuild is where the drivers differ. `REINDEX ... CONCURRENTLY` runs several transactions of its own, so it must not start inside one of yours, and some drivers and most migration tools open one without asking.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Put the leaf density of your largest indexes on a dashboard, once a day. `pgstatindex` reads the whole index, so do not call it on every page load. A slow fall from 90 to 70 is ordinary. A line that goes on falling is a purge or a queue table that leaves survivors behind.
+</Depth>
+
+<Depth level={3}>
+The opposite problem also has a name in most systems. With rising keys, all inserts want the latch of the rightmost leaf. With very many writers they queue there, although nothing touches the disk. PostgreSQL shows it as sessions that wait on `BufferContent`. Fewer, larger transactions with several rows per INSERT help, and so does a leading column that spreads the writers, such as a tenant id. SQL Server has an index option for it, `OPTIMIZE_FOR_SEQUENTIAL_KEY`.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-b-tree-practicalities" />
+
+### Is this index thin?
+
+The first query needs no extension. It compares the size of each index with its number of rows. For a bigint key, more than about 40 bytes per row deserves a look:
+
+```sql
+SELECT i.indexrelid::regclass AS index,
+       pg_size_pretty(pg_relation_size(i.indexrelid)) AS size,
+       pg_relation_size(i.indexrelid) / greatest(c.reltuples, 1) AS bytes_per_row
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+ORDER BY pg_relation_size(i.indexrelid) DESC LIMIT 20;
+```
+
+Then measure the suspects:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+SELECT leaf_pages, deleted_pages, avg_leaf_density FROM pgstatindex('deliveries_pkey');
+```
+
+Few entries per page and few deleted pages mean scattered survivors. Many deleted pages mean that a purge already freed them, and that only the file is large.
