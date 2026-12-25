@@ -1,0 +1,663 @@
+---
+title: Syscall analysis
+track: performance
+group: Measuring
+order: 16
+summary: A table of system calls shows everything a program asks the kernel for. Its top row is often just the program waiting for work. Divide by requests, and ask of each row which line of code wants it and whether a request waits for it.
+intent: Find the requests to the kernel that nobody knew about, and tell the ones that cost a request time from the ones that only look big.
+changeRequest: The relay gets 50 events a second. Next month it gets 200. It has to keep them in order, on the same host.
+languages: [go, python, typescript, rust]
+glossary: [system-call, syscall-summary, idle-wait, event-tracing, vdso]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [linux/syscall-path, performance/counters-tracing-profiling]
+skills: [os, debugging]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-syscall-analysis
+  scenarios:
+    - try: "Say what the top row means, then press Follow one event."
+      notice: "Of the 20 ms between two events, the relay works for 6.7. The rest of the epoll_wait row is a program with nothing to do."
+    - try: "Press the read row, then Read the secret once."
+      notice: "read is the most frequent call. Five calls per event disappear, and the limit goes from 149 to 150 events a second."
+    - try: "Switch to 200 events a second."
+      notice: "The idle time is gone and the last event is 1.7 s late. fsync now holds a third of the time."
+    - try: "Turn on one change at a time and look for the one that gets over 200."
+      notice: "Only the access log without fsync does it alone. That is one call per event, with no error and nothing unusual in the code."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 116, h: 52, title: Relay, sub: one by one }
+      after:  { x: 12, y: 30, w: 116, h: 52, title: Relay, sub: one by one }
+    - id: context
+      kind: context
+      before: { x: 200, y: 18, w: 270, h: 236, title: Syscall table, sub: "1,000 events" }
+      after:  { x: 12, y: 190, w: 116, h: 56, title: Per event, sub: "6.7 ms of work" }
+    - id: idle
+      kind: concrete
+      before: { x: 220, y: 70, w: 230, h: 44, title: epoll_wait, sub: "17.5 s, the top row" }
+      after:  { x: 396, y: 14, w: 152, h: 46, title: Idle, sub: "13.3 ms, no event" }
+    - id: batch
+      kind: concrete
+      appears: change
+      before: { x: 220, y: 126, w: 230, h: 44, title: prefetch 100, sub: to wait less often }
+      after:  { x: 396, y: 78, w: 152, h: 46, title: Queue read, sub: "4 µs, tiny" }
+    - id: fsync
+      kind: concrete
+      before: { x: 220, y: 182, w: 230, h: 44, title: fsync, sub: "2.2 s, not noticed" }
+      after:  { x: 396, y: 142, w: 152, h: 46, title: fsync, sub: "2.2 ms, waits" }
+    - id: conn
+      kind: concrete
+      appears: after
+      before: { x: 396, y: 206, w: 152, h: 46, title: "" }
+      after:  { x: 396, y: 206, w: 152, h: 46, title: connect, sub: "0.7 ms, waits" }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 194, y: 104, w: 130, h: 56, title: "" }
+      after:  { x: 194, y: 104, w: 130, h: 56, title: Kernel calls, sub: "17 per event" }
+  edges:
+    - { from: client, to: strategy }
+    - { from: strategy, to: idle }
+    - { from: strategy, to: batch }
+    - { from: strategy, to: fsync }
+    - { from: strategy, to: conn }
+    - { from: strategy, to: context }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: relay.go
+      source: |
+        // relay.go: one event at a time, because the receiver needs them in order
+        func (r *Relay) Run(ctx context.Context) error {
+            r.queue.Prefetch(1)
+            for {
+                ev, err := r.queue.Next(ctx)
+                if err != nil {
+                    return err
+                }
+                if err := r.forward(ctx, ev); err != nil {
+                    return err
+                }
+                if err := r.queue.Ack(ev); err != nil {
+                    return err
+                }
+            }
+        }
+
+        func (r *Relay) forward(ctx context.Context, ev Event) error {
+            key, err := os.ReadFile(r.keyFile)
+            if err != nil {
+                return err
+            }
+            // no connection stays open between events
+            client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+            status, err := post(ctx, client, r.target, ev.Body, sign(key, ev.Body))
+            if err != nil {
+                return err
+            }
+            fmt.Fprintf(r.access, "%s %d\n", ev.ID, status)
+            return r.access.Sync()
+        }
+      roles: { client: [2, 16], context: [18, 31], idle: [5, 5], batch: [3, 3], fsync: [30, 30] }
+      change:
+        - { line: 3, replace: "    r.queue.Prefetch(100) // epoll_wait is at the top of the table" }
+    after:
+      file: relay.go
+      source: |
+        // relay.go
+        func New(q Queue, target, keyFile string, access io.Writer) (*Relay, error) {
+            key, err := os.ReadFile(keyFile) // once, at the start
+            if err != nil {
+                return nil, err
+            }
+            client := &http.Client{Timeout: 5 * time.Second} // keeps its connections
+            return &Relay{queue: q, target: target, key: key, client: client, access: access}, nil
+        }
+
+        func (r *Relay) Run(ctx context.Context) error {
+            r.queue.Prefetch(1)
+            for {
+                ev, err := r.queue.Next(ctx)
+                if err != nil {
+                    return err
+                }
+                if err := r.forward(ctx, ev); err != nil {
+                    return err
+                }
+                if err := r.queue.Ack(ev); err != nil { // the record that counts
+                    return err
+                }
+            }
+        }
+
+        func (r *Relay) forward(ctx context.Context, ev Event) error {
+            status, err := post(ctx, r.client, r.target, ev.Body, sign(r.key, ev.Body))
+            if err != nil {
+                return err
+            }
+            // An access log may lose its last lines in a power cut, so no Sync here.
+            _, err = fmt.Fprintf(r.access, "%s %d\n", ev.ID, status)
+            return err
+        }
+      roles: { client: [11, 25], context: [27, 35], strategy: [27, 35], idle: [14, 14], batch: [12, 12], fsync: [32, 34], conn: [7, 7], ask: [28, 28], key: [3, 6] }
+    again:
+      file: relay_test.go
+      source: |
+        // relay_test.go: 20 events must share one connection
+        func TestRelayKeepsItsConnection(t *testing.T) {
+            var opened atomic.Int32
+            srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+            srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+                if s == http.StateNew {
+                    opened.Add(1)
+                }
+            }
+            srv.Start()
+            defer srv.Close()
+
+            relay := newTestRelay(t, srv.URL)
+            for i := range 20 {
+                if err := relay.forward(t.Context(), Event{ID: strconv.Itoa(i)}); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            if n := opened.Load(); n != 1 { // 20 with a client per event
+                t.Fatalf("%d connections for 20 events", n)
+            }
+        }
+    cost:
+      before: { text: "149 events a second · 17 calls each", value: 0.9 }
+      after: { text: "262 events a second · 6 calls each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Look at every thread
+      note: 'A Go program has several threads and any of them may make the call, so trace all of them with `strace -f`. The runtime makes calls of its own: `futex` when threads sleep and wake, `epoll_pwait` when it looks for network events, and `nanosleep`. An idle program is full of them. A response body has to be read to the end and closed, or the next request opens a new connection.'
+      seenIn: '`net/http/httptrace`, whose `GotConnInfo.Reused` tells if a connection was reused. `strace -f -c`. The syscall lines in `go tool trace`.'
+
+  python:
+    before:
+      file: relay.py
+      source: |
+        # relay.py: one event at a time, because the receiver needs them in order
+        def run(self) -> None:
+            self.queue.prefetch(1)
+            for event in self.queue:
+                self.forward(event)
+                self.queue.ack(event)
+
+        def forward(self, event: Event) -> None:
+            key = self.key_file.read_bytes()
+            response = requests.post(  # a new connection every time
+                self.target,
+                data=event.body,
+                headers={"X-Signature": sign(key, event.body)},
+                timeout=5,
+            )
+            self.access.write(f"{event.id} {response.status_code}\n")
+            self.access.flush()
+            os.fsync(self.access.fileno())
+      roles: { client: [2, 6], context: [8, 18], idle: [4, 4], batch: [3, 3], fsync: [17, 18] }
+      change:
+        - { line: 3, replace: "    self.queue.prefetch(100)  # epoll_wait is at the top of the table" }
+    after:
+      file: relay.py
+      source: |
+        # relay.py
+        def __init__(self, queue: Queue, target: str, key_file: Path, access: TextIO) -> None:
+            self.queue = queue
+            self.target = target
+            self.access = access
+            self.key = key_file.read_bytes()  # once, at the start
+            self.session = requests.Session()  # keeps its connections
+
+        def run(self) -> None:
+            self.queue.prefetch(1)
+            for event in self.queue:
+                self.forward(event)
+                self.queue.ack(event)  # the record that counts
+
+        def forward(self, event: Event) -> None:
+            response = self.session.post(
+                self.target,
+                data=event.body,
+                headers={"X-Signature": sign(self.key, event.body)},
+                timeout=5,
+            )
+            # An access log may lose its last lines in a power cut, so no fsync here.
+            self.access.write(f"{event.id} {response.status_code}\n")
+            self.access.flush()
+      roles: { client: [9, 13], context: [15, 24], strategy: [15, 24], idle: [11, 11], batch: [10, 10], fsync: [22, 24], conn: [7, 7], ask: [16, 21], key: [6, 6] }
+    again:
+      file: test_relay.py
+      source: |
+        # test_relay.py: 20 events must share one connection
+        def test_relay_keeps_its_connection(counting_server, tmp_path):
+            key_file = tmp_path / "key"
+            key_file.write_bytes(b"test key")
+            with open(tmp_path / "access.log", "w") as access:
+                relay = Relay(FakeQueue(), counting_server.url, key_file, access)
+                for i in range(20):
+                    relay.forward(Event(id=str(i), body=b"{}"))
+
+            assert counting_server.connections == 1  # 20 with requests.post
+    cost:
+      before: { text: "149 events a second · 17 calls each", value: 0.9 }
+      after: { text: "262 events a second · 6 calls each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: A new socket by default
+      note: '`requests.post` makes a session, uses it once and throws it away, so every call opens a connection. A `Session` keeps it. A socket with a timeout waits in `poll` and not in `epoll_wait`, so look for that name. At the start of a program you also see hundreds of `openat` and `newfstatat` calls, many of them failing. That is the import system looking for modules.'
+      seenIn: '`requests.Session`, `httpx.Client`. `python -X importtime`. `strace -f -y`, which shows the file behind each descriptor.'
+
+  typescript:
+    before:
+      file: relay.ts
+      source: |
+        // relay.ts: one event at a time, because the receiver needs them in order
+        const agent = new http.Agent({ keepAlive: false }); // no connection stays open
+
+        export class Relay {
+          constructor(private queue: Queue, private target: string,
+            private keyFile: string, private access: FileHandle) {}
+
+          async run(): Promise<void> {
+            this.queue.prefetch(1);
+            for await (const event of this.queue) {
+              await this.forward(event);
+              await this.queue.ack(event);
+            }
+          }
+
+          async forward(event: Event): Promise<void> {
+            const key = await readFile(this.keyFile);
+            const status = await post(this.target, event.body, {
+              agent, signature: sign(key, event.body),
+            });
+            await this.access.appendFile(`${event.id} ${status}\n`);
+            await this.access.sync();
+          }
+        }
+      roles: { client: [8, 14], context: [16, 23], idle: [10, 10], batch: [9, 9], fsync: [22, 22] }
+      change:
+        - { line: 9, replace: "    this.queue.prefetch(100); // epoll_wait is at the top of the table" }
+    after:
+      file: relay.ts
+      source: |
+        // relay.ts
+        const agent = new http.Agent({ keepAlive: true }); // keeps its connections
+
+        export class Relay {
+          private constructor(private queue: Queue, private target: string,
+            private key: Buffer, private access: FileHandle) {}
+
+          static async create(queue: Queue, target: string, keyFile: string, access: FileHandle) {
+            const key = await readFile(keyFile); // once, at the start
+            return new Relay(queue, target, key, access);
+          }
+
+          async run(): Promise<void> {
+            this.queue.prefetch(1);
+            for await (const event of this.queue) {
+              await this.forward(event);
+              await this.queue.ack(event); // the record that counts
+            }
+          }
+
+          async forward(event: Event): Promise<void> {
+            const status = await post(this.target, event.body, {
+              agent, signature: sign(this.key, event.body),
+            });
+            // An access log may lose its last lines in a power cut, so no sync here.
+            await this.access.appendFile(`${event.id} ${status}\n`);
+          }
+        }
+      roles: { client: [13, 19], context: [21, 27], strategy: [21, 27], idle: [15, 15], batch: [14, 14], fsync: [25, 26], conn: [2, 2], ask: [22, 24], key: [8, 11] }
+    again:
+      file: relay.test.ts
+      source: |
+        // relay.test.ts: 20 events must share one connection
+        test("the relay keeps its connection", async (t) => {
+          let opened = 0;
+          const server = http.createServer((req, res) => { req.resume(); res.end(); });
+          server.on("connection", () => opened++);
+          await new Promise<void>((done) => server.listen(0, done));
+          t.after(() => { server.closeAllConnections(); server.close(); });
+
+          const { port } = server.address() as AddressInfo;
+          const relay = await testRelay(`http://127.0.0.1:${port}/`);
+          for (let i = 0; i < 20; i++) {
+            await relay.forward({ id: String(i), body: Buffer.from("{}") });
+          }
+
+          assert.equal(opened, 1); // 20 without keep-alive
+        });
+    cost:
+      before: { text: "149 events a second · 17 calls each", value: 0.9 }
+      after: { text: "262 events a second · 6 calls each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: Files are elsewhere
+      note: 'The main thread does network calls and waits in `epoll_wait`. The promise and callback versions of the file calls run on the libuv pool, so without `strace -f` you never see `openat` or `fsync`. Each of them also costs `futex` calls and a wake-up of the main thread, which makes a small file call dearer than it looks.'
+      seenIn: '`http.Agent` with `keepAlive`. The global `fetch`, which keeps connections. `UV_THREADPOOL_SIZE`.'
+
+  rust:
+    before:
+      file: relay.rs
+      source: |
+        // relay.rs: one event at a time, because the receiver needs them in order
+        pub fn run(&mut self) -> Result<()> {
+            self.queue.prefetch(1)?;
+            while let Some(event) = self.queue.next()? {
+                self.forward(&event)?;
+                self.queue.ack(&event)?;
+            }
+            Ok(())
+        }
+
+        fn forward(&mut self, event: &Event) -> Result<()> {
+            let key = fs::read(&self.key_file)?;
+            let client = Client::new(); // from reqwest::blocking
+            let response = client
+                .post(&self.target)
+                .header("X-Signature", sign(&key, &event.body))
+                .body(event.body.clone())
+                .send()?;
+            writeln!(self.access, "{} {}", event.id, response.status().as_u16())?;
+            self.access.sync_all()?;
+            Ok(())
+        }
+      roles: { client: [2, 9], context: [11, 22], idle: [4, 4], batch: [3, 3], fsync: [20, 20] }
+      change:
+        - { line: 3, replace: "    self.queue.prefetch(100)?; // epoll_wait is at the top of the table" }
+    after:
+      file: relay.rs
+      source: |
+        // relay.rs
+        pub fn new(queue: Q, target: String, key_file: &Path, access: File) -> Result<Self> {
+            let key = fs::read(key_file)?; // once, at the start
+            let client = Client::new(); // keeps its connections
+            Ok(Self { queue, target, key, client, access })
+        }
+
+        pub fn run(&mut self) -> Result<()> {
+            self.queue.prefetch(1)?;
+            while let Some(event) = self.queue.next()? {
+                self.forward(&event)?;
+                self.queue.ack(&event)?; // the record that counts
+            }
+            Ok(())
+        }
+
+        fn forward(&mut self, event: &Event) -> Result<()> {
+            let response = self
+                .client
+                .post(&self.target)
+                .header("X-Signature", sign(&self.key, &event.body))
+                .body(event.body.clone())
+                .send()?;
+            let status = response.status().as_u16();
+            response.bytes()?; // read to the end, so the connection can be used again
+            // An access log may lose its last lines in a power cut, so no sync here.
+            writeln!(self.access, "{} {status}", event.id)?;
+            Ok(())
+        }
+      roles: { client: [8, 15], context: [17, 29], strategy: [17, 29], idle: [10, 10], batch: [9, 9], fsync: [26, 27], conn: [4, 4], ask: [18, 23], key: [3, 3] }
+    again:
+      file: relay.rs (tests)
+      source: |
+        // relay.rs, mod tests: 20 events must share one connection
+        #[test]
+        fn the_relay_keeps_its_connection() -> Result<()> {
+            let server = CountingServer::start(); // counts what it accepts
+            let dir = tempfile::tempdir()?;
+            fs::write(dir.path().join("key"), b"test key")?;
+            let access = File::create(dir.path().join("access.log"))?;
+            let mut relay = Relay::new(
+                FakeQueue, server.url(), &dir.path().join("key"), access,
+            )?;
+
+            for i in 0..20 {
+                relay.forward(&Event { id: i.to_string(), body: b"{}".to_vec() })?;
+            }
+
+            assert_eq!(server.connections(), 1); // 20 with a client per event
+            Ok(())
+        }
+    cost:
+      before: { text: "149 events a second · 17 calls each", value: 0.9 }
+      after: { text: "262 events a second · 6 calls each", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: What you write is what runs
+      note: 'The standard library adds little: a `File` has no buffer, so each `write!` part with a formatted value can become its own `write` call. A `BufWriter` or one prepared `String` joins them. A `reqwest` client holds the connection pool, so make one and clone it, which is cheap. The blocking client runs a thread of its own, so trace with `strace -f`.'
+      seenIn: '`reqwest::Client`, whose documentation asks you to reuse it. `std::io::BufWriter`. `std::io::LineWriter` behind `stdout`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "The table covers 1,000 events in 20 seconds. Divide it by 1,000 and it describes one event: 17 calls, and 20 ms from one event to the next."
+    nodes: [client, strategy, context]
+    edges: [client>strategy, strategy>context]
+    role: strategy
+  - text: "Most of the epoll_wait row is the relay waiting for the next event, about 13 ms each time. No event waits for that. It is free time."
+    nodes: [strategy, idle]
+    edges: [strategy>idle]
+    role: idle
+  - text: "One fsync per event takes 2.2 ms, and the event waits for it. The call comes from the access log, where nobody needs it. The queue already remembers which events are done."
+    nodes: [strategy, fsync]
+    edges: [strategy>fsync]
+    role: fsync
+  - text: "One connect per event says that every event opens a connection. Setting it up takes another 0.6 ms. A client that keeps the connection does that once."
+    nodes: [strategy, conn]
+    edges: [strategy>conn]
+    role: conn
+  - text: "The openat, fstat and read calls belong to the key file. They are 5 of the 17 calls and 18 of 6,700 microseconds. Reading it once is tidy. It is not what makes the relay faster."
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: key
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A server handles 10 requests a second without trouble. In its syscall table, epoll_wait holds 97% of the time. What do you do about that row?
+    options:
+      - text: Nothing. The server waits for requests there.
+        correct: true
+        why: Right. epoll_wait is where an event loop sleeps until something happens. The less a server has to do, the larger that row gets.
+      - text: Call epoll_wait less often.
+        why: The time is one long sleep after another. Fewer calls would not make requests faster.
+      - text: Look for a slow network.
+        why: Part of the row can be a wait for another service. The table alone does not say so. You have to follow one request to see it.
+  engineer:
+    question: "`strace -c` shows fsync near the bottom with 0.02 s, although each fsync takes 2 ms and there were 1,000. Why?"
+    options:
+      - text: By default it adds up CPU time in the kernel, and a thread in fsync mostly sleeps.
+        correct: true
+        why: Right. Add -w and the summary uses the time from the start of a call to its end, about 2 s here.
+      - text: strace only samples some of the calls.
+        why: strace stops at every call it traces. The count of 1,000 is exact.
+      - text: The fsync calls did not reach the disk.
+        why: You cannot tell from this. The small number comes from what is being measured.
+  deep:
+    question: A storage service reads thousands of blocks a second through io_uring. strace shows hardly any reads. What happened to them?
+    options:
+      - text: The requests travel through memory shared with the kernel, so there is no system call per read.
+        correct: true
+        why: Right. One io_uring_enter can submit many requests, and with a polling kernel thread even that call can be missing. Use tracepoints or the disk's own statistics.
+      - text: strace cannot see calls that fail.
+        why: strace shows failed calls, with the name of the error.
+      - text: The reads run in the vDSO.
+        why: The vDSO holds a few functions such as clock_gettime. It cannot read from a disk.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Calls per request
+      example: 17 calls for one event
+      job: Shows what the code really asks for. A number that surprises you is a finding.
+    - role: Time in a call
+      example: "strace -c -w, perf trace -s"
+      job: From start to end, waiting included. Without -w, strace -c counts only CPU time in the kernel.
+    - role: Idle calls
+      example: "epoll_wait, poll, accept, futex"
+      job: Where a program waits for work. Take them out before you rank the rest.
+    - role: Errors
+      example: "openat with ENOENT, connect with EINPROGRESS"
+      job: Some are part of normal work. Others show a search in ten wrong places on every request.
+    - role: One request, in order
+      example: strace -f -T -tt
+      job: Tells which call belongs to what, and which ones the request waited for.
+  useWhen:
+    - A program is slow and you did not write it, or you no longer trust your picture of it.
+    - Much CPU time is spent in the kernel. The calls tell who asks for it.
+    - Before and after a change of a library, to see what it does differently.
+  avoidWhen:
+    - The time is spent in your own code. A CPU profile shows that, and the syscall table stays empty.
+    - The service is busy and matters. strace stops it twice per call. Use perf trace or an eBPF tool there.
+  tradeoffs:
+    - A summary is small and has forgotten the order. A full trace has the order and is long. Take the summary first, then trace one request.
+    - Fewer calls through batching mean less overhead, and an event may wait until its batch is full.
+    - Without fsync a program is faster and a power cut can take the last writes. Decide for each file what it may lose.
+  lookalikes:
+    - name: Thread state analysis
+      how: Tells whether a thread runs or waits. The syscall table tells in which call it does.
+    - name: Library call tracing
+      how: ltrace and uprobes see calls inside the program, such as malloc. Most of those never reach the kernel.
+    - name: Distributed tracing
+      how: Follows a request over many services, at the steps you chose. The syscall trace also shows the steps nobody chose.
+---
+
+## [concept] What a program asks the kernel for
+
+**A program can compute by itself. To open a file, use a socket or sleep, it needs a <Term id="system-call">system call</Term>. Count them, time them, and you know what it does, whatever its code or its documentation says.**
+
+The table is easy to get and easy to misread. Its longest row is often a program that has nothing to do. So divide by the number of requests, and ask two things of each row. Which line of code wants this? Does a request wait for it?
+
+<Depth level={2}>
+Three views belong together. The <Term id="syscall-summary">summary</Term> has one line per call, with count, time and errors. The trace shows one request in order. The number of requests in the same period connects the two. The [syscall path](/linux/syscall-path/) shows what a single call costs. This lesson is about reading many.
+</Depth>
+
+<Depth level={3}>
+Some work never shows up. Reading the time goes through the <Term id="vdso">vDSO</Term> and needs no call. Memory that was mapped is read by just using it, and a page fault is not a system call. Requests through [io_uring](/linux/io-uring-and-async-io/) travel in shared memory.
+</Depth>
+
+## [problem] A relay that forwards events
+
+A relay takes events from a queue, signs each one, sends it to a receiver over HTTP and writes a line to an access log. The receiver needs them in order, so there is one event at a time. It gets 50 a second and handles them easily.
+
+Each part looks reasonable. The key is read when it is needed. No connection is left open. The log is safe on disk.
+
+<Depth level={2}>
+Someone runs `perf trace -s` on it for 20 seconds. epoll_wait holds 17.5 of the 20 seconds. Far below come fsync with 2.2 s, and then calls with a few milliseconds each.
+</Depth>
+
+<Depth level={3}>
+The relay reads the key for each event so that a new key takes effect at once. That is a fair wish. Five small calls on a file in the page cache cost about 18 µs, so there is no reason to give it up for speed alone.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the relay gets 50 events a second. Next month it gets 200. It has to keep them in order, on the same host.
+
+epoll_wait is at the top, so it must be the network. The marked line takes 100 events from the queue at once, so that the relay waits less often. In a test with 200 events a second it still handles only 149.
+
+<Depth level={2}>
+The row was real and the reading was wrong. At 50 events a second the relay is idle two thirds of the time, and epoll_wait is the place where it is idle. An event keeps it busy for 6.7 ms. At one event at a time, that allows 149 a second.
+</Depth>
+
+<Depth level={3}>
+<Term id="idle-wait">Idle time</Term> and time spent waiting for the receiver sit in the same row, because it is the same call. The summary cannot separate them. The trace can, since the first comes before an event is read and the second comes after the request is sent.
+</Depth>
+
+## [morph] From a table to one event
+
+Drag the slider. The rows leave the table and arrange themselves around one event. The top row turns out to be free time. What remains are the calls that an event waits for.
+
+The access log loses its fsync, the client keeps its connection, and the key is read at the start.
+
+<Depth level={2}>
+Do not remove an fsync without asking what it protects. Here the queue holds the truth, because an event that was not acknowledged comes again. The access log is only for people. In a log that you replay after a crash, the same call would have to stay.
+</Depth>
+
+<Depth level={3}>
+Without fsync the line is in the page cache as soon as `write` returns. It survives a crash of the program. A crash of the machine can lose it. The lesson on [writeback and fsync](/linux/writeback-fsync-and-durability/) has the details.
+</Depth>
+
+## [walk] Read the table, row by row
+
+The table of the slow version, read in the order that works. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">In a real trace there is more. The runtime's own threads add `futex` and `nanosleep`, and network reads often appear twice: one that returns `EAGAIN`, and one after epoll reported data.</Lang>
+<Lang only="python">Here the waits appear as `poll`, because `requests` sets a timeout on the socket. The table looks the same otherwise.</Lang>
+<Lang only="typescript">`fsync` runs on a pool thread, so the main thread shows one more `epoll_wait` instead, in which it waits for the pool. Trace all threads and both sides appear.</Lang>
+<Lang only="rust">The blocking client of `reqwest` hands requests to a thread that runs an async loop. The thread that called `send` waits in `futex`, and the loop in `epoll_wait`.</Lang>
+</Depth>
+
+## [again] The same 200 a second
+
+An event now needs 6 calls and 3.8 ms, so the relay can do 262 a second. 3.6 of the 3.8 ms are the receiver's answer, and no change on this side makes that shorter.
+
+<Depth level={2}>
+The test counts connections and not milliseconds. Counts are the same on every machine and on every run, so they make good tests. A new library version that opens a connection per request would fail it.
+</Depth>
+
+<Depth level={3}>
+To go beyond 262 a second, several events have to be on the way at once. Order then needs another rule, for example one line of work per customer.
+</Depth>
+
+## [play] Find the row that matters
+
+A relay, its syscall table and four possible changes. One of them is enough. Say what the top row means before you look closer.
+
+## [lens] The calls you did not write
+
+Every runtime makes calls of its own, and every HTTP client has an opinion about connections. A trace of an empty program and of a single request shows you both.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+Keep such a trace for one request of your service. After an upgrade you can compare. A difference in the number of calls is quick to see and quick to explain.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-syscall-analysis" />
+
+### Commands
+
+```
+strace -f -c -w -p PID       # summary, by time from start to end. Slow: test hosts only
+strace -f -T -tt -y -p PID   # every call with its duration, the time and the file
+strace -f -e trace=openat ./relay   # only the files that a program opens
+perf trace -s -p PID         # summary with much less overhead
+perf trace -s --errno-summary -p PID   # also which errors, and how often
+```
+
+Without `-f`, `strace -p` attaches to one thread only. Without `-w`, the `-c` summary counts CPU time in the kernel, and calls that sleep look cheap.
+
+### What a row can mean
+
+| Row | Often it is | Look for |
+|---|---|---|
+| `epoll_wait`, `poll` | An idle event loop, or a wait for an answer | Position in the trace of one request |
+| `futex` | Threads that sleep in a pool, or a lock that many want | Who wakes them, and how soon |
+| `read`, `write` with small sizes | A missing buffer | The size, in the trace |
+| `openat` with `ENOENT` | A search through several folders | The same path on every request |
+| `connect` | A client without reuse of connections | Its number per request |
+| `fsync` | A promise that data survives | Whether anybody needs that promise |
