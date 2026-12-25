@@ -1,0 +1,547 @@
+---
+title: "Partitions and the small-file problem"
+track: data-engineering
+group: Files
+order: 6
+summary: "Split by how people filter, and keep files large enough to be worth opening."
+intent: "Choose a partition column and a file size, and know when to merge."
+changeRequest: "The report should be a minute old at most, so write new files every minute."
+languages: [go, python, typescript, rust]
+glossary: [table-partition, partition-pruning, small-file-problem, file-compaction, hot-partition]
+
+prerequisites: [data-engineering/columnar-files, distributed-systems/partitioning-and-consistent-hashing]
+skills: [data-engineering, query-performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-partitions-and-small-files
+  scenarios:
+    - try: "Predict, then run the three queries."
+      notice: "The year takes 9 minutes, and nearly all of it is opening 525,600 small files. Yesterday is quick, since the folders let the query skip 364 days."
+    - try: "Switch on merging at night."
+      notice: "1,460 files hold the same rows. The year takes 20 seconds, and the bar is now almost all reading."
+    - try: "Partition by customer, with a new file every minute."
+      notice: "Each write touches hundreds of folders and leaves a tiny file in each. The year takes days."
+    - try: "Stay with customer, merge at night, and move the customers from 2 thousand to 2 million."
+      notice: "With few large customers the layout is fine. With many small ones each file holds next to nothing, and merging cannot help, because files are never merged across folders."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: writer
+      kind: client
+      before: { x: 12, y: 104, w: 112, h: 56, title: writer, sub: every minute }
+      after:  { x: 12, y: 30, w: 112, h: 56, title: writer, sub: every minute }
+    - id: table
+      kind: context
+      before: { x: 206, y: 40, w: 176, h: 184, title: by customer, sub: 200,000 folders }
+      after:  { x: 208, y: 30, w: 140, h: 56, title: by day, sub: 365 folders }
+    - id: merge
+      kind: strategy
+      appears: after
+      before: { x: 208, y: 180, w: 140, h: 56, title: "" }
+      after:  { x: 208, y: 180, w: 140, h: 56, title: merge, sub: finished days }
+    - id: small
+      kind: concrete
+      before: { x: 440, y: 50, w: 108, h: 56, title: files, sub: 364 million }
+      after:  { x: 432, y: 30, w: 116, h: 56, title: today, sub: "small files" }
+    - id: large
+      kind: concrete
+      appears: after
+      before: { x: 440, y: 180, w: 108, h: 56, title: "" }
+      after:  { x: 432, y: 180, w: 116, h: 56, title: other days, sub: 4 large files }
+  edges:
+    - { from: writer, to: table, label: adds }
+    - { from: table, to: merge }
+    - { from: table, to: small }
+    - { from: merge, to: large, label: writes }
+
+
+code:
+  go:
+    before:
+      file: layout.go
+      source: |
+        // layout.go: where does a batch of orders go? One folder per customer.
+        func Layout(batch []Order, batchID string) map[string][]Order {
+            out := map[string][]Order{}
+            for _, o := range batch {
+                path := fmt.Sprintf("orders/customer=%s/%s.parquet", o.Customer, batchID)
+                out[path] = append(out[path], o)
+            }
+            return out // one file for each customer in the batch
+        }
+      roles: { writer: [2, 2], table: [2, 9], small: [4, 7] }
+      change:
+        - {"after": 3, "add": ["    // now: called every minute, with 700 orders from nearly as many customers"]}
+    after:
+      file: layout.go
+      source: |
+        // layout.go: one folder per day, and a plan for merging finished days
+        func Layout(batch []Order, batchID string) map[string][]Order {
+            out := map[string][]Order{}
+            for _, o := range batch {
+                path := fmt.Sprintf("orders/day=%s/%s.parquet", o.Day, batchID)
+                out[path] = append(out[path], o)
+            }
+            return out // one file, or two around midnight
+        }
+
+        func FilesFor(files []File, from, to string) []File {
+            var out []File
+            for _, f := range files {
+                if from <= f.Day && f.Day <= to { // decided by name, nothing is opened
+                    out = append(out, f)
+                }
+            }
+            return out
+        }
+
+        // Plan groups the small files of each finished day into merged files of up to targetMB.
+        func Plan(files []File, today string, targetMB int) [][]File {
+            byDay := map[string][]File{}
+            for _, f := range files {
+                if f.Day < today && f.MB < targetMB/2 { // today still grows, large files stay
+                    byDay[f.Day] = append(byDay[f.Day], f)
+                }
+            }
+            var plan [][]File
+            for _, day := range slices.Sorted(maps.Keys(byDay)) {
+                var group []File
+                size := 0
+                for _, f := range byDay[day] {
+                    if size > 0 && size+f.MB > targetMB {
+                        plan = append(plan, group)
+                        group, size = nil, 0
+                    }
+                    group, size = append(group, f), size+f.MB
+                }
+                if len(group) > 1 { // one file alone has nothing to merge with
+                    plan = append(plan, group)
+                }
+            }
+            return plan
+        }
+      roles: { writer: [2, 9], write: [2, 9], table: [2, 9], prune: [11, 19], small: [14, 14], merge: [22, 45], plan: [22, 28], large: [29, 45] }
+    again:
+      file: average.go
+      source: |
+        // average.go: the number to watch
+        func AverageMB(files []File) float64 {
+            if len(files) == 0 {
+                return 0
+            }
+            total := 0
+            for _, f := range files {
+                total += f.MB
+            }
+            return float64(total) / float64(len(files))
+        }
+    cost:
+      before: { text: "hundreds of files a minute, a few KB each", value: 0.93 }
+      after: { text: "1 file a minute, 4 a day after the merge", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Large tables only"
+      note: "Map order in Go is random on purpose, so the plan walks the days with `slices.Sorted(maps.Keys(...))`. The same input then gives the same plan, which makes the function easy to test and safe to run again after a crash. The plan holds names and sizes only. Another function does the reading and writing."
+      seenIn: "`maps.Keys` with `slices.Sorted`, `path.Join` for object names, and `errgroup.Group.SetLimit` for merging several days at once."
+
+  python:
+    before:
+      file: layout.py
+      source: |
+        # layout.py: where does a batch of orders go? One folder per customer.
+        def layout(batch: list[Order], batch_id: str) -> dict[str, list[Order]]:
+            out: defaultdict[str, list[Order]] = defaultdict(list)
+            for o in batch:
+                out[f"orders/customer={o.customer}/{batch_id}.parquet"].append(o)
+            return dict(out)  # one file for each customer in the batch
+      roles: { writer: [2, 2], table: [2, 6], small: [4, 5] }
+      change:
+        - {"after": 3, "add": ["    # now: called every minute, with 700 orders from nearly as many customers"]}
+    after:
+      file: layout.py
+      source: |
+        # layout.py: one folder per day, and a plan for merging finished days
+        def layout(batch: list[Order], batch_id: str) -> dict[str, list[Order]]:
+            out: defaultdict[str, list[Order]] = defaultdict(list)
+            for o in batch:
+                out[f"orders/day={o.day}/{batch_id}.parquet"].append(o)
+            return dict(out)  # one file, or two around midnight
+
+
+        def files_for(files: list[File], first: str, last: str) -> list[File]:
+            # decided by name, nothing is opened
+            return [f for f in files if first <= f.day <= last]
+
+
+        def plan(files: list[File], today: str, target_mb: int) -> list[list[File]]:
+            """Group the small files of each finished day into merged files of up to target_mb."""
+            by_day: defaultdict[str, list[File]] = defaultdict(list)
+            for f in files:
+                if f.day < today and f.mb < target_mb / 2:  # today still grows, large files stay
+                    by_day[f.day].append(f)
+            groups: list[list[File]] = []
+            for day in sorted(by_day):
+                group: list[File] = []
+                for f in by_day[day]:
+                    if group and sum(g.mb for g in group) + f.mb > target_mb:
+                        groups.append(group)
+                        group = []
+                    group.append(f)
+                if len(group) > 1:  # one file alone has nothing to merge with
+                    groups.append(group)
+            return groups
+      roles: { writer: [2, 6], write: [2, 6], table: [2, 6], prune: [9, 11], small: [11, 11], merge: [14, 30], plan: [14, 19], large: [20, 30] }
+    again:
+      file: average.py
+      source: |
+        # average.py: the number to watch
+        def average_mb(files: list[File]) -> float:
+            return sum(f.mb for f in files) / len(files) if files else 0.0
+    cost:
+      before: { text: "hundreds of files a minute, a few KB each", value: 0.93 }
+      after: { text: "1 file a minute, 4 a day after the merge", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Large tables only"
+      note: "Most libraries build the folder names for you. `df.to_parquet(path, partition_cols=[\"day\"])` in pandas and `write.partitionBy(\"day\")` in Spark both write names like `day=2026-01-09`. In Spark, each task writes its own file into each folder it has rows for, so 200 tasks and 30 days can give 6,000 files. Repartition by the same column before you write."
+      seenIn: "`df.repartition(\"day\").write.partitionBy(\"day\")` in Spark, `partition_cols` in pandas, and `hive_partitioning` in DuckDB."
+
+  typescript:
+    before:
+      file: layout.ts
+      source: |
+        // layout.ts: where does a batch of orders go? One folder per customer.
+        export function layout(batch: Order[], batchId: string): Map<string, Order[]> {
+          return Map.groupBy(batch, (o) => `orders/customer=${o.customer}/${batchId}.parquet`);
+          // one file for each customer in the batch
+        }
+      roles: { writer: [2, 2], table: [2, 5], small: [3, 3] }
+      change:
+        - {"after": 2, "add": ["  // now: called every minute, with 700 orders from nearly as many customers"]}
+    after:
+      file: layout.ts
+      source: |
+        // layout.ts: one folder per day, and a plan for merging finished days
+        export function layout(batch: Order[], batchId: string): Map<string, Order[]> {
+          // one file, or two around midnight
+          return Map.groupBy(batch, (o) => `orders/day=${o.day}/${batchId}.parquet`);
+        }
+
+        export function filesFor(files: File[], from: string, to: string): File[] {
+          return files.filter((f) => from <= f.day && f.day <= to); // decided by name, nothing is opened
+        }
+
+        /** Group the small files of each finished day into merged files of up to targetMb. */
+        export function plan(files: File[], today: string, targetMb: number): File[][] {
+          // today still grows, and large files stay as they are
+          const small = files.filter((f) => f.day < today && f.mb < targetMb / 2);
+          const byDay = [...Map.groupBy(small, (f) => f.day)].sort(([a], [b]) => (a < b ? -1 : 1));
+          const groups: File[][] = [];
+          for (const [, ofDay] of byDay) {
+            let group: File[] = [];
+            let size = 0;
+            for (const f of ofDay) {
+              if (size > 0 && size + f.mb > targetMb) {
+                groups.push(group);
+                group = [];
+                size = 0;
+              }
+              group.push(f);
+              size += f.mb;
+            }
+            if (group.length > 1) groups.push(group); // one file alone has nothing to merge with
+          }
+          return groups;
+        }
+      roles: { writer: [2, 5], write: [2, 5], table: [2, 5], prune: [7, 9], small: [8, 8], merge: [12, 32], plan: [12, 15], large: [16, 32] }
+    again:
+      file: average.ts
+      source: |
+        // average.ts: the number to watch
+        export function averageMb(files: File[]): number {
+          return files.length === 0 ? 0 : files.reduce((sum, f) => sum + f.mb, 0) / files.length;
+        }
+    cost:
+      before: { text: "hundreds of files a minute, a few KB each", value: 0.93 }
+      after: { text: "1 file a minute, 4 a day after the merge", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: "Rarely by hand"
+      note: "`Map.groupBy` collects a list under a key in one line. A Node.js service that writes events to storage should collect them for a while and write one file, instead of a file per event. If the process stops in between, the events in memory are lost, so keep them in a queue or a log until the file is written."
+      seenIn: "`Map.groupBy`, batching writers that flush by size or by time, and multipart uploads to object storage."
+
+  rust:
+    before:
+      file: layout.rs
+      source: |
+        // layout.rs: where does a batch of orders go? One folder per customer.
+        pub fn layout(batch: Vec<Order>, batch_id: &str) -> BTreeMap<String, Vec<Order>> {
+            let mut out: BTreeMap<String, Vec<Order>> = BTreeMap::new();
+            for o in batch {
+                let path = format!("orders/customer={}/{batch_id}.parquet", o.customer);
+                out.entry(path).or_default().push(o);
+            }
+            out // one file for each customer in the batch
+        }
+      roles: { writer: [2, 2], table: [2, 9], small: [4, 7] }
+      change:
+        - {"after": 3, "add": ["    // now: called every minute, with 700 orders from nearly as many customers"]}
+    after:
+      file: layout.rs
+      source: |
+        // layout.rs: one folder per day, and a plan for merging finished days
+        pub fn layout(batch: Vec<Order>, batch_id: &str) -> BTreeMap<String, Vec<Order>> {
+            let mut out: BTreeMap<String, Vec<Order>> = BTreeMap::new();
+            for o in batch {
+                let path = format!("orders/day={}/{batch_id}.parquet", o.day);
+                out.entry(path).or_default().push(o);
+            }
+            out // one file, or two around midnight
+        }
+
+        pub fn files_for<'a>(files: &'a [File], from: &str, to: &str) -> Vec<&'a File> {
+            let in_range = |f: &&File| from <= f.day.as_str() && f.day.as_str() <= to;
+            files.iter().filter(in_range).collect() // decided by name, nothing is opened
+        }
+
+        /// Group the small files of each finished day into merged files of up to `target_mb`.
+        pub fn plan(files: &[File], today: &str, target_mb: u64) -> Vec<Vec<File>> {
+            let mut by_day: BTreeMap<&str, Vec<&File>> = BTreeMap::new();
+            for f in files {
+                // today still grows, and large files stay as they are
+                if f.day.as_str() < today && f.mb < target_mb / 2 {
+                    by_day.entry(&f.day).or_default().push(f);
+                }
+            }
+            let mut groups = Vec::new();
+            for of_day in by_day.into_values() {
+                let (mut group, mut size) = (Vec::new(), 0);
+                for f in of_day {
+                    if size > 0 && size + f.mb > target_mb {
+                        groups.push(std::mem::take(&mut group));
+                        size = 0;
+                    }
+                    group.push(f.clone());
+                    size += f.mb;
+                }
+                if group.len() > 1 { // one file alone has nothing to merge with
+                    groups.push(group);
+                }
+            }
+            groups
+        }
+      roles: { writer: [2, 9], write: [2, 9], table: [2, 9], prune: [11, 14], small: [13, 13], merge: [17, 41], plan: [17, 24], large: [25, 41] }
+    again:
+      file: average.rs
+      source: |
+        // average.rs: the number to watch
+        pub fn average_mb(files: &[File]) -> f64 {
+            if files.is_empty() {
+                return 0.0;
+            }
+            files.iter().map(|f| f.mb as f64).sum::<f64>() / files.len() as f64
+        }
+    cost:
+      before: { text: "hundreds of files a minute, a few KB each", value: 0.93 }
+      after: { text: "1 file a minute, 4 a day after the merge", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Large tables only"
+      note: "A `BTreeMap` keeps its keys in order, so the plan comes out the same each time without an extra sort. `std::mem::take` moves the full group out and leaves an empty one in its place, which avoids a copy. The planner borrows names and sizes and returns owned groups, so it can be handed to several workers."
+      seenIn: "`BTreeMap`, `std::mem::take`, and the `object_store` crate for listing and reading files on cloud storage."
+
+walk:
+  - text: "The writer puts each batch into the folder of its day. One batch makes one file, whoever the customers are."
+    nodes: [writer, table]
+    edges: [writer>table]
+    role: write
+  - text: "A query for one day looks at the names of the folders and leaves out all others. It has not opened a file yet."
+    nodes: [table, small]
+    edges: [table>small]
+    role: prune
+  - text: "Yesterday is over, and nothing is added to it any more. A job takes its 1,440 small files and plans a few large ones."
+    nodes: [table, merge]
+    edges: [table>merge]
+    role: plan
+  - text: "It writes the large files next to the small ones and then switches over. The rows are the same. Only their number of files has changed."
+    nodes: [merge, large]
+    edges: [merge>large]
+    role: large
+
+checks:
+  overview:
+    question: "A table has one folder per customer and 200,000 customers. A query adds up the whole year and is very slow. Why?"
+    options:
+      - text: "It has to find and open a huge number of small files, and that takes longer than reading them"
+        correct: true
+        why: "Right. Each file costs a fixed amount of time, however little is in it."
+      - text: "Folders make reading slower"
+        why: "A folder is just a part of the name. What costs time is the number of files in them."
+      - text: "The query reads more data than without folders"
+        why: "The number of bytes is about the same. It is the number of pieces that has grown."
+  engineer:
+    question: "People mostly ask for a range of days, and sometimes for one customer. How do you lay out the table?"
+    options:
+      - text: "One folder per day, and sort by customer inside each file"
+        correct: true
+        why: "Right. The folder skips days, and the smallest and largest value in each block skip customers. You get both without small files."
+      - text: "One folder per customer and day"
+        why: "That is days times customers, so millions of folders, most of them with one tiny file."
+      - text: "One folder per customer"
+        why: "Every question about a day then opens a file of every customer."
+  deep:
+    question: "Why does the merging job leave today's folder alone?"
+    options:
+      - text: "Files still arrive there, so it would have to do the work again, and it could clash with the writer"
+        correct: true
+        why: "Right. Wait until a folder is quiet. If late rows arrive after that, merge it once more."
+      - text: "Today's files are already large"
+        why: "They are the smallest of all. They came in minute by minute."
+      - text: "Readers cannot read a folder with several files"
+        why: "They can, and they do so all day. It is slower, and for one day it does not matter."
+
+reference:
+  roles:
+    - role: Partition column
+      example: "the day of the order"
+      job: "Decides the folder. Good when most queries filter on it and each value has a lot of data."
+    - role: File size
+      example: "some hundred megabytes"
+      job: "Decides how many files must be opened. Larger files mean fewer openings."
+    - role: Merging job
+      example: "each night, for finished days"
+      job: "Turns many small files into a few large ones, so that writers can stay quick."
+  useWhen:
+    - "Partition large tables by the date column that most queries filter on."
+    - "Merge as soon as you write more often than you can fill a file."
+    - "Use a column with few values as a second level only if each combination still has plenty of data."
+  avoidWhen:
+    - "Tables under a few gigabytes. One folder with a few sorted files is quicker and simpler."
+    - "Columns with very many values, such as a user id or a time to the second."
+  tradeoffs:
+    - "Fine partitions skip more and make more files. Coarse ones do the reverse."
+    - "Writing often keeps the data fresh and leaves small files, which somebody has to merge."
+    - "Merging reads and writes everything once more. During the switch, readers need a consistent list of files."
+  lookalikes:
+    - name: "Partition in a distributed store"
+      how: "There it spreads load over machines, so you want many keys and an even split. Here it groups what is read together, so you want few large groups."
+    - name: "Database index"
+      how: "Finds single rows and is kept up to date with each write. A partition only leaves out large pieces."
+    - name: "Compaction in an LSM tree"
+      how: "Also merges files, and drops old versions of a key while it does. Here every row is kept."
+---
+
+## [concept] Folders to skip, files worth opening
+
+**Split a table by the column people filter on, so that whole parts can be left out. Then make sure that each part has large files, because every file costs time to open.**
+
+A <Term id="table-partition">partition</Term> of a table is a folder such as `day=2026-01-09`. A query for that day reads the folder names and ignores the other 364. This is called <Term id="partition-pruning">partition pruning</Term>, and it happens before any file is opened.
+
+There is a price. Each partition has at least one file. With too many partitions, the files are tiny, and a query spends its time on opening them.
+
+<Depth level={2}>
+The word means something else in [distributed systems](/distributed-systems/partitioning-and-consistent-hashing/). There you want to spread requests evenly over machines, so a key with millions of values is good. Here you want to group what is read together, so a key with millions of values is a mistake. People who know the first often get the second wrong.
+</Depth>
+
+<Depth level={3}>
+Opening a file on object storage is a request over the network, then one for the end of the file, then one for the data. That is some tens of milliseconds, whether the file holds 1 KB or 1 GB. Before that, the files have to be listed, page by page. Spark has a setting for this effect. It counts opening a file as if it were 4 MB of extra reading when it plans its tasks. For a file of 1 MB, that means four fifths of the planned work is the opening.
+</Depth>
+
+## [problem] A folder for each customer
+
+Support often looks at the orders of one customer, so the table has a folder for each. The job writes once a night. A customer page opens in no time.
+
+There are 2,000 customers, all of them large companies. Each folder has a decent amount of data.
+
+<Depth level={2}>
+At this size the layout is right. It matches the question that is asked most, and the files are large. It does have a hidden assumption, which is that the number of customers stays small.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the report should be a minute old at most. Write new files every minute.
+
+Meanwhile the shop has opened to private buyers, and there are 200,000 customers. Each minute brings about 700 orders from nearly as many people. So each minute leaves hundreds of files of a few kilobytes.
+
+After a month the daily total takes hours. Someone adds machines, and it helps a little. The query is not short of processors. It is waiting for names and openings.
+
+<Depth level={2}>
+This is the <Term id="small-file-problem">small-file problem</Term>. It creeps up, because each day adds the same number of files and each query gets slower by the same small step. Watch the average size of a file as you would watch free disk space. A falling average is the first sign.
+</Depth>
+
+<Depth level={3}>
+Small files also hurt inside. A columnar file has a footer, and in a file of a few kilobytes the footer can be larger than the data. A column of a hundred values compresses badly. The skipping from the [last lesson](/data-engineering/columnar-files/) does not work either, since the reader has to open the file to find out that it can skip it.
+</Depth>
+
+## [morph] Folders by day, and a job that merges
+
+Drag the slider. The writer now puts each batch into the folder of its day, so a minute makes one file and not hundreds. A second job looks at days that are over and merges their files.
+
+The report still gets data that is a minute old. Old days are stored in a few large files.
+
+<Depth level={2}>
+And the support team? Sort each large file by customer while merging. The reader then skips most blocks of every file by their smallest and largest customer id. It is slower than a folder per customer and quick enough for a person who waits.
+</Depth>
+
+<Depth level={3}>
+Folder names have a weakness. A query that filters on `created_at` does not know that the folder `day` was made from it. Unless the engine knows the relation, the query must name `day` as well, or it reads everything. Table formats such as Apache Iceberg solve this. They remember that the partition is the day of `created_at`, and work out the folders from the filter.
+</Depth>
+
+## [walk] Follow one minute of orders
+
+Written, skipped, planned, merged. Use the numbered buttons.
+
+<Depth level={2}>
+How large should a file be? Large enough that opening it is a small part of the work. With 20 milliseconds to open and 100 MB a second to read, a file of 2 MB takes as long to open as to read. At 200 MB the opening is one hundredth. Beyond that there is little to gain, and very large files are harder to split between workers.
+</Depth>
+
+<Depth level={3}>
+The switch from small to large files is the dangerous moment. If a query lists the folder while both are there, it counts every row twice. If the small files are deleted first, it finds nothing. So a plain folder needs a trick, such as writing the merged day under a new name and pointing readers to it. A table format keeps the list of valid files in one place and changes that list in one step.
+</Depth>
+
+## [again] The next table
+
+Next, the clicks on the website should be stored. There are fifty times more of them than orders. Someone suggests a folder per hour, and this time it is a good idea: each hour has 4 GB, which is plenty for a few large files.
+
+The rule is the same as before. What changed is the amount of data in each folder.
+
+<Depth level={2}>
+Do the arithmetic before you choose. Bytes in the table, divided by the number of partitions, gives the bytes in each. If the result is under a few hundred megabytes, choose something coarser. It takes a minute and saves you from rewriting a table later.
+</Depth>
+
+## [play] Lay out a year of orders
+
+Choose the folders, how often files are written and whether they are merged. Then compare three queries.
+
+Predict first. Look at the colour of the bars. One colour is work, the other is waiting for files.
+
+## [lens] How each language does it
+
+The interesting part is the plan: which small files go together, and which folders are left alone. It is a plain function over a list of names and sizes, so you can test it without any storage.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-partitions-and-small-files" />
+
+### Which column?
+
+| Column | Values in a year | 700 GB a year gives | Verdict |
+|---|---|---|---|
+| Month | 12 | 58 GB each | fine for small tables, coarse for this one |
+| Day | 365 | 2 GB each | good |
+| Hour | 8,760 | 80 MB each | a little small |
+| Country | 30, and very uneven | from 200 GB down to a few MB | sort by it instead |
+| Customer | 200,000 | 3.5 MB each | no |
+
+Uneven values are the quiet trap. If one country has a third of all orders, its folder is huge and thirty others are crumbs.
