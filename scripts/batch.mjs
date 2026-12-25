@@ -31,12 +31,22 @@ if (cmd === "stage") {
   fs.writeFileSync(LIST, JSON.stringify(ids));
   console.log(`staged ${ids.length} on ${git(CI, "log", "--oneline", "-1").trim()}`);
 } else if (cmd === "commit") {
-  const todo = [];
+  const todo = [], held = [];
   for (const id of JSON.parse(fs.readFileSync(LIST, "utf8"))) {
     const { files, title } = filesOf(id);
     const changed = files.flatMap(flat).filter((f) => !fs.existsSync(path.join(CI, f)) || !fs.readFileSync(f).equals(fs.readFileSync(path.join(CI, f))));
-    if (changed.length) { console.log(`CHANGED since verified, not committed: ${id} (${changed.join(", ")})`); continue; }
+    if (changed.length) { console.log(`CHANGED since verified, not committed: ${id} (${changed.join(", ")})`); held.push({ id, files }); continue; }
     todo.push({ id, files, title });
+  }
+  // A lesson that needs a held-back one would break the site's build, so it waits too.
+  const terms = (files) => files.filter((f) => f.startsWith("content/glossary/")).flatMap((f) => [...fs.readFileSync(f, "utf8").matchAll(/^- *id: *["']?([\w-]+)/gm)].map((m) => m[1]));
+  for (let i = 0; i < held.length; i++) {
+    if (git(".", "ls-files", `content/${held[i].id}.mdx`).trim()) continue; // an older version is already published
+    const needs = [`(/${held[i].id}/`, ...terms(held[i].files).map((t) => `"${t}"`)];
+    for (const l of todo.filter((x) => { const text = x.files.flatMap(flat).filter((f) => /\.(mdx|yaml)$/.test(f)).map((f) => fs.readFileSync(f, "utf8")).join("\n"); return needs.some((n) => text.includes(n)); })) {
+      console.log(`WAITS for ${held[i].id}: ${l.id}`);
+      todo.splice(todo.indexOf(l), 1); held.push(l);
+    }
   }
   // One git add for the whole batch and one commit per lesson: starting git is the slow part on Windows.
   if (todo.length) git(".", "add", "--", ...todo.flatMap((l) => l.files));
