@@ -1,0 +1,610 @@
+---
+title: "Limits as part of the contract"
+track: api-design
+group: Who may call
+order: 19
+summary: "Tell clients the limit, what is left and when to return."
+intent: "Share a limited service fairly, and give a client that meets the limit all it needs to come back at the right time."
+changeRequest: "The nightly imports run into our limit, and support gets the calls."
+languages: [go, python, typescript, rust]
+glossary: [api-quota, ratelimit-header, retry-after-header, request-cost, token-bucket, jitter]
+
+prerequisites: [api-design/errors-as-an-interface, system-design/rate-limiter-algorithms, reliability/retry-storms-and-backoff]
+skills: [api-design, resilience]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-quotas-and-fair-use
+  scenarios:
+    - try: "Run it with programs that try again every second."
+      notice: "30 jobs cause 330 requests. 300 of them are refused, and each refusal is work for your server."
+    - try: "Let the programs wait as long as the server says, without a random part."
+      notice: "Only 30 refusals. But all 20 that were refused come back in the same second."
+    - try: "Add the random part, then count by work."
+      notice: "The peak flattens. With cost, the three big reports no longer fit beside everything else, and the night takes longer."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: importer
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: import, sub: tries each second }
+      after:  { x: 12, y: 108, w: 118, h: 56, title: import, sub: waits as told }
+    - id: api
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: orders api, sub: "429, and no more" }
+      after:  { x: 212, y: 108, w: 136, h: 56, title: orders api, sub: says what is left }
+    - id: budget
+      kind: strategy
+      appears: after
+      before: { x: 424, y: 36, w: 124, h: 56, title: "" }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: budget, sub: for each shop }
+    - id: db
+      kind: concrete
+      before: { x: 436, y: 100, w: 112, h: 56, title: database, sub: does the work }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: database, sub: steady load }
+  edges:
+    - { from: api, to: importer, label: limits }
+    - { from: api, to: budget, label: cost }
+    - { from: api, to: db, label: work }
+
+code:
+  go:
+    before:
+      file: limit.go
+      source: |
+        // limit.go: how much one address may do
+        const perMinute = 100
+
+        func (a *API) limit(next http.Handler) http.Handler {
+            return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                address, _, _ := net.SplitHostPort(r.RemoteAddr)
+                if !a.buckets.Take(address, perMinute) {
+                    http.Error(w, "too many requests", http.StatusTooManyRequests)
+                    return
+                }
+                next.ServeHTTP(w, r)
+            })
+        }
+
+        // client.go: in our client library
+        func (c *Client) get(url string) (*http.Response, error) {
+            for {
+                resp, err := c.http.Get(url)
+                if err != nil || resp.StatusCode != 429 {
+                    return resp, err
+                }
+                resp.Body.Close()
+                time.Sleep(time.Second)
+            }
+        }
+      roles: { api: [2, 13], db: [11, 11], importer: [16, 25] }
+      change:
+        - { line: 2, replace: 'const perMinute = 1000 // ten times as much, for everybody' }
+    after:
+      file: limit.go
+      source: |
+        // limit.go: 600 units a minute for each shop. The route says what it costs.
+        func (a *API) limited(cost int, next caller) caller {
+            return func(w http.ResponseWriter, r *http.Request, c Caller) {
+                b := a.budgets.Take(c.ShopID, cost) // {OK, Left, Window, Wait}
+
+                h := w.Header() // on every answer, also on the good ones
+                h.Set("RateLimit-Policy", `"shop";q=600;w=60`)
+                h.Set("RateLimit", fmt.Sprintf(`"shop";a=%d;w=%d`, b.Left, secs(b.Window)))
+                if !b.OK {
+                    h.Set("Retry-After", strconv.Itoa(secs(b.Wait))) // when there will be enough
+                    writeProblem(w, 429, "rate-limited", "This shop has used its 600 units for this minute.")
+                    return
+                }
+                next(w, r, c)
+            }
+        }
+
+        mux.Handle("GET /v1/orders/{id}", a.auth("orders:read", a.limited(1, a.getOrder)))
+        mux.Handle("GET /v1/orders", a.auth("orders:read", a.limited(5, a.listOrders)))
+
+        // client.go: in our client library
+        func (c *Client) get(ctx context.Context, url string) (*http.Response, error) {
+            for try := 1; ; try++ {
+                resp, err := c.send(ctx, url)
+                if err != nil || resp.StatusCode != 429 || try == 5 {
+                    return resp, err
+                }
+                resp.Body.Close()
+                told, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+                told = max(told, 1)
+                wait := time.Duration(told)*time.Second + rand.N(time.Duration(told)*time.Second)
+                select {
+                case <-time.After(wait): // never earlier than told, and not all at once
+                case <-ctx.Done():
+                    return nil, ctx.Err()
+                }
+            }
+        }
+      roles: { api: [2, 16], budget: [2, 4], take: [4, 4], tell: [6, 8], refuse: [9, 13], db: [14, 19], work: [14, 19], importer: [22, 38], wait: [29, 36] }
+    again:
+      file: routes.go
+      source: |
+        // "Shops want to download a whole year as one report." The work is large, so the cost is too:
+        mux.Handle("POST /v1/reports", a.auth("orders:read", a.limited(100, a.startReport)))
+
+        // Six reports a minute, or 600 single orders, or a mix. The answer after one report:
+        //   RateLimit-Policy: "shop";q=600;w=60
+        //   RateLimit: "shop";a=500;w=60
+    cost:
+      before: { text: "300 refusals for 30 jobs", value: 0.9 }
+      after: { text: "30 refusals for 30 jobs, spread out", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: 'One limiter for each process'
+      note: '`golang.org/x/time/rate` is a good token bucket inside one process. With four servers, each has its own, and a shop gets up to four times the limit. For one shared count, keep the numbers in a store that all servers reach. On the client, `rand.N` from `math/rand/v2` gives a random duration directly.'
+      seenIn: '`golang.org/x/time/rate`. `math/rand/v2`. `context.WithTimeout` around all tries.'
+
+  python:
+    before:
+      file: limit.py
+      source: |
+        # limit.py: how much one address may do
+        PER_MINUTE = 100
+
+
+        @app.middleware("http")
+        async def limit(request: Request, call_next: Next) -> Response:
+            if not buckets.take(request.client.host, PER_MINUTE):
+                return PlainTextResponse("too many requests", status_code=429)
+            return await call_next(request)
+
+
+        # client.py: in our client library
+        def get(self, url: str) -> httpx.Response:
+            while True:
+                reply = self.http.get(url)
+                if reply.status_code != 429:
+                    return reply
+                time.sleep(1)
+      roles: { api: [2, 9], db: [9, 9], importer: [13, 18] }
+      change:
+        - { line: 2, replace: 'PER_MINUTE = 1000  # ten times as much, for everybody' }
+    after:
+      file: limit.py
+      source: |
+        # limit.py: 600 units a minute for each shop. The route says what it costs.
+        def limited(cost: int, scope: str) -> Callable[..., Caller]:
+            def check(response: Response, caller: Annotated[Caller, Depends(needs(scope))]) -> Caller:
+                b = budgets.take(caller.shop_id, cost)  # ok, left, window, wait
+                tell = {  # on every answer, also on the good ones
+                    "RateLimit-Policy": '"shop";q=600;w=60',
+                    "RateLimit": f'"shop";a={b.left};w={math.ceil(b.window)}',
+                }
+                if not b.ok:
+                    tell["Retry-After"] = str(math.ceil(b.wait))  # when there will be enough
+                    text = "This shop has used its 600 units for this minute."
+                    raise Problem(429, "rate-limited", text, headers=tell)
+                response.headers.update(tell)
+                return caller
+
+            return check
+
+
+        @app.get("/v1/orders/{order_id}")
+        def get_order(order_id: str, caller: Annotated[Caller, Depends(limited(1, "orders:read"))]) -> Order:
+            return orders.get(caller.shop_id, order_id)
+
+
+        # client.py: in our client library
+        def get(self, url: str, tries: int = 5) -> httpx.Response:
+            for left in reversed(range(tries)):
+                reply = self.http.get(url)
+                if reply.status_code != 429 or left == 0:
+                    return reply
+                told = max(int(reply.headers.get("Retry-After", "1")), 1)
+                # never earlier than told, and not all at once
+                time.sleep(told + random.uniform(0, told))
+            raise AssertionError("unreachable")
+      roles: { api: [2, 16], budget: [2, 4], take: [4, 4], tell: [5, 13], refuse: [9, 12], db: [19, 21], work: [19, 21], importer: [25, 32], wait: [30, 32] }
+    again:
+      file: reports.py
+      source: |
+        # "Shops want to download a whole year as one report." The work is large, so the cost is too:
+        @app.post("/v1/reports", status_code=202)
+        def start_report(
+            wanted: ReportIn,
+            caller: Annotated[Caller, Depends(limited(100, "orders:read"))],
+        ) -> Operation:
+            return reports.start(caller.shop_id, wanted)
+
+        # Six reports a minute, or 600 single orders, or a mix. The answer after one report:
+        #   RateLimit-Policy: "shop";q=600;w=60
+        #   RateLimit: "shop";a=500;w=60
+    cost:
+      before: { text: "300 refusals for 30 jobs", value: 0.9 }
+      after: { text: "30 refusals for 30 jobs, spread out", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: 'Several workers, one count'
+      note: 'A Python server usually runs as several processes, and each has its own memory. A count in a dictionary is then a limit for each process. Keep it in a shared store and take from it in one step, so that two workers cannot both take the last unit. On the client, `tenacity` can hold the rule for waiting.'
+      seenIn: '`random.uniform`. `tenacity.wait_random`. `limits`. `urllib3.Retry` honours `Retry-After`.'
+
+  typescript:
+    before:
+      file: limit.ts
+      source: |
+        // limit.ts: how much one address may do
+        const PER_MINUTE = 100;
+
+        export const limit = (next: Handler): Handler => async (req, address) => {
+          if (!(await buckets.take(address, PER_MINUTE))) {
+            return new Response("too many requests", { status: 429 });
+          }
+          return next(req, address);
+        };
+
+        // client.ts: in our client library
+        export async function get(url: string): Promise<Response> {
+          for (;;) {
+            const reply = await fetch(url);
+            if (reply.status !== 429) return reply;
+            await sleep(1_000);
+          }
+        }
+      roles: { api: [2, 9], db: [8, 8], importer: [12, 18] }
+      change:
+        - { line: 2, replace: 'const PER_MINUTE = 1000; // ten times as much, for everybody' }
+    after:
+      file: limit.ts
+      source: |
+        // limit.ts: 600 units a minute for each shop. The route says what it costs.
+        export const limited = (cost: number, next: Handler): Handler => async (caller, id) => {
+          const b = await budgets.take(caller.shopId, cost); // { ok, left, window, wait }
+          const tell: Record<string, string> = { // on every answer, also on the good ones
+            "RateLimit-Policy": `"shop";q=600;w=60`,
+            "RateLimit": `"shop";a=${b.left};w=${Math.ceil(b.window)}`,
+          };
+          if (!b.ok) {
+            tell["Retry-After"] = String(Math.ceil(b.wait)); // when there will be enough
+            const text = "This shop has used its 600 units for this minute.";
+            return problem(429, "rate-limited", text, tell);
+          }
+          const reply = await next(caller, id);
+          for (const [name, value] of Object.entries(tell)) reply.headers.set(name, value);
+          return reply;
+        };
+
+        export const getOrder = needs("orders:read", limited(1, readOrder));
+        export const listOrders = needs("orders:read", limited(5, readOrders));
+
+        // client.ts: in our client library
+        export async function get(url: string, tries = 5): Promise<Response> {
+          for (let n = 1; ; n++) {
+            const reply = await fetch(url);
+            if (reply.status !== 429 || n === tries) return reply;
+            const told = Math.max(Number(reply.headers.get("Retry-After")) || 1, 1);
+            // never earlier than told, and not all at once
+            await sleep((told + Math.random() * told) * 1_000);
+          }
+        }
+      roles: { api: [2, 16], budget: [2, 3], take: [3, 3], tell: [4, 14], refuse: [8, 12], db: [13, 19], work: [13, 19], importer: [22, 30], wait: [26, 28] }
+    again:
+      file: reports.ts
+      source: |
+        // "Shops want to download a whole year as one report." The work is large, so the cost is too:
+        export const startReport = needs("orders:read", limited(100, async (caller, year) => {
+          const operation = await reports.start(caller.shopId, year);
+          return Response.json(operation, { status: 202 });
+        }));
+
+        // Six reports a minute, or 600 single orders, or a mix. The answer after one report:
+        //   RateLimit-Policy: "shop";q=600;w=60
+        //   RateLimit: "shop";a=500;w=60
+    cost:
+      before: { text: "300 refusals for 30 jobs", value: 0.9 }
+      after: { text: "30 refusals for 30 jobs, spread out", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: 'Pages cannot see your headers'
+      note: 'Code in a browser on another site can read only a few headers of your answer. Add `Access-Control-Expose-Headers: RateLimit, RateLimit-Policy, Retry-After`, or the client never learns how long to wait. When many instances of a function each hold their own count, the limit means little, so keep it in a shared store.'
+      seenIn: '`AbortSignal.timeout`. `Response.headers`. `p-queue` to slow down before the limit.'
+
+  rust:
+    before:
+      file: limit.rs
+      source: |
+        // limit.rs: how much one address may do
+        const PER_MINUTE: u32 = 100;
+
+        async fn limit(
+            State(app): State<App>,
+            ConnectInfo(from): ConnectInfo<SocketAddr>,
+            req: Request,
+            next: Next,
+        ) -> Response {
+            if !app.buckets.take(from.ip(), PER_MINUTE).await {
+                return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
+            }
+            next.run(req).await
+        }
+
+        // client.rs: in our client library
+        async fn get(&self, url: &str) -> reqwest::Result<Response> {
+            loop {
+                let reply = self.http.get(url).send().await?;
+                if reply.status() != 429 {
+                    return Ok(reply);
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+      roles: { api: [2, 14], db: [13, 13], importer: [17, 25] }
+      change:
+        - { line: 2, replace: 'const PER_MINUTE: u32 = 1000; // ten times as much, for everybody' }
+    after:
+      file: limit.rs
+      source: |
+        // limit.rs: 600 units a minute for each shop. The route says what it costs.
+        async fn limited(State((app, cost)): State<(App, u32)>, caller: Caller, req: Request, next: Next) -> Response {
+            let b = app.budgets.take(&caller.shop_id, cost).await; // ok, left, window, wait
+            let mut reply = if b.ok {
+                next.run(req).await
+            } else {
+                let text = "This shop has used its 600 units for this minute.";
+                let mut no = problem(429, "rate-limited", text);
+                no.headers_mut().insert("retry-after", b.wait_secs().into()); // when there will be enough
+                no
+            };
+            let left = format!("\"shop\";a={};w={}", b.left, b.window_secs());
+            let h = reply.headers_mut(); // on every answer, also on the good ones
+            h.insert("ratelimit-policy", HeaderValue::from_static("\"shop\";q=600;w=60"));
+            h.insert("ratelimit", left.parse().expect("plain text"));
+            reply
+        }
+
+        let costs = |n: u32| from_fn_with_state((app.clone(), n), limited);
+        let routes = Router::new()
+            .route("/v1/orders/{id}", get(get_order).layer(costs(1)))
+            .route("/v1/orders", get(list_orders).layer(costs(5)));
+
+        // client.rs: in our client library
+        async fn get(&self, url: &str) -> reqwest::Result<Response> {
+            let mut tries = 1;
+            loop {
+                let reply = self.http.get(url).send().await?;
+                if reply.status() != 429 || tries == 5 {
+                    return Ok(reply);
+                }
+                tries += 1;
+                let told = reply.headers().get("retry-after").and_then(|v| v.to_str().ok());
+                let told = told.and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).max(1.0);
+                // never earlier than told, and not all at once
+                sleep(Duration::from_secs_f64(told + rand::random::<f64>() * told)).await;
+            }
+        }
+      roles: { api: [2, 17], budget: [2, 3], take: [3, 3], db: [5, 22], work: [5, 22], refuse: [6, 11], tell: [12, 15], importer: [25, 38], wait: [33, 36] }
+    again:
+      file: routes.rs
+      source: |
+        // "Shops want to download a whole year as one report." The work is large, so the cost is too:
+        let routes = routes.route("/v1/reports", post(start_report).layer(costs(100)));
+
+        // Six reports a minute, or 600 single orders, or a mix. The answer after one report:
+        //   RateLimit-Policy: "shop";q=600;w=60
+        //   RateLimit: "shop";a=500;w=60
+    cost:
+      before: { text: "300 refusals for 30 jobs", value: 0.9 }
+      after: { text: "30 refusals for 30 jobs, spread out", value: 0.15 }
+    lens:
+      need: 2
+      needLabel: 'Know what the layer counts'
+      note: '`tower::limit::RateLimitLayer` slows down everything that passes through it, whoever sends it. It has no idea of a shop. The `governor` crate keeps a count for each key inside one process. For a limit across several servers, use a shared store. A layer runs before the handler, so a refused request costs almost nothing.'
+      seenIn: '`governor::RateLimiter::keyed`. `axum::middleware::from_fn_with_state`. `reqwest-retry`.'
+
+walk:
+  - text: A request comes in. The API knows which shop it is for and takes the cost of this call from the shop's budget.
+    nodes: [api, budget]
+    edges: [api>budget]
+    role: take
+  - text: There is enough, so the work is done.
+    nodes: [api, db]
+    edges: [api>db]
+    role: work
+  - text: The answer says what is left and for how long. A careful program can slow down before it meets the limit.
+    nodes: [api, importer]
+    edges: [api>importer]
+    role: tell
+  - text: Later the budget is used up. The answer is 429, with the number of seconds until there is enough again.
+    nodes: [api, importer]
+    edges: [api>importer]
+    role: refuse
+  - text: The import waits that long and a random bit more. So the programs that were refused together do not return together.
+    nodes: [importer]
+    edges: []
+    role: wait
+
+checks:
+  overview:
+    question: "An API answers 429 and says nothing else. What do well-meant client programs do?"
+    options:
+      - text: They guess a pause, often a short one, and many of them come back at the same time.
+        correct: true
+        why: Right. Nobody told them when it makes sense to return. One header would have.
+      - text: They stop for the day.
+        why: A few may. Most have a loop that tries again after a fixed time.
+      - text: They split their work over the hour.
+        why: They could, if they knew the limit before they met it.
+  engineer:
+    question: "The limit is counted for each IP address. An office with 40 people, and a shop with three servers, both use the API. What goes wrong?"
+    options:
+      - text: The office shares one budget, and the shop has three.
+        correct: true
+        why: Right. An address says where a request comes from, and not who is asking. Count by the key or the account.
+      - text: Nothing. Each address is treated the same.
+        why: Addresses are treated the same. Customers are not.
+      - text: The addresses change too often to be counted.
+        why: Some do. The larger error is that an address is not a customer.
+  deep:
+    question: "All refused clients wait exactly as long as Retry-After says. Why is the server overloaded again at that moment?"
+    options:
+      - text: They all got the same time and return in the same second. A random part added by the client spreads them.
+        correct: true
+        why: Right. The wait must never be shorter than told, so the random part comes on top.
+      - text: Retry-After was too short.
+        why: A longer time moves the same crowd to a later second.
+      - text: The clients should have ignored the header.
+        why: Then they come earlier, and are refused more often.
+
+reference:
+  roles:
+    - role: Budget
+      example: "600 units a minute for each shop"
+      job: Belongs to a customer, not to an address. Taken from before any work is done.
+    - role: Cost
+      example: "order 1, list 5, report 100"
+      job: Makes one large call count as much as the work that it causes.
+    - role: Answer headers
+      example: "RateLimit, RateLimit-Policy"
+      job: Tell the limit and what is left, on every answer. Not yet a finished standard.
+    - role: Refusal
+      example: "429 with Retry-After: 23"
+      job: Says that nothing was done, why, and when it makes sense to return.
+  useWhen:
+    - Anybody outside your team can call the API. One loop with a mistake in it is enough.
+    - Some calls cost a hundred times more than others.
+    - You sell different sizes. Then the limit is part of what people buy, and it belongs in the documentation.
+  avoidWhen:
+    - The whole service is overloaded, whoever asks. That is 503 and dropping work, and no customer did anything wrong.
+    - You want to stop an attack. A limit for each account does nothing against a flood without an account.
+    - One internal caller with one queue. Let it take work at its own speed.
+  tradeoffs:
+    - A strict limit protects others and stops a customer whose sale is going well. Allow bursts, and say whom to ask for more.
+    - Counting by cost is fair and harder to explain. Publish the costs, and keep them few.
+    - An exact count over many servers needs a shared store on each request. Being off by a few percent is mostly fine.
+  lookalikes:
+    - name: Shedding load
+      how: Refuses work because the server is full. A quota refuses because this caller has had its share.
+    - name: Limit on running work
+      how: Counts what runs at the same time, instead of what starts in a minute. Better for slow calls.
+    - name: Bill for use
+      how: Counts the same things and refuses nothing. The invoice comes at the end of the month.
+---
+
+## [concept] Limits as part of the contract
+
+**Every service has a limit. If you do not write it down, clients find it by accident. Tell them the limit, what is left, and when to come back, and most of them will behave well without a call to support.**
+
+An <Term id="api-quota">quota</Term> is a share of the service for one customer. When it is used up, the answer is `429 Too Many Requests`, with a <Term id="retry-after-header">Retry-After</Term> header.
+
+<Depth level={2}>
+How the counting works is a lesson of its own, on [limiter algorithms](/system-design/rate-limiter-algorithms/). Here it is about what the client gets to know. A limit without this information makes the load worse, because refused clients ask again.
+</Depth>
+
+<Depth level={3}>
+The headers `RateLimit` and `RateLimit-Policy` are being standardised. At the end of 2026 they are still a draft, and older APIs use names of their own, such as `X-RateLimit-Remaining`. `Retry-After` is part of HTTP itself, and every client library knows it. Send that one first.
+</Depth>
+
+## [problem] A hundred a minute
+
+The API counts requests for each address and refuses after a hundred in a minute. The team's client library waits one second and tries again.
+
+<Depth level={2}>
+Both halves look fine alone. The server protects itself. The client does not give up. Together they are a loop that knocks once a second for the rest of the minute.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the nightly imports run into our limit, and support gets the calls.
+
+Someone raises the limit to a thousand. The calls stop for some weeks. Then the largest shop has 30,000 orders, its import meets the new limit, and the database now gets ten times the load from everybody at midnight.
+
+The marked line is the change. It moves the wall and does not say where the wall is.
+
+<Depth level={2}>
+The address is the other mistake. A shop with four servers has four budgets. Forty people in one office have one between them, and so may thousands of phone users behind one gateway of their network.
+</Depth>
+
+<Depth level={3}>
+Counting requests hides something as well. A list of 100 orders with all their items is one request, and so is a single order. Under a limit of a thousand requests, a client can cause very little work or bring the database down. The client that sends the big ones is often doing what you recommended, since [batches](/api-design/batch-and-partial-failure/) are kinder to the network.
+</Depth>
+
+## [morph] A budget, and an answer that explains it
+
+Drag the slider. The budget now belongs to the shop, and each call takes what it costs. Every answer says what is left. A refusal says how long to wait, and the client waits that long and a random bit more.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+<Term id="request-cost">Cost</Term> does not have to be exact. Three or four sizes are enough: one order, a list, a search, a report. Write them in the documentation, so that people can plan their nightly job.
+
+The [error body](/api-design/errors-as-an-interface/) has its own code, `rate-limited`. Programs can tell this 429 from others, and people read a sentence that names the budget.
+</Depth>
+
+<Depth level={3}>
+In <Term id="ratelimit-header">RateLimit</Term>, `a` is the number of units available and `w` the seconds for which this holds. In the policy, `q` is the full quota and `w` its window. If `Retry-After` is there too, the client follows that.
+
+A refusal happens before any work, so repeating the call is safe, also for a POST. That is only true if the limiter really stands in front of everything. Clients also need an end: a number of tries, or a total time. And they should add the random part on top. A client that waits a random time between zero and `Retry-After` comes back too early.
+</Depth>
+
+## [walk] Follow an import into the limit
+
+An import reads thousands of orders of one shop. Step through it with the numbered buttons.
+
+## [again] Now a report over a whole year
+
+"Shops want to download a whole year as one report." With a count of requests, someone would invent a second limit for reports, with its own headers. With cost, it is one line, and the report takes 100 units from the same budget.
+
+<Depth level={2}>
+A shop that starts six reports in a minute has nothing left for its web shop. If that hurts, give the two uses separate budgets, for example one for each key. The nightly job then cannot starve the shop's till.
+</Depth>
+
+<Depth level={3}>
+You can send more than one policy. A short one, such as 100 units a second, smooths bursts. A long one, such as a million a day, is what the customer buys. The refusal names the one that was hit, because waiting two seconds helps with the first and not with the second.
+
+Lowering a limit is a [breaking change](/api-design/compatible-changes/), even if no field of any answer changes. Announce it, and look first at who would meet it.
+</Depth>
+
+## [play] Thirty programs at midnight
+
+Thirty imports of one shop chain start in the same second. Their shared budget is ten units in ten seconds. Choose how a refused program waits, and look at each second.
+
+Predict first.
+
+## [lens] How each language does it
+
+Most languages have a good limiter for one process. The shared count and the honest answer are your part.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-quotas-and-fair-use" />
+
+### A refusal that helps
+
+```text
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/problem+json
+RateLimit-Policy: "shop";q=600;w=60
+RateLimit: "shop";a=0;w=23
+Retry-After: 23
+
+{ "type": "https://api.shop.example/problems/rate-limited",
+  "title": "Too many requests",
+  "status": 429,
+  "code": "rate-limited",
+  "detail": "This shop has used its 600 units for this minute." }
+```
+
+### Which refusal is it?
+
+| Situation | Answer | What the client does |
+|---|---|---|
+| This customer has used its share | 429 with `Retry-After` | Waits, plus a random part |
+| The service is overloaded or down | 503 with `Retry-After` | The same, and gives up sooner |
+| This customer may never do this | 403 | Stops, and shows a message |
+| The daily quota is gone | 429, with the hours that are left | Stops the job and tells a person |
