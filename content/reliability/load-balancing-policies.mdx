@@ -1,0 +1,619 @@
+---
+title: "Load balancing from the edge to the backend"
+track: reliability
+group: Overload
+order: 14
+summary: Round robin gives every server the same number of requests, so one slow server collects a queue while the others idle. Choose by unfinished work, and take a server out when it fails quickly, because it looks like the least busy one.
+intent: One bad server among many should cost your users almost nothing.
+changeRequest: One of the four pricing servers has a failing disk, and a quarter of our price lookups take seconds. Make the gateway avoid a bad server.
+languages: [go, python, typescript, rust]
+glossary: [equal-turn-balancing, requests-in-flight, two-random-choices, outlier-ejection, lame-duck, backend-subsetting, connection-draining, tail-latency]
+
+prerequisites: []
+skills: [reliability, networking]
+depths: [overview, engineer, deep]
+
+playground:
+  model: reliability-load-balancing-policies
+  scenarios:
+    - try: "Predict, then press Send traffic. Server D has a slow disk and requests go round in turn."
+      notice: "D gets a quarter of the requests, the same as the others. Its queue grows for as long as the traffic lasts, and the other three stay almost empty."
+    - try: "Change the rule to Fewest in flight, then to Best of two."
+      notice: "D gets a small share, just what it can finish. Best of two looks at only two servers per request and does nearly as well."
+    - try: "Set server D to Fails at once and keep Fewest in flight."
+      notice: "Errors take 2 ms, so D always looks free and gets most of the traffic. Now the clever rule is worse than taking turns."
+    - try: "Turn ejection on."
+      notice: "After five failures in a row D gets no more requests for a while. Only a handful of users see an error."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: Gateway, sub: 240 req/s }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: Gateway, sub: 240 req/s }
+    - id: context
+      kind: context
+      before: { x: 178, y: 85, w: 170, h: 100, title: Picker, sub: next in turn }
+      after:  { x: 194, y: 109, w: 140, h: 52, title: Picker, sub: best of two }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 194, y: 18, w: 140, h: 52, title: "" }
+      after:  { x: 194, y: 18, w: 140, h: 52, title: In flight, sub: count per server }
+    - id: eject
+      kind: concrete
+      appears: after
+      before: { x: 194, y: 200, w: 140, h: 52, title: "" }
+      after:  { x: 194, y: 200, w: 140, h: 52, title: Ejection, sub: 5 fails in a row }
+    - id: good
+      kind: concrete
+      before: { x: 428, y: 36, w: 120, h: 52, title: "Servers A, B, C", sub: 75% of requests }
+      after:  { x: 428, y: 36, w: 120, h: 52, title: "Servers A, B, C", sub: 91% of requests }
+    - id: slow
+      kind: concrete
+      before: { x: 428, y: 182, w: 120, h: 52, title: Server D, sub: "25%, queue" }
+      after:  { x: 428, y: 182, w: 120, h: 52, title: Server D, sub: "9%, short queue" }
+  edges:
+    - { from: client, to: context, label: asks }
+    - { from: context, to: strategy }
+    - { from: context, to: eject }
+    - { from: context, to: good }
+    - { from: context, to: slow }
+
+code:
+  go:
+    before:
+      file: picker.go
+      source: |
+        // picker.go, in the gateway: chooses a pricing server for each request
+        type Picker struct {
+            backends []*Backend
+            next     atomic.Uint64
+        }
+
+        func (p *Picker) Pick() *Backend {
+            n := p.next.Add(1)
+            return p.backends[n%uint64(len(p.backends))]
+        }
+      roles: { client: [7, 7], context: [7, 10], good: [9, 9], slow: [9, 9] }
+      change:
+        - { after: 8, add: ["    for range p.backends { // skip servers that fail the health check", "        if b := p.backends[n%uint64(len(p.backends))]; b.healthy.Load() {", "            return b", "        }", "        n++", "    }"] }
+    after:
+      file: picker.go
+      source: |
+        // picker.go, in the gateway: chooses a pricing server for each request
+        type Backend struct {
+            addr     string
+            inFlight atomic.Int64
+            fails    atomic.Int64 // failures in a row
+            backAt   atomic.Int64 // unix nanoseconds: ejected until then
+        }
+
+        // Pick draws two servers and returns the one with less unfinished work.
+        func (p *Picker) Pick() *Backend {
+            in := p.usable(time.Now())
+            a, b := in[rand.IntN(len(in))], in[rand.IntN(len(in))]
+            if b.inFlight.Load() < a.inFlight.Load() {
+                return b
+            }
+            return a
+        }
+
+        // usable leaves out ejected servers, unless that is more than half of them.
+        func (p *Picker) usable(now time.Time) []*Backend {
+            var in []*Backend
+            for _, b := range p.backends {
+                if now.UnixNano() >= b.backAt.Load() {
+                    in = append(in, b)
+                }
+            }
+            if len(in)*2 < len(p.backends) {
+                return p.backends
+            }
+            return in
+        }
+
+        func (p *Picker) Do(call func(addr string) error) error {
+            b := p.Pick()
+            b.inFlight.Add(1)
+            defer b.inFlight.Add(-1)
+            err := call(b.addr)
+            if err == nil {
+                b.fails.Store(0)
+            } else if b.fails.Add(1) >= 5 {
+                b.backAt.Store(time.Now().Add(30 * time.Second).UnixNano())
+            }
+            return err
+        }
+      roles: { client: [33, 34], context: [9, 17], strategy: [35, 36], eject: [19, 31], good: [37, 37], slow: [37, 37], draw: [9, 17], count: [34, 37], result: [38, 43] }
+    again:
+      file: picker_test.go
+      source: |
+        // picker_test.go: a server with work in hand gets less new work
+        func TestSlowServerGetsLess(t *testing.T) {
+            slow, fast := &Backend{addr: "d"}, &Backend{addr: "a"}
+            slow.inFlight.Store(9)
+            p := &Picker{backends: []*Backend{slow, fast}}
+            got := 0
+            for range 1000 {
+                if p.Pick() == slow {
+                    got++
+                }
+            }
+            if got > 350 { // only when both draws hit the slow one: about 1 in 4
+                t.Errorf("the slow server got %d of 1000", got)
+            }
+        }
+    cost:
+      before: { text: "p99 6.3 s with one slow server", value: 0.9 }
+      after: { text: "p99 0.5 s with one slow server", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Atomic counters are enough, because a count that is off by one only makes a slightly worse choice. `defer` returns the slot even if the call panics. Drawing the same server twice is possible here and harmless. With gRPC, set a balancing policy in the service config, since the default `pick_first` sends everything to one address."
+      seenIn: "`round_robin` and `weighted_round_robin` in grpc-go. `httputil.ReverseProxy`, where you write the choice yourself in `Rewrite`."
+  python:
+    before:
+      file: picker.py
+      source: |
+        # picker.py, in the gateway: chooses a pricing server for each request
+        class Picker:
+            def __init__(self, backends: list[Backend]) -> None:
+                self.backends = backends
+                self.turn = itertools.cycle(backends)
+
+            def pick(self) -> Backend:
+                return next(self.turn)
+      roles: { client: [7, 7], context: [2, 8], good: [8, 8], slow: [8, 8] }
+      change:
+        - { line: 8, replace: "        return next(b for b in self.turn if b.healthy)  # skip servers that fail the health check" }
+    after:
+      file: picker.py
+      source: |
+        # picker.py, in the gateway: chooses a pricing server for each request
+        @dataclass(eq=False)
+        class Backend:
+            addr: str
+            in_flight: int = 0
+            fails: int = 0  # failures in a row
+            back_at: float = 0.0  # ejected until then
+
+
+        class Picker:
+            def __init__(self, backends: list[Backend]) -> None:
+                self.backends = backends
+
+            def pick(self) -> Backend:
+                """Draw two servers and return the one with less unfinished work."""
+                servers = self.usable()
+                two = random.sample(servers, k=min(2, len(servers)))
+                return min(two, key=lambda b: b.in_flight)
+
+            def usable(self) -> list[Backend]:
+                """Leave out ejected servers, unless that is more than half of them."""
+                now = time.monotonic()
+                servers = [b for b in self.backends if now >= b.back_at]
+                return servers if len(servers) * 2 >= len(self.backends) else self.backends
+
+            async def call[T](self, request: Callable[[str], Awaitable[T]]) -> T:
+                b = self.pick()
+                b.in_flight += 1
+                try:
+                    answer = await request(b.addr)
+                except Exception:
+                    b.fails += 1
+                    if b.fails >= 5:
+                        b.back_at = time.monotonic() + 30
+                    raise
+                else:
+                    b.fails = 0
+                    return answer
+                finally:
+                    b.in_flight -= 1
+      roles: { client: [26, 27], context: [14, 18], strategy: [28, 28], eject: [20, 24], good: [30, 30], slow: [30, 30], draw: [14, 18], count: [27, 30], result: [31, 40] }
+    again:
+      file: test_picker.py
+      source: |
+        # test_picker.py: a server with work in hand gets less new work
+        def test_a_slow_server_gets_less():
+            slow, *fast = [Backend(name) for name in ("d", "a", "b", "c")]
+            slow.in_flight = 9
+            picker = Picker([slow, *fast])
+            picks = [picker.pick() for _ in range(1000)]
+            assert slow not in picks  # it loses against any other server
+    cost:
+      before: { text: "p99 6.3 s with one slow server", value: 0.9 }
+      after: { text: "p99 0.5 s with one slow server", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "`random.sample` draws two different servers, so the busiest one never wins. In asyncio the counters need no lock. Several worker processes each count only their own requests. That still works, because a slow server holds on to the requests of every process."
+      seenIn: "`grpc.aio.insecure_channel` with a `round_robin` service config. In most Python services this choice is made by a proxy in front, such as Envoy or NGINX."
+  typescript:
+    before:
+      file: picker.ts
+      source: |
+        // picker.ts, in the gateway: chooses a pricing server for each request
+        export class Picker {
+          private turn = 0;
+          constructor(private backends: Backend[]) {}
+
+          pick(): Backend {
+            return this.backends[this.turn++ % this.backends.length];
+          }
+        }
+      roles: { client: [6, 6], context: [2, 9], good: [7, 7], slow: [7, 7] }
+      change:
+        - { line: 7, replace: "    const up = this.backends.filter((b) => b.healthy); // skip servers that fail the health check" }
+        - { after: 7, add: ["    return up[this.turn++ % up.length];"] }
+    after:
+      file: picker.ts
+      source: |
+        // picker.ts, in the gateway: chooses a pricing server for each request
+        export class Backend {
+          inFlight = 0;
+          fails = 0; // failures in a row
+          backAt = 0; // ejected until then
+          constructor(readonly addr: string) {}
+        }
+
+        export class Picker {
+          constructor(private backends: Backend[]) {}
+
+          /** Draw two servers and return the one with less unfinished work. */
+          pick(): Backend {
+            const servers = this.usable();
+            const draw = () => servers[Math.floor(Math.random() * servers.length)];
+            const [a, b] = [draw(), draw()];
+            return b.inFlight < a.inFlight ? b : a;
+          }
+
+          /** Leave out ejected servers, unless that is more than half of them. */
+          private usable(): Backend[] {
+            const servers = this.backends.filter((b) => Date.now() >= b.backAt);
+            return servers.length * 2 >= this.backends.length ? servers : this.backends;
+          }
+
+          async call<T>(request: (addr: string) => Promise<T>): Promise<T> {
+            const b = this.pick();
+            b.inFlight++;
+            try {
+              const answer = await request(b.addr);
+              b.fails = 0;
+              return answer;
+            } catch (err) {
+              if (++b.fails >= 5) b.backAt = Date.now() + 30_000;
+              throw err;
+            } finally {
+              b.inFlight--;
+            }
+          }
+        }
+      roles: { client: [26, 27], context: [12, 17], strategy: [28, 28], eject: [20, 23], good: [30, 30], slow: [30, 30], draw: [12, 17], count: [27, 30], result: [31, 37] }
+    again:
+      file: picker.test.ts
+      source: |
+        // picker.test.ts: a server with work in hand gets less new work
+        test("a slow server gets less", () => {
+          const slow = new Backend("d"), fast = new Backend("a");
+          slow.inFlight = 9;
+          const picker = new Picker([slow, fast]);
+          const picks = Array.from({ length: 1000 }, () => picker.pick());
+          const got = picks.filter((b) => b === slow).length;
+          assert.ok(got < 350, `the slow server got ${got}`); // only when both draws hit it
+        });
+    cost:
+      before: { text: "p99 6.3 s with one slow server", value: 0.9 }
+      after: { text: "p99 0.5 s with one slow server", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "`return await` matters here. Without the `await`, `finally` would run at once and the count would always be zero. `fetch` resolves for a 500 answer, so make `request` throw on a bad status, or failures never count."
+      seenIn: "`BalancedPool` in undici, which spreads requests over several upstreams. For most Node services Envoy or NGINX makes this choice."
+  rust:
+    before:
+      file: picker.rs
+      source: |
+        // picker.rs, in the gateway: chooses a pricing server for each request
+        pub struct Picker {
+            backends: Vec<Backend>,
+            next: AtomicUsize,
+        }
+
+        impl Picker {
+            pub fn pick(&self) -> &Backend {
+                let n = self.next.fetch_add(1, Ordering::Relaxed);
+                &self.backends[n % self.backends.len()]
+            }
+        }
+      roles: { client: [8, 8], context: [7, 12], good: [10, 10], slow: [10, 10] }
+      change:
+        - { line: 10, replace: "        let up: Vec<_> = self.backends.iter().filter(|b| b.is_healthy()).collect(); // health check" }
+        - { after: 10, add: ["        up[n % up.len()]"] }
+    after:
+      file: picker.rs
+      source: |
+        // picker.rs, in the gateway: chooses a pricing server for each request
+        pub struct Backend {
+            addr: String,
+            in_flight: AtomicU32,
+            health: Mutex<Health>,
+        }
+
+        #[derive(Default)]
+        struct Health {
+            fails: u32, // failures in a row
+            back_at: Option<Instant>, // ejected until then
+        }
+
+        impl Picker {
+            /// Draws two servers and returns the one with less unfinished work.
+            pub fn pick(&self) -> &Backend {
+                let servers = self.usable(Instant::now());
+                let draw = || servers[rand::random_range(0..servers.len())];
+                let (a, b) = (draw(), draw());
+                let busy = |s: &Backend| s.in_flight.load(Ordering::Relaxed);
+                if busy(b) < busy(a) { b } else { a }
+            }
+
+            /// Leaves out ejected servers, unless that is more than half of them.
+            fn usable(&self, now: Instant) -> Vec<&Backend> {
+                let ready = |b: &&Backend| b.health.lock().unwrap().back_at.is_none_or(|t| now >= t);
+                let servers: Vec<_> = self.backends.iter().filter(ready).collect();
+                if servers.len() * 2 >= self.backends.len() { servers } else { self.backends.iter().collect() }
+            }
+
+            pub async fn call<T, E, F>(&self, request: impl FnOnce(&str) -> F) -> Result<T, E>
+            where
+                F: Future<Output = Result<T, E>>,
+            {
+                let b = self.pick();
+                let _slot = Slot::take(&b.in_flight); // gives the count back when dropped
+                let answer = request(&b.addr).await;
+                let mut health = b.health.lock().unwrap();
+                health.fails = if answer.is_ok() { 0 } else { health.fails + 1 };
+                if health.fails >= 5 {
+                    health.back_at = Some(Instant::now() + Duration::from_secs(30));
+                }
+                answer
+            }
+        }
+
+        struct Slot<'a>(&'a AtomicU32);
+
+        impl<'a> Slot<'a> {
+            fn take(count: &'a AtomicU32) -> Self {
+                count.fetch_add(1, Ordering::Relaxed);
+                Slot(count)
+            }
+        }
+
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+      roles: { client: [31, 35], context: [15, 21], strategy: [47, 60], eject: [24, 28], good: [37, 37], slow: [37, 37], draw: [15, 21], count: [35, 37], result: [38, 43] }
+    again:
+      file: tests/picker.rs
+      source: |
+        // a server with work in hand gets less new work
+        #[test]
+        fn a_slow_server_gets_less() {
+            let picker = Picker::new(["d", "a"]);
+            picker.backends[0].in_flight.store(9, Ordering::Relaxed);
+            let got = (0..1000).filter(|_| picker.pick().addr == "d").count();
+            assert!(got < 350, "the slow server got {got}"); // only when both draws hit it
+        }
+    cost:
+      before: { text: "p99 6.3 s with one slow server", value: 0.9 }
+      after: { text: "p99 0.5 s with one slow server", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "Sometimes"
+      note: "The `Slot` guard matters more than it looks. If the caller drops the future in the middle of a call, the line after `.await` never runs, but `drop` does. A plain decrement at the end would leak a count with every cancelled request, and the server would look busy for ever."
+      seenIn: "`tower::balance::p2c`, which draws two services and takes the less loaded one, with `PendingRequests` as a load measure."
+
+walk:
+  - text: A price lookup arrives. The picker first drops every server that is ejected at the moment. If that would remove more than half of them, it ignores the ejections, since the fault is then probably not in the servers.
+    nodes: [client, context, eject]
+    edges: [client>context, context>eject]
+    role: eject
+  - text: It draws two of the remaining servers at random and compares how many requests each has in hand. The one with fewer wins.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: draw
+  - text: The chosen server's count goes up before the call. A slow server keeps its requests longer, so its count stays high and it loses the next comparisons.
+    nodes: [context, strategy, good]
+    edges: [context>strategy, context>good]
+    role: count
+  - text: The answer brings the count down. A success also clears the failure counter. The fifth failure in a row ejects the server for 30 seconds.
+    nodes: [context, eject, slow]
+    edges: [context>eject, context>slow]
+    role: result
+
+checks:
+  overview:
+    question: Four servers share traffic in turn. One has a slow disk and can handle less than half of its share. What happens?
+    options:
+      - text: It still gets a quarter of the requests, and its queue keeps growing.
+        correct: true
+        why: Right. Taking turns counts requests handed out. It never looks at whether they were finished.
+      - text: It gets fewer requests, because its answers come back later.
+        why: That is how a rule based on unfinished work behaves. Turns do not depend on answers.
+      - text: All users become a little slower.
+        why: Three quarters of them notice nothing. The rest wait in one long queue.
+  engineer:
+    question: You switch to the server with the fewest requests in flight. A bad release makes one server answer 500 within two milliseconds. What do you see?
+    options:
+      - text: Most of the traffic goes to the broken server, since it is always free.
+        correct: true
+        why: Right. A quick failure looks like great capacity. Count failures too, and eject the server.
+      - text: The broken server gets little traffic, because it finishes nothing useful.
+        why: The rule sees only that the request ended. It does not know how it ended.
+      - text: A quarter of the requests fail, as with taking turns.
+        why: It is worse than that. Every quick failure frees the server for the next request.
+  deep:
+    question: Fifty gateway processes each fetch the servers' load once a second and always send to the least loaded one. Loads swing wildly. What helps most?
+    options:
+      - text: Let each request draw two servers at random and compare only those.
+        correct: true
+        why: Right. With old numbers, everybody picks the same winner and floods it until the next update. Random pairs spread the choice while still avoiding the worst server.
+      - text: Fetch the load every two seconds, to smooth it.
+        why: Older numbers make the herd stay longer on one server.
+      - text: Make all fifty gateways agree on a single choice.
+        why: They already do, in effect. That is what floods one server.
+
+reference:
+  roles:
+    - role: Picker
+      example: the gateway, a proxy or a client library
+      job: Chooses a server for each request.
+    - role: Load signal
+      example: requests in flight, counted by the picker
+      job: Shows how much work a server has not finished.
+    - role: Outlier ejection
+      example: 5 failures in a row, 30 s out
+      job: Takes a failing server out before its speed makes it popular.
+    - role: Health check
+      example: GET /healthz every few seconds
+      job: Finds servers that are gone. A slow one usually passes.
+  useWhen:
+    - Request costs differ a lot, or servers differ in speed.
+    - One proxy or client sees enough traffic for its own counts to mean something.
+    - Servers fail in part, for example with a full disk or one bad dependency.
+  avoidWhen:
+    - Requests must reach a certain server, for example for a cache. Use hashing and cap the load per server.
+    - Traffic is a few requests per minute. The counts are always zero, and any rule is as good as turns.
+    - The balancer forwards TCP connections. It counts connections and cannot see the requests inside.
+  tradeoffs:
+    - Counting your own requests needs no reports from the servers, but it does not see the work sent by other clients.
+    - Ejection moves load to the servers that are left. Limit how many can be out, or a shared fault removes them all.
+    - Best of two sometimes picks the slower server. In return it needs no global view and causes no herd.
+  lookalikes:
+    - name: Consistent hashing
+      how: Sends the same key to the same server, to keep a cache warm. It ignores load.
+    - name: Circuit breaker
+      how: Stops calls to a whole dependency. Ejection stops calls to one server of it.
+    - name: Load shedding
+      how: Refuses work when all servers are full. Balancing cannot help then.
+---
+
+## [concept] Count unfinished work
+
+**A load balancer decides which server gets the next request. Handing out equal numbers of requests is fair only if all requests and all servers are equal. Unfinished work is the better thing to compare.**
+
+Four servers take turns, the rule known as <Term id="equal-turn-balancing">round robin</Term>. One of them has a failing disk. It still gets a quarter of the traffic, its queue grows, and a quarter of your users wait. The other three servers have time to spare.
+
+<Depth level={2}>
+Compare <Term id="requests-in-flight">requests in flight</Term> instead. The picker counts what it has sent and not yet had back, so it needs no report from the servers. A slow server holds its requests longer, its count stays high, and it gets less new work.
+</Depth>
+
+<Depth level={3}>
+Traffic passes several balancers on its way. DNS hands out addresses, and resolvers cache them, so a change takes effect slowly. A network balancer spreads connections. A proxy or client library chooses a server for each request, and only this last layer can react to one slow server. [Load balancers, proxies and CDNs](/networking/load-balancing-and-cdn/) covers what each one can see.
+</Depth>
+
+## [problem] Taking turns
+
+The gateway keeps a list of pricing servers and goes round it. Every server gets the same number of requests, and the dashboard of requests per server shows four equal lines. It looks fair.
+
+<Depth level={2}>
+Equal counts would also be wrong with healthy servers if requests differ. One lookup reads a single price and another reads a price list of ten thousand. Requests per second say little about load.
+</Depth>
+
+<Depth level={3}>
+With HTTP/2 and gRPC there is a further trap. One long connection carries many requests, so a balancer that spreads connections can leave a server with a hundred times the load of its neighbour.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** one of the four pricing servers has a failing disk, and a quarter of our price lookups take seconds. Make the gateway avoid a bad server.
+
+The marked lines skip servers that fail their health check. Nothing improves. The health check asks for `/healthz`, which reads no disk and answers in a millisecond. The server is healthy by that test and slow for every user.
+
+<Depth level={2}>
+The user sees it in the <Term id="tail-latency">tail latency</Term>. The median barely moves, since three of four requests are fine. The p99 is the length of the queue at the slow server, and it grows with every second of traffic.
+</Depth>
+
+<Depth level={3}>
+A deeper health check that reads the disk would find this fault. It brings a new risk. If the check touches a database that all servers share, a slow database fails every check at once, and the balancer removes the whole fleet.
+</Depth>
+
+## [morph] Two draws, one count, one exit
+
+Drag the slider. The turn counter is gone. The picker draws two servers at random and takes the one with fewer requests in flight. A server that fails five times in a row is left out for 30 seconds.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Why two and not all? Comparing all servers is fine inside one process. With many gateways, each knows only its own requests, and they would tend to agree on the same quiet server. <Term id="two-random-choices">Two random choices</Term> avoid that, and they already avoid the worst server nearly always.
+</Depth>
+
+<Depth level={3}>
+The gain from the second draw is large. If you throw n balls into n bins at random, the fullest bin holds about log n / log log n balls. With the better of two bins it holds about log log n. A third choice improves only the constant.
+</Depth>
+
+## [walk] One lookup, four steps
+
+Step through the walkthrough.
+
+<Depth level={2}>
+<Term id="outlier-ejection">Ejection</Term> is needed because of a blind spot. A server that fails at once has nothing in flight and always wins the comparison. Without ejection it would attract most of the traffic and turn it into errors.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`rand.IntN` comes from `math/rand/v2`, which is safe to call from many goroutines. After 30 seconds the failure count is still 5, so a single new failure ejects the server again.</Lang>
+<Lang only="python">`call[T]` is the type parameter syntax of Python 3.12. After 30 seconds `fails` is still 5, so a single new failure ejects the server again.</Lang>
+<Lang only="typescript">After 30 seconds `fails` is still 5, so a single new failure ejects the server again. `Date.now()` can jump when the clock is corrected; `performance.now()` cannot.</Lang>
+<Lang only="rust">`is_none_or` is in the standard library since Rust 1.82. The lock is taken only after the `.await`, so it is never held across it. After 30 seconds `fails` is still 5, so one new failure ejects the server again.</Lang>
+</Depth>
+
+## [again] The same slow disk again
+
+The disk gets slow again. The server's count rises to a few requests and stays there, because it loses most comparisons. It now gets about as much as it can finish. The p99 goes from several seconds to about half a second, which is mostly the time this server needs for one lookup.
+
+<Depth level={2}>
+Planned shutdowns need the same care. A server about to stop should first say so, finish what it has, and refuse nothing. The SRE book calls this state <Term id="lame-duck">lame duck</Term>. In Kubernetes, failing readiness and then waiting a few seconds has this effect.
+</Depth>
+
+<Depth level={3}>
+With hundreds of clients and hundreds of servers, connections from everyone to everyone cost memory and health checks. <Term id="backend-subsetting">Subsetting</Term> gives each client a fixed part of the servers. Spread the parts evenly, or some servers end up with far more clients than others.
+</Depth>
+
+## [play] Four servers, one of them bad
+
+Choose the rule and what is wrong with server D, then send 10 seconds of traffic and watch the queues.
+
+## [lens] How each language does it
+
+The rule takes a few lines anywhere. The care goes into giving the count back when a call fails or is cancelled.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Most teams configure this instead of writing it. In Envoy the policy is `LEAST_REQUEST`, which compares two random hosts by default. In NGINX it is `random two least_conn`, and in HAProxy `balance leastconn`.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-load-balancing-policies" />
+
+### Which rule looks at what
+
+| Rule | Compares | One slow server | One server failing fast |
+|---|---|---|---|
+| Round robin | nothing | gets a full share, queue grows | gets a full share |
+| Weighted | a number you set or it reports | fine if the number is current | gets a full share |
+| Fewest in flight | unfinished requests | gets what it can finish | attracts most of the traffic |
+| Best of two | two servers' unfinished requests | gets what it can finish | attracts more than its share |
+| With ejection | also failures in a row | as above | out after a few failures |
+
+When all servers are full, no rule helps. Continue with [Handling overload](/reliability/handling-overload/).
