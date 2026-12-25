@@ -1,0 +1,747 @@
+---
+title: Transactional memory
+track: concurrency
+group: Correctness
+order: 28
+summary: "Mark a piece of code as one step. It works on private notes, and at the end all its changes become visible together, or none do and it runs again. Two such pieces can be joined into a larger one, which locks do not allow. In return, nothing inside may have an effect that you cannot take back."
+intent: Build one safe step out of two others without knowing their locks, and know what must stay out of it.
+changeRequest: Customers may now move money between two of their accounts. Withdraw and deposit are both thread-safe, and yet the daily check finds money missing for a moment.
+languages: [go, python, typescript, rust]
+glossary: [transactional-memory, stm-read-set, stm-write-buffer, zombie-transaction, opacity-guarantee, hardware-transactional-memory, composable-condition, lock-ordering, livelock, write-skew]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/locking-granularity, concurrency/deadlock-and-liveness]
+skills: [concurrency, lock-free]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-transactional-memory
+  scenarios:
+    - try: "Run two locked steps with 4 accounts."
+      notice: "The auditor adds everything up 3,348 times and gets a wrong total 1,759 times. No money is lost in the end."
+    - try: "Predict, then run one transaction with 4 accounts and the mail inside."
+      notice: "Every total is right. But 562 transactions had to run again, and each run sent a mail, so 1,562 mails went out."
+    - try: "Send the mail after the transaction, and then try 200 accounts."
+      notice: "1,000 mails for 1,000 transfers. With 200 accounts only 8 transactions run again, because two transfers rarely meet."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: worker
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 52, title: transfer, sub: from A to B }
+      after:  { x: 12, y: 40, w: 124, h: 52, title: transfer, sub: from A to B }
+    - id: auditor
+      kind: client
+      before: { x: 12, y: 180, w: 124, h: 52, title: daily check, sub: adds up all }
+      after:  { x: 12, y: 180, w: 124, h: 52, title: daily check, sub: adds up all }
+    - id: accounts
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: accounts, sub: one lock for each }
+      after:  { x: 420, y: 180, w: 128, h: 52, title: accounts, sub: with a version }
+    - id: tx
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 40, w: 128, h: 52, title: "" }
+      after:  { x: 420, y: 40, w: 128, h: 52, title: transaction, sub: private notes }
+  edges:
+    - { from: worker, to: tx, label: run }
+    - { from: tx, to: accounts, label: commit }
+    - { from: auditor, to: accounts, label: read }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: accounts.go
+      source: |
+        // accounts.go: each operation is safe by itself
+        type Account struct {
+            mu      sync.Mutex
+            balance int64
+        }
+
+        func (a *Account) Withdraw(cents int64) error {
+            a.mu.Lock()
+            defer a.mu.Unlock()
+            if a.balance < cents {
+                return ErrNoFunds
+            }
+            a.balance -= cents
+            return nil
+        }
+
+        func (a *Account) Deposit(cents int64) {
+            a.mu.Lock()
+            defer a.mu.Unlock()
+            a.balance += cents
+        }
+
+        func Transfer(from, to *Account, cents int64) error {
+            if err := from.Withdraw(cents); err != nil {
+                return err
+            }
+            to.Deposit(cents)
+            return nil
+        }
+      roles: { accounts: [3, 27], worker: [23, 29] }
+      change:
+        - { line: 24, replace: '    if err := from.Withdraw(cents); err != nil { // the money has left' }
+        - { line: 27, replace: '    to.Deposit(cents) // and has not arrived. Anybody can look in between' }
+    after:
+      file: accounts.go
+      source: |
+        // accounts.go: both operations run in a transaction, and so does their combination
+        func Withdraw(t *stm.Tx, a *stm.Ref, cents int64) error {
+            balance, err := t.Get(a)
+            if err != nil {
+                return err
+            }
+            if balance < cents {
+                return ErrNoFunds
+            }
+            t.Set(a, balance-cents) // a note, nobody sees it yet
+            return nil
+        }
+
+        func Deposit(t *stm.Tx, a *stm.Ref, cents int64) error {
+            balance, err := t.Get(a)
+            t.Set(a, balance+cents)
+            return err
+        }
+
+        func Transfer(from, to *stm.Ref, cents int64) error {
+            return stm.Atomically(func(t *stm.Tx) error {
+                if err := Withdraw(t, from, cents); err != nil {
+                    return err
+                }
+                return Deposit(t, to, cents)
+            }) // here both changes appear at once, or it runs again
+        }
+      roles: { worker: [2, 27], tx: [2, 26], get: [3, 15], set: [10, 16], again: [21, 26], accounts: [26, 26], commit: [26, 26] }
+    again:
+      file: stm.go
+      source: |
+        // stm.go: enough to see how it works. A commit takes one lock, and running does not.
+        type cell struct{ value int64; version uint64 }
+        type Ref struct{ now atomic.Pointer[cell] }
+        type Tx struct {
+            start  uint64
+            reads  []*Ref
+            writes map[*Ref]int64
+        }
+
+        var clock atomic.Uint64 // goes up with every commit
+        var committing sync.Mutex
+        var errAgain = errors.New("somebody was faster")
+
+        func (t *Tx) Get(r *Ref) (int64, error) {
+            if v, ok := t.writes[r]; ok {
+                return v, nil
+            }
+            c := r.now.Load()
+            if c.version > t.start {
+                return 0, errAgain // changed since we began
+            }
+            t.reads = append(t.reads, r)
+            return c.value, nil
+        }
+
+        func (t *Tx) Set(r *Ref, v int64) { t.writes[r] = v }
+
+        func Atomically(work func(*Tx) error) error {
+            for {
+                t := &Tx{start: clock.Load(), writes: map[*Ref]int64{}}
+                err := work(t)
+                if err == nil {
+                    err = t.commit()
+                }
+                if err != errAgain {
+                    return err
+                }
+            }
+        }
+
+        func (t *Tx) commit() error {
+            committing.Lock()
+            defer committing.Unlock()
+            for _, r := range t.reads {
+                if r.now.Load().version > t.start {
+                    return errAgain
+                }
+            }
+            version := clock.Load() + 1
+            for r, v := range t.writes {
+                r.now.Store(&cell{v, version})
+            }
+            clock.Store(version)
+            return nil
+        }
+    cost:
+      before: { text: "1,759 of 3,348 totals are wrong", value: 0.95 }
+      after: { text: "no total is wrong", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Not the custom
+      note: 'Go has no transactional memory, and programs seldom miss it. Most of the time one mutex for both accounts will do, or one goroutine that owns them. The `stm` package here is the small one from the last step of this lesson.'
+      seenIn: 'Database transactions are the form that you meet every day.'
+
+  python:
+    before:
+      file: accounts.py
+      source: |
+        # accounts.py: each operation is safe by itself
+        class Account:
+            def __init__(self, balance: int) -> None:
+                self._lock = threading.Lock()
+                self.balance = balance
+
+            def withdraw(self, cents: int) -> None:
+                with self._lock:
+                    if self.balance < cents:
+                        raise NoFunds
+                    self.balance -= cents
+
+            def deposit(self, cents: int) -> None:
+                with self._lock:
+                    self.balance += cents
+
+
+        def transfer(source: Account, target: Account, cents: int) -> None:
+            source.withdraw(cents)
+            target.deposit(cents)
+      roles: { accounts: [4, 20], worker: [18, 20] }
+      change:
+        - { line: 19, replace: '    source.withdraw(cents)  # the money has left' }
+        - { line: 20, replace: '    target.deposit(cents)  # and has not arrived. Anybody can look in between' }
+    after:
+      file: accounts.py
+      source: |
+        # accounts.py: both operations run in a transaction, and so does their combination
+        def withdraw(tx: Tx, account: Ref, cents: int) -> None:
+            balance = tx.get(account)
+            if balance < cents:
+                raise NoFunds
+            tx.set(account, balance - cents)  # a note, nobody sees it yet
+
+
+        def deposit(tx: Tx, account: Ref, cents: int) -> None:
+            tx.set(account, tx.get(account) + cents)
+
+
+        def transfer(source: Ref, target: Ref, cents: int) -> None:
+            def both(tx: Tx) -> None:
+                withdraw(tx, source, cents)
+                deposit(tx, target, cents)
+
+            atomically(both)  # both changes appear at once, or it runs again
+      roles: { worker: [2, 16], tx: [2, 18], get: [3, 10], set: [6, 10], accounts: [18, 18], commit: [18, 18], again: [18, 18] }
+    again:
+      file: stm.py
+      source: |
+        # stm.py: enough to see how it works. A commit takes one lock, and running does not.
+        class Again(Exception):
+            """Somebody was faster."""
+
+
+        class Ref:
+            def __init__(self, value: int) -> None:
+                self.now = (value, 0)  # value and version, replaced together
+
+
+        clock = 0  # goes up with every commit
+        committing = threading.Lock()
+
+
+        class Tx:
+            def __init__(self) -> None:
+                self.start, self.reads, self.writes = clock, set(), {}
+
+            def get(self, ref: Ref) -> int:
+                if ref in self.writes:
+                    return self.writes[ref]
+                value, version = ref.now
+                if version > self.start:
+                    raise Again  # changed since we began
+                self.reads.add(ref)
+                return value
+
+            def set(self, ref: Ref, value: int) -> None:
+                self.writes[ref] = value
+
+            def commit(self) -> None:
+                global clock
+                with committing:
+                    if any(ref.now[1] > self.start for ref in self.reads):
+                        raise Again
+                    for ref, value in self.writes.items():
+                        ref.now = (value, clock + 1)
+                    clock += 1
+
+
+        def atomically(work: Callable[[Tx], None]) -> None:
+            while True:
+                tx = Tx()
+                try:
+                    work(tx)
+                    return tx.commit()
+                except Again:
+                    continue
+    cost:
+      before: { text: "1,759 of 3,348 totals are wrong", value: 0.95 }
+      after: { text: "no total is wrong", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Not the custom
+      note: 'The standard library has nothing like it. One lock around both accounts is the usual answer, or a transaction in the database. The `stm` module here is the small one from the last step of this lesson.'
+      seenIn: 'The idea is built into Clojure, as refs that you change inside `dosync`.'
+
+  typescript:
+    before:
+      file: accounts.ts
+      source: |
+        // accounts.ts: each operation is safe by itself
+        export class Account {
+          constructor(public balance: number) {}
+
+          async withdraw(cents: number): Promise<void> {
+            if (this.balance < cents) throw new NoFunds();
+            this.balance -= cents;
+            await journal.append(this, -cents);
+          }
+
+          async deposit(cents: number): Promise<void> {
+            this.balance += cents;
+            await journal.append(this, cents);
+          }
+        }
+
+        export async function transfer(from: Account, to: Account, cents: number): Promise<void> {
+          await from.withdraw(cents);
+          await to.deposit(cents);
+        }
+      roles: { accounts: [3, 19], worker: [17, 20] }
+      change:
+        - { line: 18, replace: '  await from.withdraw(cents); // the money has left' }
+        - { line: 19, replace: '  await to.deposit(cents); // and has not arrived. Others run during the await' }
+    after:
+      file: accounts.ts
+      source: |
+        // accounts.ts: both operations run in a transaction, and so does their combination
+        export async function withdraw(tx: Tx, account: Ref, cents: number): Promise<void> {
+          const balance = tx.get(account);
+          if (balance < cents) throw new NoFunds();
+          await limits.check(account, cents); // others may run here
+          tx.set(account, balance - cents); // a note, nobody sees it yet
+        }
+
+        export async function deposit(tx: Tx, account: Ref, cents: number): Promise<void> {
+          tx.set(account, tx.get(account) + cents);
+        }
+
+        export async function transfer(from: Ref, to: Ref, cents: number): Promise<void> {
+          await atomically(async (tx) => {
+            await withdraw(tx, from, cents);
+            await deposit(tx, to, cents);
+          }); // here both changes appear at once, or it runs again
+        }
+      roles: { worker: [2, 18], tx: [2, 17], get: [3, 10], set: [6, 10], again: [14, 17], accounts: [17, 17], commit: [17, 17] }
+    again:
+      file: stm.ts
+      source: |
+        // stm.ts: enough to see how it works. The commit has no await, so it is one step.
+        class Again extends Error {} // somebody was faster
+        export class Ref {
+          version = 0;
+          constructor(public value: number) {}
+        }
+        let clock = 0; // goes up with every commit
+
+        export class Tx {
+          private start = clock;
+          private reads = new Set<Ref>();
+          private writes = new Map<Ref, number>();
+
+          get(ref: Ref): number {
+            const noted = this.writes.get(ref);
+            if (noted !== undefined) return noted;
+            if (ref.version > this.start) throw new Again(); // changed since we began
+            this.reads.add(ref);
+            return ref.value;
+          }
+
+          set(ref: Ref, value: number): void {
+            this.writes.set(ref, value);
+          }
+
+          commit(): void {
+            for (const ref of this.reads) if (ref.version > this.start) throw new Again();
+            clock++;
+            for (const [ref, value] of this.writes) {
+              ref.value = value;
+              ref.version = clock;
+            }
+          }
+        }
+
+        export async function atomically(work: (tx: Tx) => Promise<void>): Promise<void> {
+          for (;;) {
+            const tx = new Tx();
+            try {
+              await work(tx);
+              return tx.commit();
+            } catch (error) {
+              if (!(error instanceof Again)) throw error;
+            }
+          }
+        }
+    cost:
+      before: { text: "1,759 of 3,348 totals are wrong", value: 0.95 }
+      after: { text: "no total is wrong", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: Between awaits
+      note: 'One thread is enough for the problem, since others run during an `await`. If you can do both changes without an `await` in between, that is already one step, and you need nothing else.'
+      seenIn: 'IndexedDB in the browser has transactions over several stores. They end by themselves when you wait for something else.'
+
+  rust:
+    before:
+      file: accounts.rs
+      source: |
+        // accounts.rs: each operation is safe by itself
+        pub struct Account {
+            balance: Mutex<i64>,
+        }
+
+        impl Account {
+            pub fn withdraw(&self, cents: i64) -> Result<(), NoFunds> {
+                let mut balance = self.balance.lock().unwrap();
+                if *balance < cents {
+                    return Err(NoFunds);
+                }
+                *balance -= cents;
+                Ok(())
+            }
+
+            pub fn deposit(&self, cents: i64) {
+                *self.balance.lock().unwrap() += cents;
+            }
+        }
+
+        pub fn transfer(from: &Account, to: &Account, cents: i64) -> Result<(), NoFunds> {
+            from.withdraw(cents)?;
+            to.deposit(cents);
+            Ok(())
+        }
+      roles: { accounts: [3, 23], worker: [21, 25] }
+      change:
+        - { line: 22, replace: '    from.withdraw(cents)?; // the money has left' }
+        - { line: 23, replace: '    to.deposit(cents); // and has not arrived. Anybody can look in between' }
+    after:
+      file: accounts.rs
+      source: |
+        // accounts.rs: both operations run in a transaction, and so does their combination
+        pub fn withdraw<'a>(tx: &mut Tx<'a>, account: &'a Ref, cents: i64) -> Result<(), Stop> {
+            let balance = tx.get(account)?;
+            if balance < cents {
+                return Err(Stop::NoFunds);
+            }
+            tx.set(account, balance - cents); // a note, nobody sees it yet
+            Ok(())
+        }
+
+        pub fn deposit<'a>(tx: &mut Tx<'a>, account: &'a Ref, cents: i64) -> Result<(), Stop> {
+            let balance = tx.get(account)?;
+            tx.set(account, balance + cents);
+            Ok(())
+        }
+
+        pub fn transfer(from: &Ref, to: &Ref, cents: i64) -> Result<(), Stop> {
+            atomically(|tx| {
+                withdraw(tx, from, cents)?;
+                deposit(tx, to, cents)
+            }) // here both changes appear at once, or it runs again
+        }
+      roles: { worker: [2, 22], tx: [2, 21], get: [3, 12], set: [7, 13], again: [18, 21], accounts: [21, 21], commit: [21, 21] }
+    again:
+      file: stm.rs
+      source: |
+        // stm.rs: enough to see how it works. A commit takes one lock, and running does not.
+        pub struct Ref(Mutex<(i64, u64)>); // value and version, held for a moment only
+        pub enum Stop { Again, NoFunds }
+
+        static CLOCK: AtomicU64 = AtomicU64::new(0); // goes up with every commit
+        static COMMITTING: Mutex<()> = Mutex::new(());
+
+        pub struct Tx<'a> {
+            start: u64,
+            reads: Vec<&'a Ref>,
+            writes: Vec<(&'a Ref, i64)>,
+        }
+
+        impl<'a> Tx<'a> {
+            pub fn get(&mut self, r: &'a Ref) -> Result<i64, Stop> {
+                if let Some((_, v)) = self.writes.iter().rev().find(|(w, _)| std::ptr::eq(*w, r)) {
+                    return Ok(*v);
+                }
+                let (value, version) = *r.0.lock().unwrap();
+                if version > self.start {
+                    return Err(Stop::Again); // changed since we began
+                }
+                self.reads.push(r);
+                Ok(value)
+            }
+
+            pub fn set(&mut self, r: &'a Ref, value: i64) {
+                self.writes.push((r, value));
+            }
+
+            fn commit(self) -> Result<(), Stop> {
+                let _one = COMMITTING.lock().unwrap();
+                if self.reads.iter().any(|r| r.0.lock().unwrap().1 > self.start) {
+                    return Err(Stop::Again);
+                }
+                let version = CLOCK.load(SeqCst) + 1;
+                for (r, value) in self.writes {
+                    *r.0.lock().unwrap() = (value, version);
+                }
+                CLOCK.store(version, SeqCst);
+                Ok(())
+            }
+        }
+
+        pub fn atomically<'a>(work: impl Fn(&mut Tx<'a>) -> Result<(), Stop>) -> Result<(), Stop> {
+            loop {
+                let mut tx = Tx { start: CLOCK.load(SeqCst), reads: vec![], writes: vec![] };
+                match work(&mut tx).and_then(|_| tx.commit()) {
+                    Err(Stop::Again) => continue,
+                    done => return done,
+                }
+            }
+        }
+    cost:
+      before: { text: "1,759 of 3,348 totals are wrong", value: 0.95 }
+      after: { text: "no total is wrong", value: 0.1 }
+    lens:
+      need: 1
+      needLabel: As a crate
+      note: 'The `stm` crate has `TVar` and `atomically`, much like Haskell. The compiler cannot stop you from printing or sending inside a transaction. In Haskell the types can.'
+      seenIn: 'Haskell''s `Control.Concurrent.STM` is the best-known version, and the model for most others.'
+
+# ---------------------------------------------------------------- one transfer, step by step
+walk:
+  - text: A transfer starts and notes the time on the clock, which goes up with each commit. It reads the balance of A. The transaction remembers that it has read it.
+    nodes: [worker, tx]
+    edges: [worker>tx]
+    role: get
+  - text: It writes the new balances of A and B. Both go into its private notes, and the accounts stay as they were. The daily check still sees the old total.
+    nodes: [tx]
+    edges: []
+    role: set
+  - text: At the end it asks whether anything it has read has changed since it started. If not, both balances are replaced in one step.
+    nodes: [tx, accounts]
+    edges: [tx>accounts]
+    role: commit
+  - text: If something has changed, the notes are thrown away and the whole piece runs again with the new balances. Nobody has seen anything of the first try.
+    nodes: [worker, tx]
+    edges: [worker>tx]
+    role: again
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: Withdraw and deposit are both thread-safe. Why is a transfer made of the two not safe?
+    options:
+      - text: Between the two calls, others can see that the money has left one account and not reached the other.
+        correct: true
+        why: Right. Each call protects its own step. Nothing protects the gap between them.
+      - text: Two threads could change the same balance at the same time.
+        why: The lock in each account prevents that. No update gets lost here.
+      - text: It is safe, because all parts are.
+        why: That is the trap. Safety of the parts does not carry over to the whole.
+  engineer:
+    question: A transaction sends a mail in the middle. What can go wrong?
+    options:
+      - text: It may run several times, and each run sends the mail. Or it may give up in the end, with the mail already sent.
+        correct: true
+        why: Right. The notes can be thrown away, a mail cannot. Collect what has to be done, and do it after the commit.
+      - text: Nothing, because the mail is part of the transaction and is taken back with it.
+        why: Only changes that go through the transaction can be taken back. The mail server knows nothing of it.
+      - text: The mail is delayed until the commit.
+        why: Not by itself. You have to arrange that, by sending it afterwards.
+  deep:
+    question: A transaction that is bound to fail keeps running for a while. Why does a good system stop it from seeing mixed old and new values?
+    options:
+      - text: Code that sees impossible values may loop for ever, divide by zero or read outside an array, before anybody checks it.
+        correct: true
+        why: Right. The check at the end comes too late for that. So each read is checked against the start of the transaction.
+      - text: Otherwise it would commit wrong values.
+        why: The check at the end prevents that already.
+      - text: To make the transaction finish faster.
+        why: Stopping early does save time. The reason for the rule is that such code can do harm.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Shared value
+      example: { go: "stm.Ref", python: Ref, typescript: Ref, rust: Ref }
+      job: A value with a version. It can only be changed by a commit.
+    - role: Notes
+      example: { go: "reads, writes", python: "reads, writes", typescript: "reads, writes", rust: "reads, writes" }
+      job: What this run has read, and what it wants to change.
+    - role: Commit
+      example: { go: commit, python: commit, typescript: commit, rust: commit }
+      job: Checks that all reads still hold, and shows all writes in one step.
+    - role: Retry loop
+      example: { go: Atomically, python: atomically, typescript: atomically, rust: atomically }
+      job: Runs the work again until it gets through.
+  useWhen:
+    - Operations on several objects must be combined in ways that you do not know in advance.
+    - Conflicts are rare and transactions are short, and they only touch memory.
+  avoidWhen:
+    - The work talks to the outside, such as files, mail or other services.
+    - Everybody changes the same few values. Then most of the work is done twice.
+    - One lock over a few lines would do. It is easier to understand and usually faster.
+  tradeoffs:
+    - No deadlock and no lock order to agree on. In return, work may be thrown away.
+    - Every read and write goes through the transaction, which costs more than a plain access.
+  lookalikes:
+    - name: Database transaction
+      how: The same promise for data on disk, plus durability. Isolation is often weaker by default.
+    - name: Compare-and-swap loop
+      how: The same try, check and repeat, for a single value.
+    - name: One lock for everything
+      how: Also combines freely. Only one piece of work runs at a time.
+---
+
+## [concept] All of it, or run it again
+
+**A transaction in memory is a piece of code that takes effect as one step. It works on private notes. At the end, all changes appear together. If somebody else changed what it had read, the notes are dropped and it runs again.**
+
+You say what belongs together, and not which locks to take in which order. That makes one thing possible that locks do not offer. Two such pieces can be put into a larger one, and the larger one is a single step as well.
+
+<Depth level={2}>
+This is called software <Term id="transactional-memory">transactional memory</Term>, or STM. It treats memory as a database treats its rows. It assumes that things will go well and checks at the end. That is the optimistic way, while a lock prevents conflicts in advance.
+</Depth>
+
+<Depth level={3}>
+Haskell and Clojure have it built in, and other languages have libraries. It never became the normal way to write concurrent programs, for reasons that you will see below. It is still worth knowing, because the same thinking is behind database isolation, optimistic locking and most lock-free code.
+</Depth>
+
+## [problem] Two safe operations
+
+A wallet service keeps balances in memory. Each account has a lock. `withdraw` takes it, checks the balance and lowers it. `deposit` takes it and raises the balance. Both have been tested with many threads, and both are correct.
+
+A daily check adds up all accounts. The sum has to match the money at the bank.
+
+<Depth level={2}>
+<Lang only="typescript">In TypeScript there is no lock, because the change itself runs without interruption. After it, each operation waits for the journal, and others may run.</Lang>
+<Lang only="go">The locks are inside the accounts. Whoever uses an account does not have to know about them, which is good design.</Lang>
+<Lang only="python">The locks are inside the accounts. Whoever uses an account does not have to know about them, which is good design.</Lang>
+<Lang only="rust">The locks are inside the accounts. Whoever uses an account does not have to know about them, which is good design.</Lang>
+</Depth>
+
+<Depth level={3}>
+Seen from outside, each operation has [one step at which it takes effect](/concurrency/linearizability-in-practice/). A sequence of two operations has two such steps, and there is always a moment between them.
+</Depth>
+
+## [pain] Money in between
+
+**What happened:** customers can now move money between their accounts. The new function calls `withdraw` and then `deposit`. Since then, the daily check reports missing money about once a week. A second look a moment later finds everything in order.
+
+The marked lines show the gap. After the first one, the money is in neither account.
+
+<Depth level={2}>
+How would you repair that with locks? `transfer` has to hold both locks from start to end. So the locks must be visible from outside, or there must be versions of both operations that expect the lock to be held. If one transfer goes from A to B and another from B to A, they can [wait for each other for ever](/concurrency/deadlock-and-liveness/). So everybody has to take the locks in the same order. The check needs all the locks at once.
+
+Each of these is doable. Together they mean that every new combination needs somebody who knows all locks.
+</Depth>
+
+<Depth level={3}>
+It gets harder when an operation should wait. "Take the money from the first of two accounts that has enough" cannot be built from two blocking calls. Haskell's STM has a word for it. `retry` puts a transaction to sleep until something it has read changes, and `orElse` tries a second one if the first would wait.
+</Depth>
+
+## [morph] Notes first, then one step
+
+Drag the slider. `withdraw` and `deposit` now get a transaction and work through it. What they read is remembered, and what they write stays in the notes.
+
+`transfer` puts both into one transaction. At its end, the system checks that nothing it has read was changed. Then both balances are replaced at once. The daily check runs in a transaction too, so it sees either the time before or the time after.
+
+<Depth level={2}>
+Nobody had to know a lock or an order. If you add a fee tomorrow, that is one more line in the same transaction, and the whole stays a single step.
+
+What a transaction has read is its <Term id="stm-read-set">read set</Term>. What it wants to change is its <Term id="stm-write-buffer">write buffer</Term>. An error in the middle is simple. The notes are dropped, and nothing has happened.
+</Depth>
+
+<Depth level={3}>
+The sample's design is close to an algorithm called TL2, from 2006. There is one global clock. A transaction notes it at the start. Every value has the version of its last commit. A read that finds a version newer than the start gives up at once.
+
+Why at once, and not at the end? Imagine that the code computes 100 divided by the total of two balances. With one old and one new balance, that total could be 0, which can never really happen. Such a run is called a <Term id="zombie-transaction">zombie</Term>. It cannot commit, and it can still crash or loop for ever. The guarantee that no transaction ever sees a mixed state is called <Term id="opacity-guarantee">opacity</Term>.
+</Depth>
+
+## [walk] Follow one transfer
+
+It reads, takes notes and commits. Step through it.
+
+<Depth level={3}>
+<Lang only="go">`Get` returns an error if the value is too new. The code passes it on as usual, and `Atomically` recognises it and starts again.</Lang>
+<Lang only="python">`get` raises an exception if the value is too new. Be careful with a broad `except Exception` inside a transaction, because it would swallow this signal.</Lang>
+<Lang only="typescript">`get` throws if the value is too new. Be careful with a `catch` inside a transaction, because it would swallow this signal.</Lang>
+<Lang only="rust">`get` returns `Stop::Again` if the value is too new, and `?` passes it on. `atomically` recognises it and starts again. A panic would drop the notes too.</Lang>
+</Depth>
+
+## [again] And a mail to the customer
+
+The next request is a mail after each transfer. Somebody puts it right behind the deposit, inside the transaction. Customers get two or three mails for one transfer.
+
+A transaction may run several times. So keep out of it whatever cannot be taken back. Send the mail after the transaction has returned.
+
+The added code shows the whole mechanism. It is short, because it takes one lock for each commit. Real systems do more to let commits run side by side.
+
+<Depth level={2}>
+How often does it run again? That depends on how often two transactions meet. In the playground's model, with 4 accounts, 562 extra runs come on top of 1,000 transfers. With 200 accounts it is 8. Long transactions suffer most. A sum over all accounts can fail again and again while small transfers slip past it.
+
+The small version here has no answer to that. Real ones keep some old versions for readers, or let an old transaction go first.
+</Depth>
+
+<Depth level={3}>
+Processors have tried it too. In <Term id="hardware-transactional-memory">hardware transactional memory</Term>, the cache holds the notes, and the messages that keep caches in step report the conflicts. That is fast, and it is limited by the size of the cache. An interrupt also ends the transaction, so there must always be another way, usually a lock.
+
+Intel's version is called TSX and has had a hard life. Errors and security holes led to updates that turned it off on many processors, the last large one in 2021. Newer client processors do not have it at all. So check at run time, and never depend on it.
+</Depth>
+
+## [play] Transfer without locks
+
+Eight workers move money, and an auditor adds up. Start with two locked steps and count the wrong totals.
+
+Then predict how many mails a transaction sends, and run it.
+
+## [lens] Who has it?
+
+Haskell and Clojure do. In the languages of this lesson it is a library at most, and rarely used.
+
+<Depth level={2}>
+Take the ideas with you all the same. Keep the outside world out of anything that may be repeated. That rule holds for database transactions that fail with a serialization error, for message handlers, and for every retry loop.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-transactional-memory" />
+
+### Three ways to change two things at once
+
+| | One lock for all | A lock for each | Transaction |
+|---|---|---|---|
+| Combine two operations | Yes, if the lock allows it | Only if you know all locks | Yes |
+| Deadlock | No | Possible without a fixed order | No |
+| Work in parallel | No | Yes | Yes, if they do not meet |
+| Effects outside of memory | Allowed | Allowed | Only afterwards |
