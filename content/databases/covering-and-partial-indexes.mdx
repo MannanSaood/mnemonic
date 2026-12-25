@@ -1,0 +1,527 @@
+---
+title: Covering and partial indexes
+track: databases
+group: Indexes
+order: 13
+summary: "An index that holds every column of a query can answer it without the table. An index over only the rows you ask for stays small and is written less often. In PostgreSQL the table visits stay away only where the visibility map says that a page is clean."
+intent: "Design an index that answers a frequent query by itself, and know what it costs on every write."
+changeRequest: "Refresh the open balances every ten seconds instead of once a night."
+languages: [go, python, typescript, rust]
+glossary: [covering-index, index-only-scan, partial-index, visibility-map, heap-only-tuple, composite-index, vacuum]
+
+prerequisites: [databases/index-design-and-where-clause]
+skills: [indexing, query-performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: databases-covering-and-partial-indexes
+  scenarios:
+    - try: "Compare the three rows of the table before you do anything."
+      notice: "The plain index sends the query to 24 table pages, the other two to none. The covering index has 20 pages, the partial one has 1."
+    - try: "Run a busy hour three times, with the partial index selected."
+      notice: "The query visits 14 table pages again, although the index has every column. They are the pages that changed."
+    - try: "Press VACUUM."
+      notice: "All pages are marked all-visible, and the visits of both covering indexes drop to zero."
+    - try: "Add the note to the query."
+      notice: "One column that is not in the index, and every open invoice costs a visit to the table, whichever index you use."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 111, w: 104, h: 48, title: dashboard, sub: open balances }
+      after:  { x: 12, y: 111, w: 104, h: 48, title: dashboard, sub: open balances }
+    - id: context
+      kind: context
+      before: { x: 194, y: 18, w: 352, h: 236, title: invoices, sub: "one visit per open invoice" }
+      after:  { x: 194, y: 111, w: 112, h: 48, title: open index, sub: only open rows }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 430, y: 111, w: 118, h: 48, title: "" }
+      after:  { x: 430, y: 111, w: 118, h: 48, title: visibility, sub: one bit per page }
+    - id: clean
+      kind: concrete
+      before: { x: 236, y: 82, w: 268, h: 56, title: "index on status", sub: "finds 200,000 entries" }
+      after:  { x: 430, y: 24, w: 118, h: 50, title: clean page, sub: not visited }
+    - id: dirty
+      kind: concrete
+      before: { x: 236, y: 170, w: 268, h: 56, title: "table pages", sub: "read for amount and due date" }
+      after:  { x: 430, y: 196, w: 118, h: 50, title: changed page, sub: row is checked }
+  edges:
+    - { from: client, to: context, label: query }
+    - { from: context, to: strategy, label: check }
+    - { from: strategy, to: clean }
+    - { from: strategy, to: dirty }
+
+code:
+  go:
+    before:
+      file: balances.go
+      source: |
+        // balances.go: what each customer still owes
+        const createIndex = `CREATE INDEX invoices_status
+            ON invoices (status, customer_id)`
+
+        const openBalances = `SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = $1 GROUP BY customer_id`
+
+        func (s *Store) OpenBalances(ctx context.Context) ([]Balance, error) {
+            rows, err := s.db.Query(ctx, openBalances, "open")
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Balance])
+        }
+      roles: { context: [2, 3], clean: [2, 3], dirty: [5, 6], client: [8, 14] }
+      change:
+        - { line: 3, replace: "    ON invoices (status, customer_id) INCLUDE (amount_cents, due_date)`" }
+    after:
+      file: balances.go
+      source: |
+        // balances.go: what each customer still owes
+        const createIndex = `CREATE INDEX CONCURRENTLY invoices_open
+            ON invoices (customer_id) INCLUDE (amount_cents, due_date)
+            WHERE status = 'open'`
+
+        // 'open' is a literal, so that the planner can match it with the condition of the index.
+        const openBalances = `SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = 'open' GROUP BY customer_id`
+
+        // Pages that changed since the last vacuum are read in the table. Vacuum after 1%, not 20%.
+        const vacuumSooner = `ALTER TABLE invoices SET (autovacuum_vacuum_scale_factor = 0.01,
+            autovacuum_vacuum_insert_scale_factor = 0.01)`
+
+        func (s *Store) OpenBalances(ctx context.Context) ([]Balance, error) {
+            rows, err := s.db.Query(ctx, openBalances)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Balance])
+        }
+      roles: { context: [2, 4], covering: [3, 3], clean: [3, 3], partial: [4, 4], answer: [7, 8], match: [8, 8], strategy: [11, 12], visible: [11, 12], dirty: [11, 12], client: [14, 20] }
+    again:
+      file: customer.go
+      source: |
+        // customer.go: the open invoices of one customer, from the same index
+        const openOf = `SELECT amount_cents, due_date FROM invoices
+            WHERE status = 'open' AND customer_id = $1 ORDER BY due_date`
+
+        func (s *Store) OpenInvoices(ctx context.Context, customerID int64) ([]Invoice, error) {
+            rows, err := s.db.Query(ctx, openOf, customerID)
+            if err != nil {
+                return nil, err
+            }
+            return pgx.CollectRows(rows, pgx.RowToStructByPos[Invoice])
+        }
+    cost:
+      before: { text: "200,000 table rows looked up per refresh", value: 0.9 }
+      after: { text: "about 1,000 index pages, hardly any table page", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "The SQL text"
+      note: "pgx prepares every query by default and reuses the plan. After some runs PostgreSQL may switch to one plan for all values, and that plan cannot use a partial index if the status is a parameter. So the constant belongs in the SQL. `sum` over a bigint returns numeric, hence the cast."
+      seenIn: "`pgx.CollectRows`, `pgx.RowToStructByPos`, `pgx.QueryExecModeCacheStatement`."
+
+  python:
+    before:
+      file: balances.py
+      source: |
+        # balances.py: what each customer still owes
+        import psycopg
+
+        CREATE_INDEX = """CREATE INDEX invoices_status
+            ON invoices (status, customer_id)"""
+
+        OPEN_BALANCES = """SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = %s GROUP BY customer_id"""
+
+
+        def open_balances(conn: psycopg.Connection) -> list[tuple]:
+            return conn.execute(OPEN_BALANCES, ("open",)).fetchall()
+      roles: { context: [4, 5], clean: [4, 5], dirty: [7, 8], client: [11, 12] }
+      change:
+        - { line: 5, replace: "    ON invoices (status, customer_id) INCLUDE (amount_cents, due_date)\"\"\"" }
+    after:
+      file: balances.py
+      source: |
+        # balances.py: what each customer still owes
+        import psycopg
+
+        CREATE_INDEX = """CREATE INDEX CONCURRENTLY invoices_open
+            ON invoices (customer_id) INCLUDE (amount_cents, due_date)
+            WHERE status = 'open'"""
+
+        # 'open' is a literal, so that the planner can match it with the condition of the index.
+        OPEN_BALANCES = """SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = 'open' GROUP BY customer_id"""
+
+        # Pages that changed since the last vacuum are read in the table. Vacuum after 1%, not 20%.
+        VACUUM_SOONER = """ALTER TABLE invoices SET (autovacuum_vacuum_scale_factor = 0.01,
+            autovacuum_vacuum_insert_scale_factor = 0.01)"""
+
+
+        def open_balances(conn: psycopg.Connection) -> list[tuple]:
+            return conn.execute(OPEN_BALANCES).fetchall()
+      roles: { context: [4, 6], covering: [5, 5], clean: [5, 5], partial: [6, 6], answer: [9, 10], match: [10, 10], strategy: [13, 14], visible: [13, 14], dirty: [13, 14], client: [17, 18] }
+    again:
+      file: customer.py
+      source: |
+        # customer.py: the open invoices of one customer, from the same index
+        import psycopg
+
+        OPEN_OF = """SELECT amount_cents, due_date FROM invoices
+            WHERE status = 'open' AND customer_id = %s ORDER BY due_date"""
+
+
+        def open_invoices(conn: psycopg.Connection, customer_id: int) -> list[tuple]:
+            return conn.execute(OPEN_OF, (customer_id,)).fetchall()
+    cost:
+      before: { text: "200,000 table rows looked up per refresh", value: 0.9 }
+      after: { text: "about 1,000 index pages, hardly any table page", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "The SQL text"
+      note: "psycopg prepares a query on the server after it has run it five times on a connection. PostgreSQL may later settle on one plan for all values, and that plan cannot use a partial index if the status is a parameter. An ORM that always binds constants needs a way to print this one into the SQL, such as `literal_column` in SQLAlchemy."
+      seenIn: "`Connection.prepare_threshold`, SQLAlchemy's `Index(..., postgresql_where=..., postgresql_include=[...])`."
+
+  typescript:
+    before:
+      file: balances.ts
+      source: |
+        // balances.ts: what each customer still owes
+        import type { Pool } from "pg";
+
+        export const createIndex = `CREATE INDEX invoices_status
+          ON invoices (status, customer_id)`;
+
+        const OPEN_BALANCES = `SELECT customer_id, sum(amount_cents)::bigint AS owed, min(due_date) AS oldest
+          FROM invoices WHERE status = $1 GROUP BY customer_id`;
+
+        export async function openBalances(db: Pool): Promise<Balance[]> {
+          const { rows } = await db.query<Balance>(OPEN_BALANCES, ["open"]);
+          return rows;
+        }
+      roles: { context: [4, 5], clean: [4, 5], dirty: [7, 8], client: [10, 13] }
+      change:
+        - { line: 5, replace: "  ON invoices (status, customer_id) INCLUDE (amount_cents, due_date)`;" }
+    after:
+      file: balances.ts
+      source: |
+        // balances.ts: what each customer still owes
+        import type { Pool } from "pg";
+
+        export const createIndex = `CREATE INDEX CONCURRENTLY invoices_open
+          ON invoices (customer_id) INCLUDE (amount_cents, due_date)
+          WHERE status = 'open'`;
+
+        // 'open' is a literal, so that the planner can match it with the condition of the index.
+        const OPEN_BALANCES = `SELECT customer_id, sum(amount_cents)::bigint AS owed, min(due_date) AS oldest
+          FROM invoices WHERE status = 'open' GROUP BY customer_id`;
+
+        // Pages that changed since the last vacuum are read in the table. Vacuum after 1%, not 20%.
+        export const vacuumSooner = `ALTER TABLE invoices SET (autovacuum_vacuum_scale_factor = 0.01,
+          autovacuum_vacuum_insert_scale_factor = 0.01)`;
+
+        export async function openBalances(db: Pool): Promise<Balance[]> {
+          const { rows } = await db.query<Balance>(OPEN_BALANCES);
+          return rows;
+        }
+      roles: { context: [4, 6], covering: [5, 5], clean: [5, 5], partial: [6, 6], answer: [9, 10], match: [10, 10], strategy: [13, 14], visible: [13, 14], dirty: [13, 14], client: [16, 19] }
+    again:
+      file: customer.ts
+      source: |
+        // customer.ts: the open invoices of one customer, from the same index
+        import type { Pool } from "pg";
+
+        const OPEN_OF = `SELECT amount_cents, due_date FROM invoices
+          WHERE status = 'open' AND customer_id = $1 ORDER BY due_date`;
+
+        export async function openInvoices(db: Pool, customerId: string): Promise<Invoice[]> {
+          const { rows } = await db.query<Invoice>(OPEN_OF, [customerId]);
+          return rows;
+        }
+    cost:
+      before: { text: "200,000 table rows looked up per refresh", value: 0.9 }
+      after: { text: "about 1,000 index pages, hardly any table page", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "The SQL text"
+      note: "node-postgres prepares a statement only if you give the query a name, so each run is planned with its real values. An ORM can still get in the way. One that selects all columns of a model asks for the note and the address too, and no index holds those. Select the three columns by name."
+      seenIn: "The `name` field of a `pg` query config, `select` in Prisma, `.where()` on an index in Drizzle."
+
+  rust:
+    before:
+      file: balances.rs
+      source: |
+        // balances.rs: what each customer still owes
+        use sqlx::PgPool;
+
+        pub const CREATE_INDEX: &str = "CREATE INDEX invoices_status
+            ON invoices (status, customer_id)";
+
+        const OPEN_BALANCES: &str = "SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = $1 GROUP BY customer_id";
+
+        pub async fn open_balances(db: &PgPool) -> sqlx::Result<Vec<(i64, i64, NaiveDate)>> {
+            sqlx::query_as(OPEN_BALANCES).bind("open").fetch_all(db).await
+        }
+      roles: { context: [4, 5], clean: [4, 5], dirty: [7, 8], client: [10, 12] }
+      change:
+        - { line: 5, replace: "    ON invoices (status, customer_id) INCLUDE (amount_cents, due_date)\";" }
+    after:
+      file: balances.rs
+      source: |
+        // balances.rs: what each customer still owes
+        use sqlx::PgPool;
+
+        pub const CREATE_INDEX: &str = "CREATE INDEX CONCURRENTLY invoices_open
+            ON invoices (customer_id) INCLUDE (amount_cents, due_date)
+            WHERE status = 'open'";
+
+        // 'open' is a literal, so that the planner can match it with the condition of the index.
+        const OPEN_BALANCES: &str = "SELECT customer_id, sum(amount_cents)::bigint, min(due_date)
+            FROM invoices WHERE status = 'open' GROUP BY customer_id";
+
+        // Pages that changed since the last vacuum are read in the table. Vacuum after 1%, not 20%.
+        pub const VACUUM_SOONER: &str = "ALTER TABLE invoices SET (autovacuum_vacuum_scale_factor = 0.01,
+            autovacuum_vacuum_insert_scale_factor = 0.01)";
+
+        pub async fn open_balances(db: &PgPool) -> sqlx::Result<Vec<(i64, i64, NaiveDate)>> {
+            sqlx::query_as(OPEN_BALANCES).fetch_all(db).await
+        }
+      roles: { context: [4, 6], covering: [5, 5], clean: [5, 5], partial: [6, 6], answer: [9, 10], match: [10, 10], strategy: [13, 14], visible: [13, 14], dirty: [13, 14], client: [16, 18] }
+    again:
+      file: customer.rs
+      source: |
+        // customer.rs: the open invoices of one customer, from the same index
+        use sqlx::PgPool;
+
+        const OPEN_OF: &str = "SELECT amount_cents, due_date FROM invoices
+            WHERE status = 'open' AND customer_id = $1 ORDER BY due_date";
+
+        pub async fn open_invoices(db: &PgPool, customer_id: i64) -> sqlx::Result<Vec<(i64, NaiveDate)>> {
+            sqlx::query_as(OPEN_OF).bind(customer_id).fetch_all(db).await
+        }
+    cost:
+      before: { text: "200,000 table rows looked up per refresh", value: 0.9 }
+      after: { text: "about 1,000 index pages, hardly any table page", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: "The SQL text"
+      note: "sqlx prepares every query and keeps the statement per connection, so PostgreSQL may settle on one plan for all values. That plan cannot use a partial index if the status is a bound value. Keep it in the text. The tuple needs `NaiveDate` from chrono, with the `chrono` feature of sqlx."
+      seenIn: "`sqlx::query_as`, `Query::persistent(false)`, the statement cache of `PgConnectOptions`."
+
+walk:
+  - text: "The query asks for open invoices, and the index has the same condition. The planner sees that every row the query wants is in there, and that the condition needs no check of its own."
+    nodes: [client, context]
+    edges: [client>context]
+    role: match
+  - text: "The scan walks the entries in the order of customer_id. The amount and the due date are in the entry, so the sums can be formed on the way, without a sort."
+    nodes: [context]
+    edges: []
+    role: covering
+  - text: "One thing is missing in the entry: may this query see the row? The scan looks up one bit for the table page. If it is set, all rows on that page are visible to everyone, and the page is not read."
+    nodes: [context, strategy, clean]
+    edges: [context>strategy, strategy>clean]
+    role: visible
+  - text: "If someone changed the page since the last vacuum, the bit is clear. Then the scan reads the row in the table after all. EXPLAIN counts these as Heap Fetches."
+    nodes: [strategy, dirty]
+    edges: [strategy>dirty]
+    role: visible
+
+checks:
+  overview:
+    question: "What makes an index a covering index for a query?"
+    options:
+      - text: "It holds every column that the query uses"
+        correct: true
+        why: "Right. Then the answer can come from the index. The same index does not cover another query that asks for one column more."
+      - text: "It is on all columns of the WHERE clause"
+        why: "That helps to find the rows. The columns in the SELECT list count as well, and those are what sends the query to the table."
+      - text: "It holds every row of the table"
+        why: "That is about rows. A partial index leaves rows out and can still cover a query that never asks for them."
+  engineer:
+    question: "An index-only scan shows 180,000 Heap Fetches for 200,000 rows. The index has all columns. What do you do first?"
+    options:
+      - text: "Check when the table was last vacuumed, and make autovacuum run sooner on it"
+        correct: true
+        why: "Right. Most of these pages are not marked all-visible. A vacuum sets the bits, and a lower scale factor keeps them set."
+      - text: "Add the missing columns to the index"
+        why: "If columns were missing, the plan would not be an index-only scan at all. The scan has the values and lacks the visibility."
+      - text: "Rebuild the index"
+        why: "A new index holds the same entries. The visibility bits belong to the table, and the rebuild does not touch them."
+  deep:
+    question: "You add INCLUDE (last_seen_at) to an index on users. The column changes with every request. What gets worse?"
+    options:
+      - text: "Each update now writes new entries to all indexes of the table, because it can no longer be heap-only"
+        correct: true
+        why: "Right. An update stays inside the table only if no indexed column changes, and included columns count as indexed."
+      - text: "Nothing, since included columns are not part of the key"
+        why: "They are not part of the sort order. Their values are stored in the entry all the same, so the entry must be renewed."
+      - text: "Only that one index gets an extra entry"
+        why: "The update puts a new row version in a new place, and every index of the table has to point to it. The exceptions are BRIN indexes and partial ones that leave the row out."
+
+reference:
+  roles:
+    - role: Key columns
+      example: "customer_id"
+      job: "Decide the order of the entries. Used to search and to sort."
+    - role: Included columns
+      example: "INCLUDE (amount_cents, due_date)"
+      job: "Are carried along in the leaf entries so that the table need not be read. They cannot narrow the search."
+    - role: Index condition
+      example: "WHERE status = 'open'"
+      job: "Decides which rows have an entry at all. A query must contain it for the index to be of use."
+    - role: Visibility map
+      example: "one bit per 8 KB page of the table"
+      job: "Says that every row on a page is visible to everyone. Set by vacuum, cleared by the next change to the page."
+  useWhen:
+    - "A query runs very often, reads a few narrow columns and many rows, and its time goes into table reads."
+    - "The queries want a small, fixed part of the table: open invoices, waiting jobs, rows that are not deleted."
+    - "A rule applies to some rows only. A partial unique index allows one active subscription per customer and any number of ended ones."
+  avoidWhen:
+    - "The query returns a handful of rows. Ten table visits are not worth a wider index."
+    - "The columns are wide or change all the time. The index grows, and updates get dearer."
+    - "The table changes so fast that few pages stay all-visible. The visits come back, and the extra columns are ballast."
+    - "You would need one partial index per value. Use one index with that column in front."
+  tradeoffs:
+    - "Every index is written on each insert, and on each update that is not heap-only. A partial one skips the rows it leaves out."
+    - "A covering index is made for one query. If the query gets another column, it silently falls back to table visits."
+    - "Vacuuming more often costs I/O in small portions and keeps index-only scans fast."
+  lookalikes:
+    - name: "Composite index"
+      how: "Several key columns, all of them sorted. INCLUDE columns are carried along unsorted. Any composite index covers queries that use only its columns."
+    - name: "Clustered table (InnoDB)"
+      how: "The table is stored inside its primary key index, so that key covers every query. Each secondary index holds the primary key as its pointer."
+    - name: "Materialized view"
+      how: "Stores the finished result, sums included, and is out of date until you refresh it. The index stores rows and is always current."
+---
+
+## [concept] Covering and partial indexes
+
+**If an index holds every column a query needs, the database can answer from the index and leave the table alone. If it also holds only the rows that the query asks for, it stays small, and other rows do not pay for it.**
+
+An ordinary index lookup has two halves: find the entry, then fetch the row it points to. The second half is the dear one, because the rows are scattered over the table. A <Term id="covering-index">covering index</Term> removes it by carrying the needed columns along. A <Term id="partial-index">partial index</Term> has a WHERE condition of its own and leaves all other rows out.
+
+<Depth level={2}>
+The two answer different questions. Covering decides which columns are in the index, partial decides which rows. You can use either alone. Together they give the smallest thing that can still answer one important query. In PostgreSQL the extra columns go into `INCLUDE (...)`, where they are stored and not sorted.
+</Depth>
+
+<Depth level={3}>
+A plan that works this way is an <Term id="index-only-scan">index-only scan</Term>, and in PostgreSQL the name promises a little too much. An entry does not know whether its row was committed, deleted or replaced. So the scan needs the <Term id="visibility-map">visibility map</Term>, which holds a bit per table page. Only where the bit is set does the table stay unread.
+</Depth>
+
+## [problem] Open balances, once a night
+
+A billing service has 20 million invoices, and 200,000 of them are open. A report lists what each customer owes and since when. It runs once a night.
+
+There is an index on `(status, customer_id)`, built by the rule from [Designing indexes for WHERE](/databases/index-design-and-where-clause/): equality first, then the column for grouping. The report finds the open invoices at once and takes some seconds. Nobody minds at three in the morning.
+
+<Depth level={2}>
+Where do the seconds go? The index knows the status and the customer. It does not know the amount or the due date. For these the database has to read the rows, 200,000 of them, and unpaid invoices are spread over many years of table pages.
+</Depth>
+
+<Depth level={3}>
+PostgreSQL softens this. With so many matches it will probably choose a bitmap heap scan: collect all row locations first, sort them by page, and read each page once. That saves repeated visits to one page. It does not save the pages themselves, and at one open invoice per page there is nothing to combine.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** refresh the open balances every ten seconds instead of once a night.
+
+The finance team wants to watch the numbers fall while they make their calls. Now the same seconds of reading come up six times a minute, and they push other tables out of memory.
+
+The marked line shows the obvious fix. Add the two missing columns to the index, and the table visits go away. It works, and it stores every invoice ever paid a second time.
+
+<Depth level={2}>
+Estimate the size. An entry with status, customer, amount and date takes about 44 bytes, so 20 million of them need roughly a gigabyte. 99 of 100 entries are for paid invoices, and this query never looks at one. Each of them had to be written, and each is backed up, vacuumed and replicated.
+</Depth>
+
+<Depth level={3}>
+The write side counts too. PostgreSQL can keep an update inside the table, as a <Term id="heap-only-tuple">heap-only tuple</Term>, if no indexed column changes and the page has room. Then no index is touched. Every column that you add to an index, included ones as well, takes updates of that column out of this fast path. After that an update writes an entry to every index of the table.
+</Depth>
+
+## [morph] Only the open ones, with everything they need
+
+Drag the slider. The table visits turn into a check of one bit, and the index shrinks to the rows that matter.
+
+The new index has the customer as its key, carries the amount and the due date, and has an entry only for open invoices. Each entry is about 36 bytes, so 200,000 need about 8 MB in place of a gigabyte. The query reads those thousand pages and hardly anything else.
+
+<Depth level={2}>
+Status has left the key. It has the same value in every entry, so there is nothing to search or sort by. When an invoice is paid, its new row version does not meet the condition, and this index gets no new entry. The old one is removed by vacuum. The query must contain the same condition as the index. PostgreSQL recognises the identical expression and simple cases such as `x < 1` implying `x < 2`, and not much more.
+</Depth>
+
+<Depth level={3}>
+Why the literal in the SQL? With `status = $1` the planner can prove the match only when it plans for one concrete value. After five runs of a prepared statement, PostgreSQL may move to a generic plan that has to be right for any value, and such a plan cannot use the partial index. `status = 'open'` is true for every run. The status is no user input here, so there is no danger in writing it out.
+</Depth>
+
+## [walk] Follow the query through the index
+
+Match, scan, check the bit, and now and then a look at the table. Use the numbered buttons.
+
+<Depth level={2}>
+`EXPLAIN (ANALYZE, BUFFERS)` shows both parts. The node is called Index Only Scan, and below it stands `Heap Fetches`, the number of rows that were looked up in the table. Zero is the ideal. A number near the row count means that you maintain a wider index and get nothing for it.
+</Depth>
+
+<Depth level={3}>
+The map is tiny next to the table. PostgreSQL keeps two bits per page, so one page of the map covers about 32,000 table pages, or 256 MB, and it is nearly always in memory. A bit says something about the whole page. One changed row clears it, and the other rows of that page have to be looked up as well. Up to version 18 only VACUUM set the bits again (and `COPY` with `FREEZE`). Since version 19 an ordinary scan of the table can do it too.
+</Depth>
+
+## [again] The same index for one customer
+
+The customer page should list the open invoices of one customer. The query has the same condition, one customer id, and the same two columns. The index already covers it: jump to the customer, read the few entries, done.
+
+<Depth level={2}>
+Entries for one customer are not sorted by due date, because included columns have no order. For a few invoices the database sorts them in memory, and that costs nothing. If a customer had a hundred thousand and you wanted the first ten, you would move `due_date` into the key: `(customer_id, due_date) INCLUDE (amount_cents)`. That index still answers the first query.
+</Depth>
+
+<Depth level={3}>
+In InnoDB you get half of this without asking. The table is stored in its primary key index, and each secondary index carries the primary key, so a query for just the id is covered by any index that finds it. A covered query shows `Using index` in EXPLAIN. MySQL has neither `INCLUDE` nor partial indexes, so extra columns go at the end of the key. SQL Server has both, and calls the second one a filtered index.
+</Depth>
+
+## [play] Keep a query away from the table
+
+One query and three indexes that could serve it. The squares are the pages of the table. A thick frame means that the query had to go there, a dashed one that the page changed since the last VACUUM.
+
+Compare the three indexes on the clean table first. Then run some busy hours and see the visits return.
+
+## [lens] The query must stay as you designed it
+
+The index is the same for every language. What spoils it comes from the client side: a driver that turns the constant into a parameter and reuses the plan, or an ORM that selects every column of the model. Both change the SQL without a change in your code.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Protect it with a test. Load some thousand rows, run VACUUM and ANALYZE, then run `EXPLAIN` for the query as your code sends it, and check that the plan contains `Index Only Scan using invoices_open`. The test fails when someone adds a column to the SELECT list, which is the moment to talk about it.
+</Depth>
+
+<Depth level={3}>
+The number of indexes is a budget. Every one makes inserts slower, takes room in memory and gives VACUUM more to read. `pg_stat_user_indexes` counts how often each index was used, in `idx_scan`. Look at it on the replicas as well, since each server counts for itself. An index with zero scans over a full month, which enforces no unique rule, can go. `DROP INDEX CONCURRENTLY` removes it while reads and writes go on.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-covering-and-partial-indexes" />
+
+### Is the table clean enough?
+
+This query estimates the share of pages that index-only scans can skip, and shows when the table was last cleaned:
+
+```sql
+SELECT c.relname, c.relpages,
+       round(100.0 * c.relallvisible / greatest(c.relpages, 1), 1) AS all_visible_pct,
+       s.last_autovacuum, s.n_dead_tup
+FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid
+ORDER BY c.relpages DESC LIMIT 20;
+```
+
+By default, autovacuum comes when about 20% of the rows were updated or deleted. On 20 million rows that is four million changes, and an index-only scan may run on worn-out bits for days. The setting is per table, as in the code above. Inserted rows have a threshold of their own, with `autovacuum_vacuum_insert_scale_factor`.
