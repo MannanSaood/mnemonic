@@ -1,0 +1,607 @@
+---
+title: Observability and triage, from the machine to the thread
+track: linux
+group: Observability
+order: 28
+summary: Linux keeps the same counters for the whole machine and for each group of processes. One stalled service almost disappears in the average of a big machine. Ask the group that is slow, then ask its threads what they wait for.
+intent: Find out in a few minutes what a slow service waits for, even when every graph of its machine looks fine.
+changeRequest: Invoices take 200 ms instead of 40 twice a day. The machine's graphs show nothing. Order one with twice the CPUs and run twice the workers.
+languages: [go, python, typescript, rust]
+glossary: [pressure-stall-information, psi-some-full, container-cgroup, memory-cgroup, cpu-throttling, run-queue-latency, off-cpu-time, uninterruptible-sleep, load-average, procfs]
+
+prerequisites: [linux/the-read-path-end-to-end, linux/cgroups-v2]
+skills: [linux, observability, debugging, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-observability-and-triage
+  scenarios:
+    - try: "Predict, then look at invoices, and then at one worker."
+      notice: "Memory pressure is 5% for the machine and 80% for the service. The worker spends 160 of its 200 ms waiting for memory."
+    - try: "Buy twice the CPUs and look at the machine again."
+      notice: "Its memory pressure falls to 2.5% and a request still takes 200 ms. Only the average got better."
+    - try: "Solve incidents 2 and 3."
+      notice: "The CPU limit hides on the machine in the same way. The full disk shows there too, because many services wait for it."
+    - try: "Open incident 4 and look at the service, then at one worker."
+      notice: "All three numbers are close to zero. The time goes to another service, and no pressure file counts that."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 24, w: 112, h: 48, title: on call, sub: 200 ms requests }
+      after:  { x: 12, y: 24, w: 112, h: 48, title: on call, sub: 200 ms requests }
+    - id: machine
+      kind: context
+      before: { x: 176, y: 14, w: 226, h: 242, title: the machine, sub: "40 services as one" }
+      after:  { x: 196, y: 24, w: 134, h: 48, title: the machine, sub: "memory 5%" }
+    - id: others
+      kind: concrete
+      before: { x: 194, y: 84, w: 190, h: 44, title: "CPU: 45% busy", sub: "looks fine" }
+      after:  { x: 414, y: 24, w: 134, h: 48, title: 39 others, sub: "memory 0%" }
+    - id: limit
+      kind: concrete
+      before: { x: 194, y: 160, w: 190, h: 44, title: "memory: 100 GB left", sub: "looks fine" }
+      after:  { x: 414, y: 116, w: 134, h: 48, title: memory.high, sub: "its own limit" }
+    - id: group
+      kind: strategy
+      appears: after
+      before: { x: 196, y: 116, w: 134, h: 48, title: invoices, sub: "memory 80%" }
+      after:  { x: 196, y: 116, w: 134, h: 48, title: invoices, sub: "memory 80%" }
+    - id: worker
+      kind: concrete
+      appears: after
+      before: { x: 196, y: 206, w: 134, h: 48, title: one worker, sub: "waits 160 of 200" }
+      after:  { x: 196, y: 206, w: 134, h: 48, title: one worker, sub: "waits 160 of 200" }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 414, y: 206, w: 134, h: 48, title: limit raised, sub: "back to 40 ms" }
+      after:  { x: 414, y: 206, w: 134, h: 48, title: limit raised, sub: "back to 40 ms" }
+  edges:
+    - { from: client, to: machine }
+    - { from: machine, to: others }
+    - { from: machine, to: group }
+    - { from: group, to: limit, label: hits }
+    - { from: group, to: worker }
+    - { from: change, to: limit }
+
+code:
+  go:
+    before:
+      file: report.go
+      source: |
+        // report.go: what the service logs about its surroundings
+        const workers = 4 // on a machine with 64 CPUs
+
+        func report() {
+        	for range time.Tick(10 * time.Second) {
+        		load, err := os.ReadFile("/proc/loadavg")
+        		if err != nil {
+        			slog.Warn("report", "err", err)
+        			continue
+        		}
+        		slog.Info("machine", "load", strings.TrimSpace(string(load)), "available", memAvailable())
+        	}
+        }
+      roles: { client: [11, 11], machine: [6, 11], others: [6, 6], limit: [11, 11] }
+      change:
+        - { line: 2, replace: "const workers = 8 // on the new machine, with 128 CPUs" }
+    after:
+      file: report.go
+      source: |
+        // report.go: the same log, about the service's own group
+        func groupDir() (string, error) {
+        	b, err := os.ReadFile("/proc/self/cgroup") // 0::/system.slice/invoices.service
+        	if err != nil {
+        		return "", err
+        	}
+        	_, path, ok := strings.Cut(strings.TrimSpace(string(b)), "0::")
+        	if !ok {
+        		return "", errors.New("not in a cgroup v2 group")
+        	}
+        	return filepath.Join("/sys/fs/cgroup", path), nil
+        }
+
+        // lost is the time in µs in which some task of the group waited for the resource.
+        func lost(dir, resource string) (int64, error) {
+        	b, err := os.ReadFile(filepath.Join(dir, resource+".pressure"))
+        	if err != nil {
+        		return 0, err
+        	}
+        	some, _, _ := strings.Cut(string(b), "\n") // some avg10=80.12 ... total=482190411
+        	_, total, _ := strings.Cut(some, "total=")
+        	return strconv.ParseInt(total, 10, 64)
+        }
+
+        func report(dir string) {
+        	last := map[string]int64{}
+        	for range time.Tick(10 * time.Second) {
+        		for _, r := range []string{"cpu", "memory", "io"} {
+        			now, err := lost(dir, r)
+        			if err != nil {
+        				slog.Warn("report", "err", err)
+        				continue
+        			}
+        			if before, ok := last[r]; ok { // 1% of 10 s is 100,000 µs
+        				slog.Info("group", "waits for", r, "percent", (now-before)/100_000)
+        			}
+        			last[r] = now
+        		}
+        	}
+        }
+      roles: { client: [35, 35], machine: [3, 11], others: [3, 3], group: [2, 12], limit: [16, 16], worker: [14, 23], measure: [14, 23], percent: [34, 37] }
+    again:
+      file: limits.go
+      source: |
+        // The log says: memory 80, cpu 1, io 1. So which limit is it? The group knows.
+        func memoryLimit(dir string) (high, events string, err error) {
+        	h, err := os.ReadFile(filepath.Join(dir, "memory.high"))
+        	if err != nil {
+        		return "", "", err
+        	}
+        	e, err := os.ReadFile(filepath.Join(dir, "memory.events"))
+        	return string(h), string(e), err
+        }
+
+        // memory.high    1610612736   (1.5 GB, set when there were 2 workers)
+        // memory.events  high 61240   (and climbing with each request)
+        //
+        // systemctl set-property invoices.service MemoryHigh=3G
+    cost:
+      before: { text: "a second machine · still 200 ms", value: 0.85 }
+      after: { text: "one limit raised · 40 ms", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: 'The kernel sees threads and not goroutines. A goroutine that waits for a lock, a channel or the network does not hold a thread, so no pressure file counts it. For that part take a goroutine profile, or an execution trace with `runtime/trace`.'
+      seenIn: '`net/http/pprof`, `runtime/metrics`. The kernel files are plain text, so `os.ReadFile` is enough.'
+  python:
+    before:
+      file: report.py
+      source: |
+        # report.py: what the service logs about its surroundings
+        import time
+        from pathlib import Path
+
+        WORKERS = 4  # on a machine with 64 CPUs
+
+        def report() -> None:
+            while True:
+                load = Path("/proc/loadavg").read_text().strip()
+                log.info("machine load=%s available=%s", load, mem_available())
+                time.sleep(10)
+      roles: { client: [10, 10], machine: [9, 10], others: [9, 9], limit: [10, 10] }
+      change:
+        - { line: 5, replace: "WORKERS = 8  # on the new machine, with 128 CPUs" }
+    after:
+      file: report.py
+      source: |
+        # report.py: the same log, about the service's own group
+        import time
+        from pathlib import Path
+
+        def group_dir() -> Path:
+            line = Path("/proc/self/cgroup").read_text().strip()  # 0::/system.slice/invoices.service
+            path = line.partition("0::")[2]
+            if not path:
+                raise RuntimeError("not in a cgroup v2 group")
+            return Path("/sys/fs/cgroup") / path.lstrip("/")
+
+        def lost(group: Path, resource: str) -> int:
+            """Time in µs in which some task of the group waited for the resource."""
+            some = (group / f"{resource}.pressure").read_text().splitlines()[0]
+            return int(some.rpartition("total=")[2])  # some avg10=80.12 ... total=482190411
+
+        def report(group: Path) -> None:
+            last = {r: lost(group, r) for r in ("cpu", "memory", "io")}
+            while True:
+                time.sleep(10)
+                for r, before in last.items():
+                    last[r] = lost(group, r)
+                    # 1% of 10 s is 100,000 µs
+                    log.info("group waits for %s: %d%%", r, (last[r] - before) // 100_000)
+      roles: { client: [24, 24], machine: [6, 10], others: [6, 6], group: [5, 10], limit: [14, 14], worker: [12, 15], measure: [12, 15], percent: [21, 24] }
+    again:
+      file: limits.py
+      source: |
+        # The log says: memory 80, cpu 1, io 1. So which limit is it? The group knows.
+        def memory_limit(group: Path) -> tuple[str, str]:
+            return (
+                (group / "memory.high").read_text().strip(),
+                (group / "memory.events").read_text(),
+            )
+
+        # memory.high    1610612736   (1.5 GB, set when there were 2 workers)
+        # memory.events  high 61240   (and climbing with each request)
+        #
+        # systemctl set-property invoices.service MemoryHigh=3G
+    cost:
+      before: { text: "a second machine · still 200 ms", value: 0.85 }
+      after: { text: "one limit raised · 40 ms", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: 'Threads that wait for the GIL sleep in the kernel, and no pressure file counts that. `py-spy dump --pid` prints the stack of each thread of a running process, so you can see what they wait for without a restart.'
+      seenIn: '`py-spy dump`, `py-spy record --idle`. For asyncio, debug mode logs callbacks that hold the loop for too long.'
+  typescript:
+    before:
+      file: report.ts
+      source: |
+        // report.ts: what the service logs about its surroundings
+        import { readFile } from "node:fs/promises";
+
+        export const WORKERS = 4; // on a machine with 64 CPUs
+
+        export async function report(): Promise<void> {
+          const load = await readFile("/proc/loadavg", "utf8");
+          log("machine", { load: load.trim(), available: await memAvailable() });
+        }
+
+        setInterval(() => void report().catch(logError), 10_000);
+      roles: { client: [8, 8], machine: [7, 8], others: [7, 7], limit: [8, 8] }
+      change:
+        - { line: 4, replace: "export const WORKERS = 8; // on the new machine, with 128 CPUs" }
+    after:
+      file: report.ts
+      source: |
+        // report.ts: the same log, about the service's own group
+        import { readFile } from "node:fs/promises";
+        import { join } from "node:path";
+
+        export async function groupDir(): Promise<string> {
+          const line = await readFile("/proc/self/cgroup", "utf8"); // 0::/system.slice/invoices.service
+          const path = line.trim().split("0::")[1];
+          if (!path) throw new Error("not in a cgroup v2 group");
+          return join("/sys/fs/cgroup", path);
+        }
+
+        /** Time in µs in which some task of the group waited for the resource. */
+        async function lost(dir: string, resource: string): Promise<number> {
+          const text = await readFile(join(dir, `${resource}.pressure`), "utf8");
+          const [some = ""] = text.split("\n"); // some avg10=80.12 ... total=482190411
+          return Number(some.split("total=")[1]);
+        }
+
+        const last = new Map<string, number>();
+
+        /** Call it every 10 seconds. */
+        export async function report(dir: string): Promise<void> {
+          for (const r of ["cpu", "memory", "io"]) {
+            const now = await lost(dir, r);
+            const before = last.get(r);
+            if (before !== undefined) {
+              // 1% of 10 s is 100,000 µs
+              log("group", { waitsFor: r, percent: Math.floor((now - before) / 100_000) });
+            }
+            last.set(r, now);
+          }
+        }
+      roles: { client: [28, 28], machine: [6, 9], others: [6, 6], group: [5, 10], limit: [14, 14], worker: [12, 17], measure: [12, 17], percent: [26, 29] }
+    again:
+      file: limits.ts
+      source: |
+        // The log says: memory 80, cpu 1, io 1. So which limit is it? The group knows.
+        export async function memoryLimit(dir: string) {
+          const [high, events] = await Promise.all([
+            readFile(join(dir, "memory.high"), "utf8"),
+            readFile(join(dir, "memory.events"), "utf8"),
+          ]);
+          return { high: high.trim(), events };
+        }
+
+        // memory.high    1610612736   (1.5 GB, set when there were 2 workers)
+        // memory.events  high 61240   (and climbing with each request)
+        //
+        // systemctl set-property invoices.service MemoryHigh=3G
+    cost:
+      before: { text: "a second machine · still 200 ms", value: 0.85 }
+      after: { text: "one limit raised · 40 ms", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Worth knowing
+      note: 'All JavaScript of a process runs on one thread. If a callback holds it, requests wait inside Node, and the kernel sees one busy thread and no pressure. `monitorEventLoopDelay` from `node:perf_hooks` measures that wait.'
+      seenIn: '`perf_hooks.monitorEventLoopDelay`, `process.resourceUsage()`, `node --cpu-prof`.'
+  rust:
+    before:
+      file: report.rs
+      source: |
+        // report.rs: what the service logs about its surroundings
+        use std::{fs, io, thread, time::Duration};
+
+        pub const WORKERS: usize = 4; // on a machine with 64 CPUs
+
+        pub fn report() -> io::Result<()> {
+            loop {
+                let load = fs::read_to_string("/proc/loadavg")?;
+                log(&format!("machine load={} available={}", load.trim(), mem_available()?));
+                thread::sleep(Duration::from_secs(10));
+            }
+        }
+      roles: { client: [9, 9], machine: [8, 9], others: [8, 8], limit: [9, 9] }
+      change:
+        - { line: 4, replace: "pub const WORKERS: usize = 8; // on the new machine, with 128 CPUs" }
+    after:
+      file: report.rs
+      source: |
+        // report.rs: the same log, about the service's own group
+        use std::path::{Path, PathBuf};
+        use std::{fs, io, thread, time::Duration};
+
+        pub fn group_dir() -> io::Result<PathBuf> {
+            let line = fs::read_to_string("/proc/self/cgroup")?; // 0::/system.slice/invoices.service
+            let (_, path) = line
+                .trim()
+                .split_once("0::/")
+                .ok_or_else(|| io::Error::other("not in a cgroup v2 group"))?;
+            Ok(Path::new("/sys/fs/cgroup").join(path))
+        }
+
+        /// Time in µs in which some task of the group waited for the resource.
+        fn lost(dir: &Path, resource: &str) -> io::Result<u64> {
+            let text = fs::read_to_string(dir.join(format!("{resource}.pressure")))?;
+            text.lines()
+                .next() // some avg10=80.12 ... total=482190411
+                .and_then(|some| some.rsplit_once("total=")?.1.parse().ok())
+                .ok_or_else(|| io::Error::other("unexpected format"))
+        }
+
+        pub fn report(dir: &Path) -> io::Result<()> {
+            let mut last = [("cpu", 0), ("memory", 0), ("io", 0)];
+            for (r, total) in &mut last {
+                *total = lost(dir, r)?;
+            }
+            loop {
+                thread::sleep(Duration::from_secs(10));
+                for (r, total) in &mut last {
+                    let now = lost(dir, r)?;
+                    // 1% of 10 s is 100,000 µs
+                    log(&format!("group waits for {r}: {}%", (now - *total) / 100_000));
+                    *total = now;
+                }
+            }
+        }
+      roles: { client: [33, 33], machine: [6, 11], others: [6, 6], group: [5, 12], limit: [16, 16], worker: [14, 21], measure: [14, 21], percent: [31, 34] }
+    again:
+      file: limits.rs
+      source: |
+        // The log says: memory 80, cpu 1, io 1. So which limit is it? The group knows.
+        pub fn memory_limit(dir: &Path) -> io::Result<(String, String)> {
+            Ok((
+                fs::read_to_string(dir.join("memory.high"))?,
+                fs::read_to_string(dir.join("memory.events"))?,
+            ))
+        }
+
+        // memory.high    1610612736   (1.5 GB, set when there were 2 workers)
+        // memory.events  high 61240   (and climbing with each request)
+        //
+        // systemctl set-property invoices.service MemoryHigh=3G
+    cost:
+      before: { text: "a second machine · still 200 ms", value: 0.85 }
+      after: { text: "one limit raised · 40 ms", value: 0.12 }
+    lens:
+      need: 2
+      needLabel: Little
+      note: 'A thread per request maps directly to what the kernel counts. In async code, a task that waits is only data in memory, and the kernel sees the few threads of the runtime. `tokio-console` shows the tasks, for a program that was built with its instrumentation.'
+      seenIn: '`tokio-console`, `tokio::runtime::Handle::metrics`, `perf record -g`.'
+
+walk:
+  - text: "The kernel files every process under a group. A service started by systemd has a group of its own, and so has a container. `/proc/self/cgroup` names it."
+    nodes: [group]
+    edges: [machine>group]
+    role: group
+  - text: "Whenever a task of the group has to wait for CPU time, for memory or for the disk, a clock runs. The kernel keeps such clocks for the group, for each group above it, and for the machine."
+    nodes: [machine, group]
+    edges: [machine>group, machine>others]
+    role: measure
+  - text: "The report reads the clock twice, ten seconds apart. The difference divided by ten seconds is the share of time lost. For this group it is 80% for memory, and next to nothing for the other two."
+    nodes: [group]
+    edges: [machine>group]
+    role: percent
+  - text: "Memory, then. The machine has plenty, so the shortage must come from a limit. The group ran over its own `memory.high`, and the kernel makes its tasks give pages back before they go on."
+    nodes: [group, limit, worker]
+    edges: [group>limit, group>worker]
+    role: limit
+
+checks:
+  overview:
+    question: "One of 40 services on a large machine is slow. CPU, memory and disk of the machine look fine. What do you look at next?"
+    options:
+      - text: "The same counters for the group of that one service."
+        correct: true
+        why: "Right. The kernel keeps them for each group. The service may be stopped by a limit of its own, and in the machine's average that is a small number."
+      - text: "Nothing on this machine. The numbers rule it out."
+        why: "They rule out that the whole machine is short of something. One service can still be short of what it is allowed to use."
+      - text: "A larger machine, to be safe."
+        why: "If the service waits at its own limit, it waits there on a larger machine too."
+  engineer:
+    question: "cpu.pressure, memory.pressure and io.pressure of a slow service all stay below 2%. What does that tell you?"
+    options:
+      - text: "Its threads are not short of a resource of this machine. Look at whom they wait for, such as another service or a lock."
+        correct: true
+        why: "Right. A wait for the network or for a lock is ordinary sleep. A trace of a slow request, or off-CPU stacks, shows it."
+      - text: "The service is healthy and the measurement of its latency is wrong."
+        why: "The requests can be slow without any shortage. The files count three kinds of waiting, and there are more."
+      - text: "The kernel needs more time to fill the averages."
+        why: "The first average covers ten seconds. A problem that lasts for minutes would show."
+  deep:
+    question: "cpu.pressure of a group reads 78%. Its cpu.stat says nr_throttled 0, and half of the CPUs are idle. How can that be?"
+    options:
+      - text: "A group above it has used up its cpu.max. The throttle count belongs to that group."
+        correct: true
+        why: "Right. nr_throttled counts only the group's own limit. The tasks below still stand still, and their pressure shows it. Walk up the tree."
+      - text: "The pressure file is out of date."
+        why: "The averages are updated about every two seconds."
+      - text: "The tasks wait for the disk, and that counts as CPU pressure."
+        why: "Waiting for the disk is counted in io.pressure. CPU pressure needs a task that is ready to run."
+
+reference:
+  roles:
+    - role: Machine
+      example: /proc/pressure/, /proc/loadavg, vmstat 1
+      job: Says whether many services are short of the same thing.
+    - role: Group
+      example: cpu.pressure, memory.pressure and io.pressure below /sys/fs/cgroup
+      job: Says whether this one service is short of something.
+    - role: Limit
+      example: cpu.max, memory.high, memory.max, io.max
+      job: Can make a group wait while the machine has plenty.
+    - role: Thread
+      example: /proc/<pid>/task/<tid>/, offcputime
+      job: Says what one worker is waiting for, also when it is nothing the kernel rations.
+  useWhen:
+    - One service is slow and the graphs of its machine look healthy.
+    - Several services or containers share a machine.
+    - Somebody proposes a larger machine as the answer.
+  avoidWhen:
+    - A trace of the slow request already names the call that takes the time. Follow that first.
+    - The service has the machine to itself and no limit is set. Then both views show the same.
+  tradeoffs:
+    - Pressure says how much time was lost, and for which resource. It does not say who used the resource up.
+    - One set of numbers for each group is more to store and to look at. Three percentages for each service are enough to start with.
+    - Keeping the clocks costs a little time at each switch of a task, more so in a deep tree of groups.
+  lookalikes:
+    - name: The USE method
+      how: Asks three questions of every resource. Here you ask them of the group that is slow, and not only of the machine.
+    - name: Load average
+      how: Counts the tasks of the whole machine that run or wait. It has no version for a single group.
+    - name: CPU profile
+      how: Shows where the running time goes. A worker that waits for 160 of 200 ms hardly appears in it.
+---
+
+## [concept] Observability and triage
+
+**Linux keeps the same counters for the machine and for each group of processes. Ask the group that is slow.**
+
+A machine with 40 services can be healthy while one of them hardly moves. The service may have reached a limit of its own, and then it waits, with free CPUs and free memory next to it. In the numbers of the machine, that wait is averaged over everything else.
+
+So look twice. Is the whole machine short of something? Then, is this service short of something? If neither is, the service waits for someone else.
+
+<Depth level={2}>
+The counter that fits both questions is <Term id="pressure-stall-information">pressure stall information</Term>. It gives the share of time in which tasks had to wait for CPU time, for memory or for the disk. `/proc/pressure/` has it for the machine. Each <Term id="container-cgroup">cgroup</Term> has its own `cpu.pressure`, `memory.pressure` and `io.pressure`, in the same format.
+
+[The USE method](/performance/use-method/) tells you which questions to ask of a resource. This lesson is about whom to ask.
+</Depth>
+
+<Depth level={3}>
+The kernel tracks waiting for each CPU. For the machine it averages over the CPUs, weighted by how long each had something to do. With 64 busy CPUs, a service that keeps 4 of them occupied and waits 80% of the time adds 5%. The same service on a machine with 4 CPUs would show as 80%. The larger the machine, the less you see of one service.
+</Depth>
+
+## [problem] A log about the machine
+
+The invoices service runs on a machine with 64 CPUs, next to 39 other services. Every ten seconds it logs the machine's load and the memory that is available. When something is slow, that log is the first thing the team opens.
+
+It was written when the service had a machine of its own.
+
+<Depth level={2}>
+Nothing in these numbers is wrong. `/proc/loadavg` and `/proc/meminfo` describe the whole machine, and inside a container they normally still do. The name of the log line says "machine", and the people who read it think of their service.
+</Depth>
+
+<Depth level={3}>
+Even for the machine they are weak evidence. The <Term id="load-average">load average</Term> mixes tasks that run, tasks that wait for a CPU and tasks in <Term id="uninterruptible-sleep">uninterruptible sleep</Term>. Available memory says how much could be used, and nothing about who may use it.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** invoices take 200 ms instead of 40 twice a day. The machine's graphs show nothing. Order one with twice the CPUs and run twice the workers.
+
+The marked line doubles the workers. The new machine costs twice as much, and the service still takes 200 ms or more. More workers now share the same small allowance, which nobody has looked at.
+
+<Depth level={2}>
+Look at how the decision was made. The graphs showed no shortage, and the answer was to buy more of what was not short. That is a guess, and a common one, because a larger machine has often helped before.
+</Depth>
+
+<Depth level={3}>
+The new machine also makes the graphs look better. The same waiting is averaged over twice as many CPUs, so the memory pressure falls from 5% to 2.5%. The number improves and no customer notices.
+</Depth>
+
+## [morph] Ask the group
+
+Drag the slider. The one box "the machine" opens, and the service inside it gets numbers of its own. The code now finds out in which group it runs and reads the three pressure files there.
+
+The log now says that the service loses 80% of its time to memory, 1% to CPU time and 1.5% to the disk.
+
+<Depth level={2}>
+The files are plain text, and `cat` is enough for a first look. `systemd-cgls` prints the tree of groups with their processes. For a process that you know, `/proc/<pid>/cgroup` has the path.
+
+The code uses `total`, a clock in microseconds, and takes the difference over ten seconds. The file has ready-made averages too, over 10, 60 and 300 seconds.
+</Depth>
+
+<Depth level={3}>
+Some distributions build the kernel with pressure accounting switched off. It then needs `psi=1` on the kernel command line, and without it the files cannot be read. The <Term id="psi-some-full">some line</Term> is the one to watch for latency. A group's CPU line has a meaningful `full` as well: all of its tasks were ready and none was running, for example because of `cpu.max`.
+
+In a container, `/proc/self/cgroup` usually shows just `/`, and `/sys/fs/cgroup` is then the container's own group. The same code works there.
+</Depth>
+
+## [walk] From a slow service to a named limit
+
+Follow the search. Use the numbered buttons.
+
+<Depth level={2}>
+The last step is the one that pressure cannot do for you. It tells you which resource is short for the group. Then you compare the group's use with its limits. For memory, the `high` line of `memory.events` counts how often the group was held back at `memory.high`. For the CPU, `nr_throttled` in `cpu.stat` counts the periods in which <Term id="cpu-throttling">its quota ran out</Term>. If neither moves, look at the groups above, or at the machine.
+</Depth>
+
+<Depth level={3}>
+`memory.high` never kills anything. A group that goes over it is slowed down, and its tasks have to reclaim pages. That is why no log had a line about it. [The limits as a tree](/linux/cgroups-v2/) and [how reclaim chooses pages](/linux/memory-accounting-reclaim-and-oom/) have lessons of their own.
+</Depth>
+
+## [again] The same slow invoices, one limit raised
+
+The limit of 1.5 GB was set when the service had two workers. It has four now, and at the end of each morning they all work at once. The team raises `memory.high` to 3 GB, on the machine that is already there. A request takes 40 ms again.
+
+The log line stays. The next time, it says after ten seconds which of the three it is.
+
+<Depth level={2}>
+Suppose that all three had read close to zero. Then the time goes to a wait that no resource explains: another service, a lock, a queue in the program. A distributed trace shows the first. For the others, look at the <Term id="off-cpu-time">off-CPU time</Term> of the threads.
+</Depth>
+
+<Depth level={3}>
+Suppose that `io.pressure` had been high for this service and for ten others. Then the machine's own number is high as well, and the question changes from "which limit?" to "who fills the queue?". `iostat -x 1` shows the disk, and `io.stat` in each group shows who reads and writes how much.
+</Depth>
+
+## [play] Whose pressure is it?
+
+Four incidents, all with the same complaint. Zoom from the machine to the service to one worker, and pick a fix.
+
+## [lens] What the kernel cannot see
+
+The files are the same for every language. What differs is how much of the waiting happens inside the program, where the kernel has no clock.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+| Language | Waits that no pressure file counts | How to see them |
+|---|---|---|
+| Go | goroutines that wait for a lock, a channel or the network | goroutine profile, execution trace |
+| Python | threads that wait for the GIL | `py-spy dump` |
+| Node.js | callbacks that wait for the one JavaScript thread | `monitorEventLoopDelay` |
+| Rust | async tasks that wait to be polled | `tokio-console` |
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-observability-and-triage" />
+
+### The search on one page
+
+| Step | Command | What it answers |
+|---|---|---|
+| 1. The machine | `head /proc/pressure/*` | Is everybody short of the same thing? |
+| 2. The group | `cat /proc/<pid>/cgroup`, then its three `.pressure` files | Is this service short of something? |
+| 3. The limit | `cpu.stat`, `memory.events`, `io.stat`, and the same files one level up | Which limit, or which neighbour? |
+| 4. The thread | `offcputime -p <pid>`, `strace -f -T -p <pid>` | If nothing is short, whom does it wait for? |
+
+`strace` stops the program at every system call, so a busy service becomes much slower while you watch. `offcputime` comes with the BCC tools and costs far less.
+
+### One thread, without any tool
+
+`/proc/<pid>/task/<tid>/schedstat` has three numbers: nanoseconds on a CPU, nanoseconds ready but waiting for one, and the number of turns. Read it twice, ten seconds apart. What is left of the ten seconds was sleep. The second number is the <Term id="run-queue-latency">run-queue latency</Term>, added up.
