@@ -1,0 +1,586 @@
+---
+title: "Video and file pipelines: chunks, queues, resumable work"
+track: system-design
+group: Building blocks
+order: 17
+summary: Large files take minutes to send and to process, and in those minutes something breaks. Cut the work into pieces, record each finished piece, and a break costs one piece. The size of the piece decides whether the work ever ends.
+intent: A lost connection or a dead worker should cost one small piece of work, never the whole file.
+changeRequest: Creators now film on their phones. Uploads above 500 MB never finish on a train, and the app shows an error after ten minutes.
+languages: [go, python, typescript, rust]
+glossary: [multipart-upload, signed-upload-url, completion-set, content-addressed-block, idempotency-key, at-least-once-delivery, visibility-timeout]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/notification-pipeline]
+skills: [messaging, system-design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-blob-pipelines
+  scenarios:
+    - try: "Predict, then send the whole file from the train."
+      notice: "More than 4,600 MB go over the air, and nothing arrives. Every break starts it from zero."
+    - try: "Send it in pieces of 100, 25, 5 and 1 MB."
+      notice: "All of them arrive. 25 MB is quickest. With 1 MB almost nothing is lost, and 600 requests take their time."
+    - try: "Switch to Tunnels and try 100 MB, then 25 MB."
+      notice: "A 100 MB piece needs 10 seconds, and the connection holds for 7 at most. It has the same problem as the whole file."
+    - try: "Switch to Office and send it both ways."
+      notice: "Without breaks the pieces only add requests. They are the price for surviving a break."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: phone
+      kind: client
+      before: { x: 8, y: 30, w: 100, h: 52, title: Phone, sub: sends one file }
+      after:  { x: 8, y: 30, w: 100, h: 52, title: Phone, sub: sends parts }
+    - id: api
+      kind: context
+      before: { x: 146, y: 14, w: 300, h: 244, title: Upload handler, sub: one long request }
+      after:  { x: 160, y: 30, w: 120, h: 52, title: Video API, sub: plans the parts }
+    - id: store
+      kind: concrete
+      before: { x: 168, y: 66, w: 256, h: 34, title: receive all bytes }
+      after:  { x: 8, y: 160, w: 100, h: 52, title: File store, sub: keeps parts }
+    - id: queue
+      kind: strategy
+      before: { x: 168, y: 108, w: 256, h: 34, title: encode all qualities }
+      after:  { x: 160, y: 160, w: 120, h: 52, title: Queue, sub: a job each }
+    - id: worker
+      kind: concrete
+      before: { x: 168, y: 150, w: 256, h: 34, title: in this process }
+      after:  { x: 340, y: 160, w: 90, h: 52, title: Workers, sub: one job }
+    - id: done
+      kind: concrete
+      before: { x: 168, y: 192, w: 256, h: 26, title: then publish }
+      after:  { x: 440, y: 30, w: 112, h: 52, title: Done list, sub: publishes last }
+    - id: again
+      kind: concrete
+      appears: change
+      before: { x: 168, y: 225, w: 256, h: 26, title: "break: 600 MB again" }
+      after:  { x: 160, y: 226, w: 150, h: 36, title: "break: 25 MB" }
+  edges:
+    - { from: phone, to: api }
+    - { from: phone, to: store }
+    - { from: api, to: queue }
+    - { from: queue, to: worker }
+    - { from: worker, to: done }
+
+# ---------------------------------------------------------------- code
+
+code:
+  go:
+    before:
+      file: "upload.go"
+      source: |
+        // upload.go
+        func (v *Videos) Upload(ctx context.Context, id string, body io.Reader) error {
+            file, err := v.disk.Save(ctx, id, body, 10*time.Minute)
+            if err != nil {
+                return err // the phone starts again from byte 0
+            }
+            for _, quality := range []string{"1080p", "720p", "360p"} {
+                if err := v.encoder.Run(ctx, file, quality); err != nil {
+                    return err
+                }
+            }
+            return v.db.Publish(ctx, id)
+        }
+      roles: { api: [2, 13], phone: [2, 5], store: [3, 3], again: [3, 5], queue: [7, 11], worker: [8, 8], done: [12, 12] }
+      change:
+        - { line: 3, replace: "    file, err := v.disk.Save(ctx, id, body, 2*time.Hour) // the quick fix" }
+    after:
+      file: "upload.go · encode_worker.go"
+      source: |
+        // upload.go
+        const partSize = 25 << 20
+
+        // Start plans the parts. Each signed URL lets the phone send one part to the store.
+        func (v *Videos) Start(ctx context.Context, id string, size int64) ([]SignedPart, error) {
+            if err := v.db.SavePlan(ctx, id, size, partSize); err != nil {
+                return nil, err
+            }
+            return v.Missing(ctx, id)
+        }
+
+        // Missing is what the phone asks after a break. The store knows what has arrived.
+        func (v *Videos) Missing(ctx context.Context, id string) ([]SignedPart, error) {
+            plan, err := v.db.Plan(ctx, id)
+            if err != nil {
+                return nil, err
+            }
+            return v.store.SignMissing(ctx, plan)
+        }
+
+        // Finish joins the parts and queues one job for each segment and quality.
+        func (v *Videos) Finish(ctx context.Context, id string) error {
+            if err := v.store.Join(ctx, id); err != nil {
+                return err
+            }
+            return v.db.QueueJobs(ctx, id) // a second call adds no second job
+        }
+
+        // encode_worker.go
+        // Encode may see the same job twice. The output name comes from the job.
+        func (v *Videos) Encode(ctx context.Context, job Job) error {
+            out := fmt.Sprintf("%s/%s/%05d.mp4", job.Video, job.Quality, job.Segment)
+            if err := v.encoder.Segment(ctx, job, out); err != nil {
+                return err // the queue offers the job again
+            }
+            left, err := v.db.MarkDone(ctx, job.Video, out) // one row per output
+            if err != nil || left > 0 {
+                return err
+            }
+            return v.db.Publish(ctx, job.Video) // twice does no harm
+        }
+      roles: { api: [5, 19], phone: [5, 19], plan: [5, 10], store: [13, 19], again: [13, 19], miss: [13, 19], queue: [22, 27], fin: [22, 27], worker: [31, 35], enc: [31, 35], done: [36, 40], last: [36, 40] }
+    again:
+      file: "one upload · the log"
+      source: |
+        // video v_318, 600 MB, sent from a train
+        17:02:10  24 parts of 25 MB planned
+        17:02:24  connection lost during part 6      5 parts are safe
+        17:02:29  back online, missing: 6 to 24
+        17:03:33  all 24 parts in the store
+        17:03:51  a worker dies during segment 41    its job is offered again
+        17:06:02  150 of 150 outputs done, published once
+    cost:
+      before: { text: "600 MB to send again after every break", value: 0.95 }
+      after: { text: "at most 25 MB again · 1 job again", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "An `io.Reader` makes it easy to pass a whole upload through your server without holding it in memory. The request is still one unit, and a break ends it. For your own store, `http.MaxBytesReader` limits a part. For work inside one job, `exec.CommandContext` stops the encoder when the job's time is over."
+      seenIn: "The `manager.Uploader` of the AWS SDK for Go, which has a `PartSize`. `tusd`, a server for resumable uploads."
+
+  python:
+    before:
+      file: "upload.py"
+      source: |
+        # upload.py
+        class Videos:
+            async def upload(self, video_id: str, body: AsyncIterator[bytes]) -> None:
+                # if this fails, the phone starts again from byte 0
+                file = await self.disk.save(video_id, body, timeout=600)
+                for quality in ("1080p", "720p", "360p"):
+                    await self.encoder.run(file, quality)
+                await self.db.publish(video_id)
+      roles: { api: [3, 8], phone: [3, 3], store: [5, 5], again: [5, 5], queue: [6, 7], worker: [7, 7], done: [8, 8] }
+      change:
+        - { line: 5, replace: "        file = await self.disk.save(video_id, body, timeout=7200)  # the quick fix" }
+    after:
+      file: "upload.py · encode_worker.py"
+      source: |
+        # upload.py
+        PART_SIZE = 25 * 1024 * 1024
+
+
+        class Videos:
+            async def start(self, video_id: str, size: int) -> list[SignedPart]:
+                """Plans the parts. Each signed URL lets the phone send one part to the store."""
+                await self.db.save_plan(video_id, size, PART_SIZE)
+                return await self.missing(video_id)
+
+            async def missing(self, video_id: str) -> list[SignedPart]:
+                """What the phone asks after a break. The store knows what has arrived."""
+                plan = await self.db.plan(video_id)
+                return await self.store.sign_missing(plan)
+
+            async def finish(self, video_id: str) -> None:
+                """Joins the parts and queues one job for each segment and quality."""
+                await self.store.join(video_id)
+                await self.db.queue_jobs(video_id)  # a second call adds no second job
+
+            # encode_worker.py
+            async def encode(self, job: Job) -> None:
+                """May see the same job twice. The output name comes from the job."""
+                out = f"{job.video}/{job.quality}/{job.segment:05d}.mp4"
+                # if this raises, the queue offers the job again
+                await self.encoder.segment(job, out)
+                left = await self.db.mark_done(job.video, out)  # one row per output
+                if left == 0:
+                    await self.db.publish(job.video)  # twice does no harm
+      roles: { api: [6, 14], phone: [6, 14], plan: [6, 9], store: [11, 14], again: [11, 14], miss: [11, 14], queue: [16, 19], fin: [16, 19], worker: [22, 26], enc: [22, 26], done: [27, 29], last: [27, 29] }
+    again:
+      file: "one upload · the log"
+      source: |
+        # video v_318, 600 MB, sent from a train
+        17:02:10  24 parts of 25 MB planned
+        17:02:24  connection lost during part 6      5 parts are safe
+        17:02:29  back online, missing: 6 to 24
+        17:03:33  all 24 parts in the store
+        17:03:51  a worker dies during segment 41    its job is offered again
+        17:06:02  150 of 150 outputs done, published once
+    cost:
+      before: { text: "600 MB to send again after every break", value: 0.95 }
+      after: { text: "at most 25 MB again · 1 job again", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Encoding keeps a CPU busy for minutes, so it must not run on the event loop of the web process. Start the encoder as a process of its own with `asyncio.create_subprocess_exec`, in a worker. If a task queue runs the jobs, check when it confirms a job. Celery does so before the work starts unless you set `acks_late`."
+      seenIn: "`TransferConfig(multipart_chunksize=...)` in boto3. Celery with `acks_late=True`."
+
+  typescript:
+    before:
+      file: "upload.ts"
+      source: |
+        // upload.ts
+        export class Videos {
+          constructor(private readonly deps: Deps) {}
+
+          async upload(id: string, body: ReadableStream<Uint8Array>): Promise<void> {
+            const { disk, encoder, db } = this.deps;
+            // if this fails, the phone starts again from byte 0
+            const file = await disk.save(id, body, { timeoutMs: 600_000 });
+            for (const quality of ["1080p", "720p", "360p"]) {
+              await encoder.run(file, quality);
+            }
+            await db.publish(id);
+          }
+        }
+      roles: { api: [5, 13], phone: [5, 5], store: [8, 8], again: [8, 8], queue: [9, 11], worker: [10, 10], done: [12, 12] }
+      change:
+        - { line: 8, replace: "    const file = await disk.save(id, body, { timeoutMs: 7_200_000 }); // the quick fix" }
+    after:
+      file: "upload.ts · encodeWorker.ts"
+      source: |
+        // upload.ts
+        const PART_SIZE = 25 * 1024 * 1024;
+
+        export class Videos {
+          constructor(private readonly deps: Deps) {}
+
+          /** Plans the parts. Each signed URL lets the phone send one part to the store. */
+          async start(id: string, size: number): Promise<SignedPart[]> {
+            await this.deps.db.savePlan(id, size, PART_SIZE);
+            return this.missing(id);
+          }
+
+          /** What the phone asks after a break. The store knows what has arrived. */
+          async missing(id: string): Promise<SignedPart[]> {
+            const { db, store } = this.deps;
+            return store.signMissing(await db.plan(id));
+          }
+
+          /** Joins the parts and queues one job for each segment and quality. */
+          async finish(id: string): Promise<void> {
+            await this.deps.store.join(id);
+            await this.deps.db.queueJobs(id); // a second call adds no second job
+          }
+
+          // encodeWorker.ts
+          /** May see the same job twice. The output name comes from the job. */
+          async encode(job: Job): Promise<void> {
+            const { encoder, db } = this.deps;
+            const out = `${job.video}/${job.quality}/${String(job.segment).padStart(5, "0")}.mp4`;
+            await encoder.segment(job, out); // if this throws, the queue offers the job again
+            const left = await db.markDone(job.video, out); // one row per output
+            if (left === 0) await db.publish(job.video); // twice does no harm
+          }
+        }
+      roles: { api: [8, 17], phone: [8, 17], plan: [8, 11], store: [14, 17], again: [14, 17], miss: [14, 17], queue: [20, 23], fin: [20, 23], worker: [27, 30], enc: [27, 30], done: [31, 32], last: [31, 32] }
+    again:
+      file: "one upload · the log"
+      source: |
+        // video v_318, 600 MB, sent from a train
+        17:02:10  24 parts of 25 MB planned
+        17:02:24  connection lost during part 6      5 parts are safe
+        17:02:29  back online, missing: 6 to 24
+        17:03:33  all 24 parts in the store
+        17:03:51  a worker dies during segment 41    its job is offered again
+        17:06:02  150 of 150 outputs done, published once
+    cost:
+      before: { text: "600 MB to send again after every break", value: 0.95 }
+      after: { text: "at most 25 MB again · 1 job again", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "In a browser, `file.slice(from, to)` gives a part without reading the whole file, and `fetch` can send it to a signed URL. Send three or four parts at a time, so that one slow part does not hold up the rest. After a reload the page has lost the file, and the user has to pick it again. The list of missing parts is on the server."
+      seenIn: "`Blob.slice` in browsers. `Upload` from `@aws-sdk/lib-storage` with a `partSize`. `tus-js-client`."
+
+  rust:
+    before:
+      file: "upload.rs"
+      source: |
+        // upload.rs
+        impl Videos {
+            pub async fn upload(&self, id: &str, body: Body) -> Result<(), VideoError> {
+                let limit = Duration::from_secs(600);
+                // if this fails, the phone starts again from byte 0
+                let file = self.disk.save(id, body, limit).await?;
+                for quality in ["1080p", "720p", "360p"] {
+                    self.encoder.run(&file, quality).await?;
+                }
+                self.db.publish(id).await
+            }
+        }
+      roles: { api: [3, 11], phone: [3, 3], store: [6, 6], again: [6, 6], queue: [7, 9], worker: [8, 8], done: [10, 10] }
+      change:
+        - { line: 4, replace: "        let limit = Duration::from_secs(7200); // the quick fix" }
+    after:
+      file: "upload.rs · encode_worker.rs"
+      source: |
+        // upload.rs
+        const PART_SIZE: u64 = 25 * 1024 * 1024;
+
+        impl Videos {
+            /// Plans the parts. Each signed URL lets the phone send one part to the store.
+            pub async fn start(&self, id: &str, size: u64) -> Result<Vec<SignedPart>, VideoError> {
+                self.db.save_plan(id, size, PART_SIZE).await?;
+                self.missing(id).await
+            }
+
+            /// What the phone asks after a break. The store knows what has arrived.
+            pub async fn missing(&self, id: &str) -> Result<Vec<SignedPart>, VideoError> {
+                let plan = self.db.plan(id).await?;
+                self.store.sign_missing(&plan).await
+            }
+
+            /// Joins the parts and queues one job for each segment and quality.
+            pub async fn finish(&self, id: &str) -> Result<(), VideoError> {
+                self.store.join(id).await?;
+                self.db.queue_jobs(id).await // a second call adds no second job
+            }
+
+            // encode_worker.rs
+            /// May see the same job twice. The output name comes from the job.
+            pub async fn encode(&self, job: &Job) -> Result<(), VideoError> {
+                let out = format!("{}/{}/{:05}.mp4", job.video, job.quality, job.segment);
+                // on an error the queue offers the job again
+                self.encoder.segment(job, &out).await?;
+                let left = self.db.mark_done(&job.video, &out).await?; // one row per output
+                if left == 0 {
+                    self.db.publish(&job.video).await?; // twice does no harm
+                }
+                Ok(())
+            }
+        }
+      roles: { api: [6, 15], phone: [6, 15], plan: [6, 9], store: [12, 15], again: [12, 15], miss: [12, 15], queue: [18, 21], fin: [18, 21], worker: [25, 28], enc: [25, 28], done: [29, 32], last: [29, 32] }
+    again:
+      file: "one upload · the log"
+      source: |
+        // video v_318, 600 MB, sent from a train
+        17:02:10  24 parts of 25 MB planned
+        17:02:24  connection lost during part 6      5 parts are safe
+        17:02:29  back online, missing: 6 to 24
+        17:03:33  all 24 parts in the store
+        17:03:51  a worker dies during segment 41    its job is offered again
+        17:06:02  150 of 150 outputs done, published once
+    cost:
+      before: { text: "600 MB to send again after every break", value: 0.95 }
+      after: { text: "at most 25 MB again · 1 job again", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Dropping a future cancels it at its last `.await`. A part that was half sent is simply not recorded, which is the behaviour you want. An encoder is different. `tokio::process::Command` leaves the child running when its handle is dropped, unless you set `kill_on_drop(true)`. Without it a cancelled job keeps a CPU busy."
+      seenIn: "`create_multipart_upload` and `upload_part` in the `aws-sdk-s3` crate. `put_multipart` in the `object_store` crate."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The phone says how large the video is. The API plans parts of 25 MB and returns one signed URL for each. Only this short request passes through the API.
+    nodes: [phone, api]
+    edges: [phone>api]
+    role: plan
+  - text: The phone sends the parts straight to the file store. When the connection breaks, it asks what is missing and goes on from there. The part that was under way is sent again.
+    nodes: [phone, store, again]
+    edges: [phone>store]
+    role: miss
+  - text: When all parts are there, the store joins them. The API cuts the video into segments and queues one job for each segment and quality.
+    nodes: [api, queue]
+    edges: [api>queue]
+    role: fin
+  - text: Many workers take jobs side by side. If one dies, its job is offered to another. Both write to the same file name, so a repeat replaces the output and adds nothing.
+    nodes: [queue, worker]
+    edges: [queue>worker]
+    role: enc
+  - text: Each worker writes its output into the done list and reads how many are open. The one that finds none open publishes the video.
+    nodes: [worker, done]
+    edges: [worker>done]
+    role: last
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A 600 MB upload needs a minute. The connection breaks about every 20 seconds, and the app starts again each time. What helps?
+    options:
+      - text: Send it in parts that take a few seconds each, and after a break send only the parts that are missing.
+        correct: true
+        why: Right. Then every stretch of connection finishes something, and a break costs one part.
+      - text: A longer time limit on the server.
+        why: The limit did not stop it. The connection breaks long before the end, and each new try starts from zero.
+      - text: More attempts.
+        why: Each attempt needs a full minute without a break, and that never comes. More attempts only send more data.
+  engineer:
+    question: Your parts are 1 MB, each request costs 0.2 s, and the line sends 10 MB a second. Breaks are rare. Uploads feel slow. Why?
+    options:
+      - text: Sending a part takes 0.1 s and the request around it 0.2 s, so two thirds of the time go to requests. Use larger parts, or send several at once.
+        correct: true
+        why: Right. Small parts protect against breaks. If breaks are rare, that protection costs more than it saves.
+      - text: The store has to join too many parts at the end.
+        why: Joining happens once, and it is not what the user waits for during the upload. The time goes into the round trips.
+      - text: Every part is checked with a hash, and hashing is slow.
+        why: Hashing 1 MB takes a small part of the time that a round trip on a phone network takes.
+  deep:
+    question: "Instead of a done list, each worker lowers a counter of open jobs by one, and whoever reaches 0 publishes. Sometimes a video goes live with a segment missing. How?"
+    options:
+      - text: A worker finished, lowered the counter and died before it confirmed the job. The job ran again and lowered the counter twice, so 0 came one job too early.
+        correct: true
+        why: Right. The queue repeats jobs, so the record must be the same after a repeat. A row for each output is. A counter is not.
+      - text: Two workers lowered the counter at the same moment, and one change was lost.
+        why: A lost change would leave the counter too high, and the video would never go live. The case here is a counter that is too low.
+      - text: The workers finished in the wrong order.
+        why: The order does not matter for a count. What matters is that each job counts once.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Plan
+      example: "24 parts of 25 MB"
+      job: Says which pieces there are, before any work starts. Without it nobody can tell what is missing.
+    - role: Piece
+      example: "part 6, or segment 41 in 720p"
+      job: The unit that succeeds or fails as a whole. Its name comes from the plan, so a repeat lands in the same place.
+    - role: Done list
+      example: "one row per part or output"
+      job: Survives the break. It answers what is missing and whether all is done.
+    - role: Last step
+      example: "join the parts, publish the video"
+      job: Runs when the list is complete, and may run twice without harm.
+  useWhen:
+    - One piece of work takes longer than the usual time between two failures, such as an upload from a phone or an hour of encoding.
+    - The work can be cut into parts that do not depend on each other.
+    - Many machines can share the work, and the result is needed soon.
+  avoidWhen:
+    - The files are small. A photo of 3 MB is one piece already.
+    - The work cannot be cut, or cutting it changes the result. Save the progress inside the job instead.
+    - It runs at night, takes a few minutes and may simply start again.
+  tradeoffs:
+    - Small pieces lose little in a break and cost more requests. Large pieces are the reverse.
+    - Pieces run in parallel, and a list of what is done has to be kept and cleaned up.
+    - Direct upload keeps the bytes away from your servers. Checks of the content then happen after the upload.
+    - Parts of uploads that were never finished stay in the store and cost money until something deletes them.
+  lookalikes:
+    - name: Retry
+      how: Tries the same work again. It helps only if one attempt has a fair chance to finish.
+    - name: Streaming
+      how: Sends a file without holding it in memory. A break still ends the whole transfer.
+    - name: Checkpoint
+      how: One long job saves its state now and then. It is the same idea for work that has to run in order.
+    - name: Delta sync
+      how: Sends only blocks whose content has changed since the last time. It saves work for files that are edited, and uses the same list of pieces.
+---
+
+## [concept] Video and file pipelines: chunks, queues, resumable work
+
+**Long work gets interrupted. Cut it into pieces, write down each piece that is done, and an interruption costs one piece. If a piece takes longer than the time between two interruptions, the work never ends, however often you try.**
+
+The same rule holds at both ends of a video site. On the way in, the connection of a phone breaks every few seconds or minutes. On the servers, workers are replaced, run out of memory or lose their machine. In both places somebody has to know which pieces are safe already.
+
+<Depth level={2}>
+For uploads, file stores offer this under the name <Term id="multipart-upload">multipart upload</Term>. The parts have numbers, travel in separate requests and are joined at the end. The phone sends them directly to the store with <Term id="signed-upload-url">signed URLs</Term>. Your own servers see two or three small requests and none of the 600 MB.
+</Depth>
+
+<Depth level={3}>
+How bad is one large piece? If breaks come at random at a steady rate, the expected time to get a piece through grows exponentially with its length. Take a piece as long as the average time between breaks. It needs about 1.7 times its own length. At five times the average it needs about 30 times. That is why cutting a piece in half helps far more than reconnecting twice as fast.
+</Depth>
+
+## [problem] One request does it all
+
+A video site takes uploads in one request. The handler stores the file, encodes it in three qualities and publishes it. It was written when creators sent their videos from an office, and it has worked for years.
+
+<Depth level={2}>
+Everything hangs on one connection and one process. A deploy in the middle of an encoding ends the work, and the creator has to upload the file again, although the file had already arrived. The handler has no place to write down how far it got.
+</Depth>
+
+<Depth level={3}>
+The bytes also pass through the server that answers all the other requests. An upload at 10 MB a second keeps a connection and a share of the network busy for a minute. A few hundred of them at once, and pages that have nothing to do with video become slow.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** creators now film on their phones. Uploads above 500 MB never finish on a train, and the app shows an error after ten minutes.
+
+The marked line is the quick answer, a limit of two hours. The error comes later now. The upload still does not arrive, because the limit was never the cause. The connection breaks about every 18 seconds, the file needs 60, and each new attempt starts at byte 0.
+
+<Depth level={2}>
+The longer limit makes it worse. Each attempt sends up to 300 MB and throws them away. In ten minutes a phone sends more than 4,000 MB for a video of 600. The creator pays for that data, and the server receives it.
+</Depth>
+
+<Depth level={3}>
+Ask of any long job how likely one attempt is to reach the end. When that chance is close to zero, more attempts, more time and more machines change nothing. Only a shorter attempt does.
+</Depth>
+
+## [morph] Pieces, and a list of what is done
+
+Drag the slider. The long request comes apart. The phone talks to the API for the plan and to the file store for the bytes. The encoding moves behind a queue, one job for each segment and quality. The done list on the right knows what is finished.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Three things make a repeat harmless. The pieces are fixed in a plan before the work starts. The name of each output comes from the plan, so a second attempt writes to the same place. And the record of finished work is a <Term id="completion-set">list with one row for each output</Term>, which looks the same after the second attempt.
+</Depth>
+
+<Depth level={3}>
+Two workers can finish the last two outputs at the same moment. If each adds its row and counts in a transaction of its own, each may see the other's row as still open. Both read "one left", and nobody publishes. Lock the row of the video before counting, so that they take turns. A job that looks for finished but unpublished videos every few minutes is a good second net.
+</Depth>
+
+## [walk] Follow one video
+
+From the phone to the published page. Step through it with the numbered buttons.
+
+<Depth level={2}>
+How a queue notices a dead worker is covered in [A notification pipeline](/system-design/notification-pipeline/). A job stays hidden while a worker has it and comes back if the worker does not confirm in time. Set that time longer than a job takes, or a healthy worker and a second one encode the same segment side by side. Short jobs make this easy to choose.
+</Depth>
+
+## [again] The same train, one month later
+
+A creator sends 600 MB from the train. The connection breaks, the app asks for the missing parts and goes on. One part is sent again. Later a worker dies, and one job runs again. The creator sees a progress bar that never jumps back.
+
+<Depth level={2}>
+Two numbers tell you whether the pieces have a good size. How much is sent for each megabyte that arrives, and how long does an upload take on slow networks? If the first is high, use smaller parts. If only the second is, use larger ones or send several at once.
+</Depth>
+
+<Depth level={3}>
+Clean up behind uploads that never end. In Amazon S3, for example, the parts of an unfinished upload are stored and billed until you complete or stop it, and a lifecycle rule can stop old ones for you. S3 also sets the frame for the size. A part has 5 MiB to 5 GiB, only the last may be smaller, and an upload has at most 10,000 parts. For a file of 1 TB, 25 MB parts are too small.
+</Depth>
+
+## [play] Send a video from a train
+
+The video has 600 MB, and the connection breaks at the same moments in every run. Choose how large the pieces are and compare your uploads.
+
+## [lens] How each language does it
+
+Cutting a file is easy in every language, and the libraries of the file stores do it for you. Look at what happens to a piece that is stopped halfway, because that is where the languages and their queues differ.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+A finished library picks a part size for a good network. If your users are on phones, set it yourself and measure. Also check whether it can go on after the app was closed. Many libraries retry a part and forget the whole upload when the process ends.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-blob-pipelines" />
+
+### How large should a piece be?
+
+| What you know | What follows |
+|---|---|
+| How long the connection or worker usually lasts | A piece should take a small part of that time |
+| What a request or a job costs before any work is done | A piece should take many times longer than that |
+| How many pieces the store or the queue allows | The largest file sets a lower limit for the size |
+| How soon the result is needed | More pieces can run side by side |
+
+### Files that change
+
+A file sync tool has the same problem with a twist. The file has been sent before, and a few bytes are different. Cut the file into blocks and give each block the hash of its content as its name. A device sends the list of names, the server answers with the ones it does not have, and only those are sent. Such <Term id="content-addressed-block">content-addressed blocks</Term> also store equal data once, even across users. In return, deleting gets harder. A block may go only when no file uses it any more.
+
+If the blocks have a fixed size, one byte inserted at the front moves every later block, and all names change. Tools that expect such edits choose the cuts from the content, so that the blocks after the edit keep their names.
