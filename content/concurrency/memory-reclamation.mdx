@@ -1,0 +1,602 @@
+---
+title: When may I free it?
+track: concurrency
+group: Correctness
+order: 19
+summary: "A reader without a lock may still be using what you have just replaced. So take it out first, and free it when nobody can hold it any more. Hazard pointers ask that for each object, and epochs ask when each reader began."
+intent: Replace shared data that readers use without a lock, and free the old version neither too early nor never.
+changeRequest: The search index is replaced every few seconds now, and each old one takes 40 MB outside the reach of the garbage collector. Free it as soon as it is replaced.
+languages: [go, python, typescript, rust]
+glossary: [safe-memory-reclamation, use-after-free, hazard-pointer, epoch-reclamation, rcu-pattern, grace-period, retired-object, reference-count]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/lock-free-stack-and-aba, concurrency/happens-before-and-publication]
+skills: [lock-free, memory-model]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-memory-reclamation
+  scenarios:
+    - try: "Run it with free at once."
+      notice: "Nothing piles up, and 89 searches read an index that was already gone."
+    - try: "Try hazard pointers and epochs."
+      notice: "No crash with either of them. At most 3 old indexes wait at the same time, for the searches that still use them."
+    - try: "Predict, then let one search hang, with epochs and with hazard pointers."
+      notice: "49 old indexes with epochs, nearly 2 GB. With hazard pointers there are never more than 4, because the stuck search protects only the one it uses."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: reader
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 52, title: search, sub: reads, no lock }
+      after:  { x: 12, y: 40, w: 124, h: 52, title: search, sub: reads, no lock }
+    - id: writer
+      kind: client
+      before: { x: 12, y: 180, w: 124, h: 52, title: refresh, sub: a new index }
+      after:  { x: 12, y: 180, w: 124, h: 52, title: refresh, sub: a new index }
+    - id: index
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: index, sub: freed when replaced }
+      after:  { x: 420, y: 40, w: 128, h: 52, title: index, sub: the current one }
+    - id: slot
+      kind: strategy
+      appears: after
+      before: { x: 222, y: 110, w: 124, h: 52, title: "" }
+      after:  { x: 222, y: 110, w: 124, h: 52, title: { go: slots, python: using, typescript: inUse, rust: slots }, sub: who uses what }
+    - id: retired
+      kind: concrete
+      appears: after
+      before: { x: 420, y: 180, w: 128, h: 52, title: "" }
+      after:  { x: 420, y: 180, w: 128, h: 52, title: retired, sub: waits to be freed }
+  edges:
+    - { from: reader, to: slot }
+    - { from: reader, to: index, label: read }
+    - { from: writer, to: retired, label: retire }
+    - { from: writer, to: slot }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: searcher.go
+      source: |
+        // searcher.go: searches read the current index without a lock. Its data is a mapped file.
+        type Searcher struct {
+            current atomic.Pointer[Index]
+        }
+
+        func (s *Searcher) Search(q string) []Hit {
+            idx := s.current.Load()
+            return idx.Find(q)
+        }
+
+        func (s *Searcher) Refresh(fresh *Index) {
+            old := s.current.Swap(fresh)
+            old.Close() // gives 40 MB back
+        }
+      roles: { index: [3, 13], reader: [6, 9], writer: [11, 14] }
+      change:
+        - { line: 8, replace: '    return idx.Find(q) // may read memory that has been unmapped' }
+        - { line: 13, replace: '    old.Close() // a search may be in the middle of it' }
+    after:
+      file: searcher.go
+      source: |
+        // searcher.go: a search announces the index it uses, and an old index is closed when nobody does.
+        type Searcher struct {
+            current atomic.Pointer[Index]
+            slots   [64]atomic.Pointer[Index] // one for each search worker
+            retired []*Index // only Refresh touches this
+        }
+
+        func (s *Searcher) Search(worker int, q string) []Hit {
+            for {
+                idx := s.current.Load()
+                s.slots[worker].Store(idx) // I am using this one
+                if s.current.Load() == idx { // it was still current after I said so
+                    defer s.slots[worker].Store(nil)
+                    return idx.Find(q)
+                }
+            }
+        }
+
+        func (s *Searcher) Refresh(fresh *Index) {
+            s.retired = append(s.retired, s.current.Swap(fresh))
+            s.retired = slices.DeleteFunc(s.retired, func(old *Index) bool {
+                for i := range s.slots {
+                    if s.slots[i].Load() == old {
+                        return false // still in use, look again next time
+                    }
+                }
+                old.Close()
+                return true
+            })
+        }
+      roles: { index: [3, 20], slot: [4, 26], retired: [5, 29], reader: [8, 17], announce: [9, 12], leave: [13, 13], writer: [19, 30], retire: [20, 20], sweep: [21, 29] }
+    again:
+      file: with a count
+      source: |
+        // Simpler, if one lock per search is cheap enough: count the users of each index.
+        func (s *Searcher) acquire() *Index {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.index.users++ // the Searcher itself counts as one user
+            return s.index
+        }
+
+        func (s *Searcher) release(idx *Index) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            if idx.users--; idx.users == 0 {
+                idx.Close()
+            }
+        }
+    cost:
+      before: { text: "89 searches read a freed index", value: 0.95 }
+      after: { text: "no crash, at most 4 old indexes", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Only for resources
+      note: 'For ordinary values the garbage collector does all this. You need it for what the collector does not see, such as mapped files, C memory and pooled buffers. Never put a value back into a `sync.Pool` while somebody may read it.'
+      seenIn: '`sync.Pool`, and libraries that map files into memory. `runtime.AddCleanup` can close a resource after its owner was collected, at a time you do not control.'
+
+  python:
+    before:
+      file: searcher.py
+      source: |
+        # searcher.py: searches read the current index without a lock. Its data is a mapped file.
+        class Searcher:
+            def __init__(self, index: Index) -> None:
+                self._current = index
+
+            def search(self, q: str) -> list[Hit]:
+                index = self._current
+                return index.find(q)
+
+            def refresh(self, fresh: Index) -> None:
+                old, self._current = self._current, fresh
+                old.close()  # gives 40 MB back
+      roles: { index: [4, 12], reader: [6, 8], writer: [10, 12] }
+      change:
+        - { line: 8, replace: '        return index.find(q)  # may read a file that has been closed' }
+        - { line: 12, replace: '        old.close()  # a search may be in the middle of it' }
+    after:
+      file: searcher.py
+      source: |
+        # searcher.py: a search announces the index it uses, and an old index is closed when nobody does.
+        class Searcher:
+            def __init__(self, index: Index) -> None:
+                self._current = index
+                self._using: dict[int, Index] = {}  # by thread
+                self._retired: list[Index] = []  # only refresh touches this
+
+            def search(self, q: str) -> list[Hit]:
+                me = threading.get_ident()
+                while True:
+                    index = self._current
+                    self._using[me] = index  # I am using this one
+                    if self._current is index:  # it was still current after I said so
+                        break
+                try:
+                    return index.find(q)
+                finally:
+                    del self._using[me]
+
+            def refresh(self, fresh: Index) -> None:
+                old, self._current = self._current, fresh
+                self._retired.append(old)
+                in_use = {id(index) for index in list(self._using.values())}
+                for index in self._retired:
+                    if id(index) not in in_use:
+                        index.close()
+                self._retired = [i for i in self._retired if id(i) in in_use]
+      roles: { index: [4, 21], slot: [5, 23], retired: [6, 27], reader: [8, 18], announce: [10, 13], leave: [17, 18], writer: [20, 27], retire: [21, 22], sweep: [23, 27] }
+    again:
+      file: with the reference count
+      source: |
+        # CPython counts references anyway. Close the file when the last user lets go.
+        class Index:
+            def __init__(self, path: str) -> None:
+                file = open(path, "rb")
+                self.data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+                weakref.finalize(self, file.close)
+
+        # Then refresh is a plain assignment, and nobody calls close:
+        #     self._current = fresh
+    cost:
+      before: { text: "89 searches read a freed index", value: 0.95 }
+      after: { text: "no crash, at most 4 old indexes", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: Counted for you
+      note: 'CPython counts references, so an object lives as long as somebody holds it. The trouble starts when you close by hand something that others still use. Let the last user do it.'
+      seenIn: 'CPython without the GIL uses a scheme related to epochs inside the interpreter, so that lists and dicts can be read without a lock.'
+
+  typescript:
+    before:
+      file: searcher.ts
+      source: |
+        // searcher.ts: searches read the current index. Its data is an open file.
+        export class Searcher {
+          constructor(private current: Index) {}
+
+          async search(q: string): Promise<Hit[]> {
+            const index = this.current;
+            return await index.find(q);
+          }
+
+          async refresh(fresh: Index): Promise<void> {
+            const old = this.current;
+            this.current = fresh;
+            await old.close(); // gives the file and 40 MB back
+          }
+        }
+      roles: { index: [3, 13], reader: [5, 8], writer: [10, 14] }
+      change:
+        - { line: 7, replace: '    return await index.find(q); // reads the file in several steps' }
+        - { line: 13, replace: '    await old.close(); // a search may be between two reads' }
+    after:
+      file: searcher.ts
+      source: |
+        // searcher.ts: a search announces the index it uses, and an old index is closed when nobody does.
+        export class Searcher {
+          private inUse = new Map<Index, number>(); // how many searches use it
+          private retired = new Set<Index>();
+
+          constructor(private current: Index) {}
+
+          async search(q: string): Promise<Hit[]> {
+            const index = this.current;
+            this.inUse.set(index, (this.inUse.get(index) ?? 0) + 1); // no await in between
+            try {
+              return await index.find(q);
+            } finally {
+              this.inUse.set(index, this.inUse.get(index)! - 1);
+              await this.sweep();
+            }
+          }
+
+          async refresh(fresh: Index): Promise<void> {
+            this.retired.add(this.current);
+            this.current = fresh;
+            await this.sweep();
+          }
+
+          private async sweep(): Promise<void> {
+            for (const old of this.retired) {
+              if (this.inUse.get(old)) continue; // still in use
+              this.retired.delete(old);
+              this.inUse.delete(old);
+              await old.close();
+            }
+          }
+        }
+      roles: { slot: [3, 29], retired: [4, 31], index: [6, 21], reader: [8, 17], announce: [9, 10], leave: [13, 14], writer: [19, 23], retire: [20, 21], sweep: [25, 32] }
+    again:
+      file: shorter
+      source: |
+        // Give each index its own count, and let the last user close it.
+        export async function withIndex<T>(index: Index, work: () => Promise<T>): Promise<T> {
+          index.users++; // starts at 1, for being the current one
+          try {
+            return await work();
+          } finally {
+            if (--index.users === 0) await index.close();
+          }
+        }
+    cost:
+      before: { text: "89 searches read a freed index", value: 0.95 }
+      after: { text: "no crash, at most 4 old indexes", value: 0.12 }
+    lens:
+      need: 1
+      needLabel: At each await
+      note: 'One thread runs your code, and still a `close` can come between two reads of a search, at any `await`. Memory is safe, files and connections are not. Announcing takes one step here, since nothing can run in between.'
+      seenIn: 'Connection pools and file handles. Closing a `FileHandle` waits for its pending operations, and not for the next one you were going to start.'
+
+  rust:
+    before:
+      file: searcher.rs
+      source: |
+        // searcher.rs: searches read the current index without a lock. Its data is a mapped file.
+        pub struct Searcher {
+            current: AtomicPtr<Index>,
+        }
+
+        impl Searcher {
+            pub fn search(&self, q: &str) -> Vec<Hit> {
+                let index = self.current.load(Acquire);
+                unsafe { (*index).find(q) }
+            }
+
+            pub fn refresh(&self, fresh: Index) {
+                let old = self.current.swap(Box::into_raw(Box::new(fresh)), AcqRel);
+                drop(unsafe { Box::from_raw(old) }); // gives 40 MB back
+            }
+        }
+      roles: { index: [3, 14], reader: [7, 10], writer: [12, 15] }
+      change:
+        - { line: 9, replace: '        unsafe { (*index).find(q) } // may read memory that is gone' }
+        - { line: 14, replace: '        drop(unsafe { Box::from_raw(old) }); // a search may be in the middle of it' }
+    after:
+      file: searcher.rs
+      source: |
+        // searcher.rs: a search announces the index it uses, and an old index is freed when nobody does.
+        pub struct Searcher {
+            current: AtomicPtr<Index>,
+            slots: [AtomicPtr<Index>; 64], // one for each search worker
+            retired: Mutex<Vec<*mut Index>>, // only refresh touches this
+        }
+
+        // Raw pointers switch off the compiler's check for threads. This is our promise in its place.
+        unsafe impl Send for Searcher {}
+        unsafe impl Sync for Searcher {}
+
+        impl Searcher {
+            /// Each worker must use its own number.
+            pub fn search(&self, worker: usize, q: &str) -> Vec<Hit> {
+                let index = loop {
+                    let index = self.current.load(SeqCst);
+                    self.slots[worker].store(index, SeqCst); // I am using this one
+                    if self.current.load(SeqCst) == index { // it was still current after I said so
+                        break index;
+                    }
+                };
+                let hits = unsafe { (*index).find(q) };
+                self.slots[worker].store(null_mut(), Release);
+                hits
+            }
+
+            pub fn refresh(&self, fresh: Index) {
+                let mut retired = self.retired.lock().unwrap();
+                retired.push(self.current.swap(Box::into_raw(Box::new(fresh)), SeqCst));
+                retired.retain(|&old| {
+                    let used = self.slots.iter().any(|s| s.load(SeqCst) == old);
+                    if !used {
+                        drop(unsafe { Box::from_raw(old) });
+                    }
+                    used // keep it, and look again next time
+                });
+            }
+        }
+      roles: { index: [3, 29], slot: [4, 31], retired: [5, 36], reader: [14, 25], announce: [15, 18], leave: [23, 23], writer: [27, 37], retire: [29, 29], sweep: [30, 36] }
+    again:
+      file: the one to ship
+      source: |
+        // The arc-swap crate does this for a single value. No unsafe on your side.
+        pub struct Searcher {
+            current: ArcSwap<Index>,
+        }
+
+        impl Searcher {
+            pub fn search(&self, q: &str) -> Vec<Hit> {
+                self.current.load().find(q) // the guard keeps the index alive
+            }
+
+            pub fn refresh(&self, fresh: Index) {
+                self.current.store(Arc::new(fresh)); // the last user frees the old one
+            }
+        }
+    cost:
+      before: { text: "89 searches read a freed index", value: 0.95 }
+      after: { text: "no crash, at most 4 old indexes", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: Take a crate
+      note: 'Without a garbage collector, every lock-free structure needs an answer to this. Safe Rust gives you `Arc`. For linked structures, `crossbeam-epoch` gives you epochs. A guard keeps everything that it can see alive.'
+      seenIn: '`arc-swap` for one value that is read a lot, and `crossbeam-epoch` under many lock-free collections.'
+
+# ---------------------------------------------------------------- one search and one refresh, step by step
+walk:
+  - text:
+      go: A search loads the current index and writes it into its own slot. Then it looks again. If the index is still the current one, the note was there in time.
+      python: A search takes the current index and notes it under its own thread. Then it looks again. If the index is still the current one, the note was there in time.
+      typescript: A search takes the current index and adds itself to the count. Nothing else can run between these two lines, so no second look is needed.
+      rust: A search loads the current index and writes it into its own slot. Then it looks again. If the index is still the current one, the note was there in time.
+    nodes: [reader, slot, index]
+    edges: [reader>slot, reader>index]
+    role: announce
+  - text: A refresh puts the new index in place. From now on nobody can find the old one. It goes to the retired list and is not freed yet.
+    nodes: [writer, index, retired]
+    edges: [writer>retired]
+    role: retire
+  - text: Then it goes through the retired list and asks who uses what. Our search still has the old index, so that one stays. Others that nobody uses are closed.
+    nodes: [writer, slot, retired]
+    edges: [writer>slot]
+    role: sweep
+  - text: The search is done and takes its note back. The next look at the list finds the old index unused and closes it.
+    nodes: [reader, slot]
+    edges: [reader>slot]
+    role: leave
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: An index has been replaced, and no new search can find it. May you free it?
+    options:
+      - text: Not yet. A search that started earlier may still be reading it.
+        correct: true
+        why: Right. Taking it out and freeing it are two steps, and between them you wait for those who were already there.
+      - text: Yes, because nobody has a way to reach it any more.
+        why: Nobody new has. A search that loaded the pointer before still has its own copy of it.
+      - text: Yes, if the replacement was atomic.
+        why: Atomic means that readers see the old one or the new one. It says nothing about how long they keep it.
+  engineer:
+    question: One request hangs for an hour in the middle of a read. The service reclaims with epochs. What happens?
+    options:
+      - text: Nothing that was replaced since that request began can be freed, so memory grows for an hour.
+        correct: true
+        why: Right. Epochs know when a reader began and not what it reads. So they have to assume that it may hold anything from that time.
+      - text: One old version stays in memory, the one that the request uses.
+        why: That is the case with hazard pointers, because they name the object.
+      - text: The request crashes when its epoch ends.
+        why: An epoch does not end while somebody is in it. Safety is kept, and memory pays.
+  deep:
+    question: With hazard pointers, a reader stores the pointer in its slot and then loads the shared pointer again. Why a second time?
+    options:
+      - text: The object could have been retired between the first load and the store. Then a sweep may have missed the note.
+        correct: true
+        why: Right. If the pointer is unchanged after the note is visible, every later sweep will see the note. Otherwise the reader has to start again.
+      - text: To get the newest version for better results.
+        why: A slightly old version would be fine for the search. The second look is about whether it is still protected.
+      - text: The first load may have returned a half-written pointer.
+        why: Atomic loads never do that.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Slot
+      example: { go: "slots[worker]", python: "_using[me]", typescript: inUse, rust: "slots[worker]" }
+      job: Says what one reader uses at the moment. Only that reader writes to it.
+    - role: Retired list
+      example: { go: retired, python: _retired, typescript: retired, rust: retired }
+      job: Holds what has been replaced and not yet freed.
+    - role: Sweep
+      example: { go: slices.DeleteFunc, python: loop in refresh, typescript: sweep, rust: retain }
+      job: Frees what is on the list and in nobody's slot.
+  useWhen:
+    - Readers must not take a lock, and what they read is freed by hand.
+    - The data is ordinary, but it holds a file, a mapping or a pooled buffer.
+  avoidWhen:
+    - A garbage collector or a reference count already takes care of it.
+    - A lock around the read is fast enough. Then it also answers the question of this lesson.
+  tradeoffs:
+    - Hazard pointers bound the memory and cost a store with a fence for each object that is read.
+    - Epochs cost next to nothing for each read, and one stuck reader stops all freeing.
+  lookalikes:
+    - name: Garbage collection
+      how: Finds out by itself what can still be reached. Does not close files in time.
+    - name: Reference counting
+      how: Each user adds and removes itself. All users write to the same counter, so many readers get in each other's way.
+    - name: Version tag
+      how: Detects that a slot was reused. It does not make reading freed memory safe.
+---
+
+## [concept] Replaced is not unused
+
+**Taking something out of a shared structure and freeing it are two separate steps. In between, wait until nobody can still hold it.**
+
+A reader without a lock gives no sign that it is there. It has loaded a pointer and follows it, and nobody knows. So the writer needs some other way to find out. The reader can say which object it uses, or it can say when it began. These are the two main families, and they fail in different ways.
+
+<Depth level={2}>
+This is called <Term id="safe-memory-reclamation">safe memory reclamation</Term>. Freed too early, it is a <Term id="use-after-free">use after free</Term>. Never freed, it is a leak. The [lock-free stack](/concurrency/lock-free-stack-and-aba/) needed it too, to keep a node from being reused while somebody was comparing its address.
+</Depth>
+
+<Depth level={3}>
+With a garbage collector you rarely think of it, which is why many lock-free algorithms are much shorter in Java or Go. The collector knows the stacks of all threads. It asks the question of this lesson for every object. What it does not know is that an object stands for a mapped file.
+</Depth>
+
+## [problem] An index that is swapped
+
+A search service reads an index from a file that is mapped into memory. Searches must be fast, so they take no lock. They load a pointer to the current index and use it. Once an hour a new index is put in place with one atomic swap.
+
+The old one was simply left alone. The service was restarted every night, and nobody missed the few gigabytes.
+
+<Depth level={2}>
+Loading a pointer costs next to nothing, and readers never wait for the writer. For data that is read all the time and rarely replaced, this is hard to beat.
+</Depth>
+
+<Depth level={3}>
+The atomic pointer also takes care of publication. A search that sees the new pointer also sees everything that was written into the index [before the swap](/concurrency/happens-before-and-publication/).
+</Depth>
+
+## [pain] Free it at once
+
+**What happened:** the index is now replaced every few seconds, so that new documents show up quickly. Old indexes pile up and the machine runs out of memory. Somebody adds a line that closes the old index right after the swap. The memory problem is gone. Now the service crashes a few times a day.
+
+The marked lines belong together. A search has loaded the pointer and is reading. The refresh swaps the pointer and closes the old index. The search goes on reading, at an address that no longer belongs to it.
+
+<Depth level={2}>
+<Lang only="go">Reading from an unmapped address in Go ends the whole process with a fault. A `recover` does not catch it.</Lang>
+<Lang only="python">Python raises a `ValueError` when you read from a closed mapping. That is the lucky case. A C extension with a raw pointer would crash the process.</Lang>
+<Lang only="typescript">The search gets an error on its next read. If the number of the closed file has been given to another file in the meantime, it may even read from that one.</Lang>
+<Lang only="rust">`unsafe` marks the spot. The compiler could not check that the index is still there, and the author promised that it would be.</Lang>
+
+Tests rarely show it. A search takes a millisecond, a refresh comes every few seconds, and both have to meet.
+</Depth>
+
+<Depth level={3}>
+"Wait ten seconds and then free it" is a popular repair. It works until a thread is held up for eleven. That can happen through a debugger, a paused virtual machine or a page read from a slow disk. The condition you need is "nobody uses it", and time only makes that likely.
+</Depth>
+
+## [morph] Say what you use
+
+Drag the slider. Two things appear. Each search has a place where it notes which index it uses. And the refresh has a list of old indexes that are waiting to be freed.
+
+After each swap, the refresh goes through its list and closes what nobody has noted. The rest stays for the next time.
+
+<Depth level={2}>
+<Lang only="go">A slot like this is called a <Term id="hazard-pointer">hazard pointer</Term>. The second load is the important line. Between loading the pointer and writing the note, the index may have been replaced and closed. If the pointer is still the same after the note is visible, no later sweep can miss it.</Lang>
+<Lang only="python">A note like this is called a <Term id="hazard-pointer">hazard pointer</Term>. The second look is the important line. Between taking the index and noting it, the index may have been replaced and closed. If it is still the current one after the note is there, no later sweep can miss it.</Lang>
+<Lang only="rust">A slot like this is called a <Term id="hazard-pointer">hazard pointer</Term>. The second load is the important line. Between loading the pointer and writing the note, the index may have been replaced and freed. If the pointer is still the same after the note is visible, no later sweep can miss it.</Lang>
+<Lang only="typescript">With threads, the note is called a <Term id="hazard-pointer">hazard pointer</Term>, and the reader has to look a second time after writing it. In a single thread, nothing can come between taking the index and noting it.</Lang>
+
+The number of old indexes is bounded. Each search protects one at most, so with 64 workers there can never be more than 64 waiting, whatever happens.
+</Depth>
+
+<Depth level={3}>
+The note has to be visible before the second load. That is a store followed by a load from another address, the one order that even x86 does not keep by itself. So a hazard pointer costs a full fence for each object. For one index per search that is nothing. For a list with a thousand nodes, it is a thousand fences.
+
+<Term id="epoch-reclamation">Epochs</Term> turn this around. There is a global number. A reader notes the number once when it begins, and then reads as many objects as it likes. The writer marks each retired object with the number of that moment. When every active reader has begun later than that, the object can go. Reads become very cheap, and the writer knows less.
+</Depth>
+
+## [walk] Follow one search and one refresh
+
+They overlap, and the index survives. Step through it.
+
+<Depth level={3}>
+Hazard pointers were described by Maged Michael in 2004. The epochs of today's libraries go back to the thesis of Keir Fraser from the same year. C++26 brings hazard pointers and RCU into its standard library.
+</Depth>
+
+## [again] A search that hangs
+
+One search gets stuck on a slow disk and stays for minutes. The index is replaced again and again in the meantime.
+
+With hazard pointers, one old index stays, and the others are freed as usual. With epochs, everything stays that was replaced since the search began. In the playground that is 49 indexes of 40 MB each.
+
+<Lang only="go">The added code is worth trying first. A count under a short lock is easy to check, and for a few thousand searches per second it is fast enough.</Lang><Lang only="python">The added code lets the reference count do the work. Nobody closes the file by hand.</Lang><Lang only="typescript">The added function keeps the count in the index itself, and the last user closes it.</Lang><Lang only="rust">The added code is what you should ship. The crate keeps the index alive for as long as a guard exists.</Lang>
+
+<Depth level={2}>
+So the choice depends on your readers. If they are short and cannot block, epochs are the faster choice. If one may hang, hazard pointers or counts keep the damage small. If you use epochs, never hold a guard while waiting for the network, a disk or a lock, and watch how much is waiting to be freed.
+</Depth>
+
+<Depth level={3}>
+The Linux kernel uses <Term id="rcu-pattern">RCU</Term>, which stands for read, copy, update. The writer makes a changed copy, swaps the pointer, and waits for a <Term id="grace-period">grace period</Term>. In the classic form a reader must not sleep. Once every CPU has switched tasks, all readers from before must be finished. Readers do not have to write anything, so reading is as cheap as without any protection. The kernel can do that because it controls when a thread switches.
+
+Counting references has its own trap. The counter must not be inside the object that may already be gone. A reader that loads the pointer and then adds one to its counter may be too late. That is why the sample takes a lock, and why `arc-swap` exists.
+</Depth>
+
+## [play] Too early, on time, or never
+
+Four searches read while the index is replaced every two ticks. Choose when old ones are freed, and run it.
+
+Then predict what one stuck search does, and check it with both schemes.
+
+## [lens] Who frees it for you?
+
+A garbage collector or a reference count handles plain memory. For files, mappings and pooled buffers you have to think of it yourself, in every language.
+
+<Depth level={2}>
+Look for the pattern in your own code. Somebody swaps a client, a config or a connection pool, and closes the old one in the next line. Ask who might still be using it.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-memory-reclamation" />
+
+### What each scheme knows
+
+| Scheme | A reader says | Cost of a read | One stuck reader keeps |
+|---|---|---|---|
+| Reference count | I am using this object | Two writes to a shared counter | That object |
+| Hazard pointer | I am using this object | A note and a fence for each object | That object |
+| Epoch | I began at this time | One note for the whole read | All that was retired since |
+| RCU in a kernel | Nothing, it must not sleep | Almost nothing | All that was retired since |
