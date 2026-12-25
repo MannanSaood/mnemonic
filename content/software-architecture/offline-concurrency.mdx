@@ -1,0 +1,618 @@
+---
+title: Optimistic and pessimistic offline locks
+track: software-architecture
+group: Boundaries
+order: 7
+summary: A person edits for minutes, and no database transaction is open during them, so the last save wins without an error. A version number makes the late save fail. A lock makes the second person wait, and has to be given back.
+intent: Two people can edit the same record without one of them silently erasing the other's work.
+changeRequest: "An address that Support corrected this morning is wrong again, and nobody changed it back. Saves must stop erasing each other."
+languages: [go, python, typescript, rust]
+glossary: [business-transaction, optimistic-offline-lock, pessimistic-offline-lock, coarse-grained-lock, optimistic-version-check, lost-update-across-services, http-etag, fencing-token]
+
+prerequisites: [databases/transactions-and-acid, software-architecture/data-access-patterns]
+skills: [architecture, databases, http]
+depths: [overview, engineer, deep]
+
+playground:
+  model: software-architecture-offline-concurrency
+  scenarios:
+    - try: "Answer the prediction, then press Play the morning from the question."
+      notice: "Both saves succeed and Ana's address is gone. Ben never touched the address. His form sent back the one it had read before her save."
+    - try: "Switch to Version number. When Ben's save is refused, reload, type it again and save."
+      notice: "Both changes are in the row, and it cost Ben 2 more minutes. Nobody was held up until the moment two edits really collided."
+    - try: "Switch to Lock on open and play the morning again."
+      notice: "Ben is turned away before he has typed anything. No work is lost, and he waits even if his change would not have touched hers."
+    - try: "With the lock, open the customer as Ana, type the address, let 20 minutes pass, open it as Ben, then save as Ana."
+      notice: "Ana's lock ran out after 15 minutes and Ben took it, so her save is refused. A lock that can run out still needs a check when saving."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 124, h: 48, title: Ana, sub: saves the form }
+      after:  { x: 12, y: 40, w: 124, h: 48, title: Ana, sub: read version 7 }
+    - id: ben
+      kind: concrete
+      before: { x: 12, y: 180, w: 124, h: 48, title: Ben, sub: saves an old copy }
+      after:  { x: 12, y: 180, w: 124, h: 48, title: Ben, sub: read version 7 }
+    - id: context
+      kind: context
+      before: { x: 236, y: 14, w: 312, h: 244, title: customers, sub: the last save wins }
+      after:  { x: 430, y: 40, w: 118, h: 48, title: customers, sub: now version 8 }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 40, w: 138, h: 48, title: Version check, sub: "still version 7?" }
+      after:  { x: 214, y: 40, w: 138, h: 48, title: Version check, sub: "still version 7?" }
+    - id: conflict
+      kind: concrete
+      appears: after
+      before: { x: 214, y: 180, w: 138, h: 48, title: Conflict, sub: look and redo }
+      after:  { x: 214, y: 180, w: 138, h: 48, title: Conflict, sub: look and redo }
+  edges:
+    - { from: client, to: strategy }
+    - { from: ben, to: strategy }
+    - { from: strategy, to: context, label: "yes" }
+    - { from: strategy, to: conflict, label: "no" }
+    - { from: conflict, to: ben }
+
+code:
+  go:
+    before:
+      file: profile.go
+      source: |
+        // profile.go: what the edit form reads, and what it sends back minutes later
+        type Profile struct {
+            ID, Address, Phone string
+        }
+
+        func (s *Store) Load(ctx context.Context, id string) (Profile, error) {
+            p := Profile{ID: id}
+            err := s.db.QueryRowContext(ctx,
+                `SELECT address, phone FROM customers WHERE id = $1`, id).Scan(&p.Address, &p.Phone)
+            return p, err
+        }
+
+        func (s *Store) Save(ctx context.Context, p Profile) error {
+            _, err := s.db.ExecContext(ctx,
+                `UPDATE customers SET address = $2, phone = $3 WHERE id = $1`, p.ID, p.Address, p.Phone)
+            return err
+        }
+      roles: { client: [6, 11], ben: [13, 17], context: [1, 17] }
+      change:
+        - { after: 13, add: ["    tx, err := s.db.BeginTx(ctx, nil)", "    if err != nil {", "        return err", "    }", "    defer tx.Rollback()", "    if _, err := tx.ExecContext(ctx, `SELECT 1 FROM customers WHERE id = $1 FOR UPDATE`, p.ID); err != nil {", "        return err", "    }"] }
+        - { line: 14, replace: "    _, err = tx.ExecContext(ctx," }
+        - { line: 16, replace: "    if err != nil {" }
+        - { after: 16, add: ["        return err", "    }", "    return tx.Commit() // and Ana's address is still erased"] }
+    after:
+      file: profile.go
+      source: |
+        // profile.go: the version goes out with the form and comes back with the save
+        type Profile struct {
+            ID, Address, Phone string
+            Version            int64
+        }
+
+        var ErrStale = errors.New("someone else saved this customer first")
+
+        func (s *Store) Load(ctx context.Context, id string) (Profile, error) {
+            p := Profile{ID: id}
+            err := s.db.QueryRowContext(ctx,
+                `SELECT address, phone, version FROM customers WHERE id = $1`, id).
+                Scan(&p.Address, &p.Phone, &p.Version)
+            return p, err
+        }
+
+        func (s *Store) Save(ctx context.Context, p Profile) error {
+            res, err := s.db.ExecContext(ctx,
+                `UPDATE customers SET address = $2, phone = $3, version = version + 1
+                 WHERE id = $1 AND version = $4`, p.ID, p.Address, p.Phone, p.Version)
+            if err != nil {
+                return err
+            }
+            n, err := res.RowsAffected()
+            if err == nil && n == 0 {
+                return ErrStale // the row moved on since this form was read
+            }
+            return err
+        }
+      roles: { client: [9, 15], context: [18, 20], strategy: [18, 23], conflict: [24, 27], ben: [17, 29] }
+    again:
+      file: http.go
+      source: |
+        // http.go: Ben's save arrives with the version his form was read at
+        func (h *Handler) PutCustomer(w http.ResponseWriter, r *http.Request) {
+            version, err := strconv.ParseInt(strings.Trim(r.Header.Get("If-Match"), `"`), 10, 64)
+            if err != nil {
+                http.Error(w, "send If-Match with the version you read", http.StatusPreconditionRequired)
+                return
+            }
+            var p Profile
+            if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+                http.Error(w, "bad body", http.StatusBadRequest)
+                return
+            }
+            p.ID, p.Version = r.PathValue("id"), version
+            switch err := h.store.Save(r.Context(), p); {
+            case errors.Is(err, ErrStale):
+                http.Error(w, "changed by someone else, reload it", http.StatusPreconditionFailed)
+            case err != nil:
+                http.Error(w, "could not save", http.StatusInternalServerError)
+            default:
+                w.WriteHeader(http.StatusNoContent)
+            }
+        }
+    cost:
+      before: { text: 1 change erased · 0 errors, value: 0.9 }
+      after: { text: 0 erased · 1 save refused, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'With `database/sql` the check is one extra condition and a look at `RowsAffected`. The part people forget is that look. An UPDATE that matches no row is not an error, so without it the late save reports success and stores nothing.'
+      seenIn: '`Result.RowsAffected` in `database/sql`. `resourceVersion` on every Kubernetes object, where a stale update gets a 409 Conflict.'
+
+  python:
+    before:
+      file: profile.py
+      source: |
+        # profile.py: what the edit form reads, and what it sends back minutes later
+        @dataclass
+        class Profile:
+            id: str
+            address: str
+            phone: str
+
+        def load(conn: Connection, customer_id: str) -> Profile:
+            row = conn.execute(
+                "SELECT id, address, phone FROM customers WHERE id = %s", (customer_id,)).fetchone()
+            return Profile(*row)
+
+        def save(conn: Connection, p: Profile) -> None:
+            conn.execute(
+                "UPDATE customers SET address = %s, phone = %s WHERE id = %s",
+                (p.address, p.phone, p.id))
+      roles: { client: [8, 11], ben: [13, 16], context: [1, 16] }
+      change:
+        - { after: 13, add: ["    with conn.transaction():", '        conn.execute("SELECT 1 FROM customers WHERE id = %s FOR UPDATE", (p.id,))'] }
+        - { line: 14, replace: "        conn.execute(" }
+        - { line: 15, replace: '            "UPDATE customers SET address = %s, phone = %s WHERE id = %s",' }
+        - { line: 16, replace: "            (p.address, p.phone, p.id))  # and Ana's address is still erased" }
+    after:
+      file: profile.py
+      source: |
+        # profile.py: the version goes out with the form and comes back with the save
+        @dataclass
+        class Profile:
+            id: str
+            address: str
+            phone: str
+            version: int
+
+        class Stale(Exception):
+            """Someone else saved this customer first."""
+
+        def load(conn: Connection, customer_id: str) -> Profile:
+            row = conn.execute(
+                "SELECT id, address, phone, version FROM customers WHERE id = %s",
+                (customer_id,)).fetchone()
+            return Profile(*row)
+
+        def save(conn: Connection, p: Profile) -> None:
+            cur = conn.execute(
+                "UPDATE customers SET address = %s, phone = %s, version = version + 1 "
+                "WHERE id = %s AND version = %s",
+                (p.address, p.phone, p.id, p.version))
+            if cur.rowcount == 0:
+                raise Stale(p.id)  # the row moved on since this form was read
+      roles: { client: [12, 16], context: [19, 22], strategy: [19, 22], conflict: [23, 24], ben: [18, 24] }
+    again:
+      file: http_api.py
+      source: |
+        # http_api.py: Ben's save arrives with the version his form was read at
+        @app.put("/customers/{customer_id}", status_code=204)
+        def put_customer(
+            customer_id: str,
+            body: ProfileBody,
+            conn: Annotated[Connection, Depends(get_conn)],
+            if_match: Annotated[str | None, Header()] = None,
+        ) -> None:
+            if if_match is None or not if_match.strip('"').isdigit():
+                raise HTTPException(428, "send If-Match with the version you read")
+            version = int(if_match.strip('"'))
+            try:
+                save(conn, Profile(customer_id, body.address, body.phone, version))
+            except Stale:
+                raise HTTPException(412, "changed by someone else, reload it")
+    cost:
+      before: { text: 1 change erased · 0 errors, value: 0.9 }
+      after: { text: 0 erased · 1 save refused, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'SQLAlchemy does this for you once the mapper has a `version_id_col`. It adds the version to the WHERE clause and raises `StaleDataError` when no row matches. That protects the objects of one session. For a form that was open for minutes, you still have to carry the version to the browser and back, and compare it yourself. In Django, `filter(id=..., version=...).update(...)` returns the number of rows it matched.'
+      seenIn: '`version_id_col` in SQLAlchemy. `QuerySet.update` in Django. `cursor.rowcount` in psycopg.'
+
+  typescript:
+    before:
+      file: profile.ts
+      source: |
+        // profile.ts: what the edit form reads, and what it sends back minutes later
+        export interface Profile {
+          id: string;
+          address: string;
+          phone: string;
+        }
+
+        export async function load(db: Pool, id: string): Promise<Profile> {
+          const { rows } = await db.query("SELECT id, address, phone FROM customers WHERE id = $1", [id]);
+          return rows[0];
+        }
+
+        export async function save(db: Pool, p: Profile): Promise<void> {
+          await db.query("UPDATE customers SET address = $2, phone = $3 WHERE id = $1",
+            [p.id, p.address, p.phone]);
+        }
+      roles: { client: [8, 11], ben: [13, 16], context: [1, 16] }
+      change:
+        - { after: 13, add: ["  await inTransaction(db, async (tx) => {", '    await tx.query("SELECT 1 FROM customers WHERE id = $1 FOR UPDATE", [p.id]);'] }
+        - { line: 14, replace: '    await tx.query("UPDATE customers SET address = $2, phone = $3 WHERE id = $1",' }
+        - { line: 15, replace: "      [p.id, p.address, p.phone]);" }
+        - { after: 15, add: ["  }); // and Ana's address is still erased"] }
+    after:
+      file: profile.ts
+      source: |
+        // profile.ts: the version goes out with the form and comes back with the save
+        export interface Profile {
+          id: string;
+          address: string;
+          phone: string;
+          version: number;
+        }
+
+        export class Stale extends Error {}
+
+        export async function load(db: Pool, id: string): Promise<Profile> {
+          const { rows } = await db.query(
+            "SELECT id, address, phone, version FROM customers WHERE id = $1", [id]);
+          return rows[0];
+        }
+
+        export async function save(db: Pool, p: Profile): Promise<void> {
+          const res = await db.query(
+            `UPDATE customers SET address = $2, phone = $3, version = version + 1
+             WHERE id = $1 AND version = $4`,
+            [p.id, p.address, p.phone, p.version],
+          );
+          if (res.rowCount === 0) throw new Stale(p.id); // the row moved on since this form was read
+        }
+      roles: { client: [11, 15], context: [18, 22], strategy: [18, 22], conflict: [23, 23], ben: [17, 24] }
+    again:
+      file: http.ts
+      source: |
+        // http.ts: Ben's save arrives with the version his form was read at
+        export async function putCustomer(db: Pool, id: string, req: Request): Promise<Response> {
+          const match = /^"(\d+)"$/.exec(req.headers.get("If-Match") ?? "");
+          if (!match) return new Response("send If-Match with the version you read", { status: 428 });
+          const { address, phone } = ProfileBody.parse(await req.json());
+          try {
+            await save(db, { id, address, phone, version: Number(match[1]) });
+            return new Response(null, { status: 204 });
+          } catch (err) {
+            if (err instanceof Stale) return new Response("changed by someone else, reload it", { status: 412 });
+            throw err;
+          }
+        }
+    cost:
+      before: { text: 1 change erased · 0 errors, value: 0.9 }
+      after: { text: 0 erased · 1 save refused, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'A single-page app makes the gap longer, because a tab can stay open all day with data from this morning. Keep the version next to the form state, and send it with the save. In Prisma, `updateMany` with the version in `where` returns a `count` to check. In TypeORM, `@VersionColumn` raises the number, and you ask for the comparison with an optimistic lock option when you read.'
+      seenIn: '`updateMany` in Prisma. `@VersionColumn` in TypeORM. `If-Match` in `fetch` calls to storage APIs.'
+
+  rust:
+    before:
+      file: profile.rs
+      source: |
+        // profile.rs: what the edit form reads, and what it sends back minutes later
+        #[derive(sqlx::FromRow)]
+        pub struct Profile {
+            pub id: String,
+            pub address: String,
+            pub phone: String,
+        }
+
+        pub async fn load(db: &PgPool, id: &str) -> sqlx::Result<Profile> {
+            sqlx::query_as("SELECT id, address, phone FROM customers WHERE id = $1")
+                .bind(id).fetch_one(db).await
+        }
+
+        pub async fn save(db: &PgPool, p: &Profile) -> sqlx::Result<()> {
+            sqlx::query("UPDATE customers SET address = $2, phone = $3 WHERE id = $1")
+                .bind(&p.id).bind(&p.address).bind(&p.phone).execute(db).await?;
+            Ok(())
+        }
+      roles: { client: [9, 12], ben: [14, 18], context: [1, 18] }
+      change:
+        - { after: 14, add: ["    let mut tx = db.begin().await?;", '    sqlx::query("SELECT 1 FROM customers WHERE id = $1 FOR UPDATE")', "        .bind(&p.id).execute(&mut *tx).await?;"] }
+        - { line: 16, replace: "        .bind(&p.id).bind(&p.address).bind(&p.phone).execute(&mut *tx).await?;" }
+        - { line: 17, replace: "    tx.commit().await // and Ana's address is still erased" }
+    after:
+      file: profile.rs
+      source: |
+        // profile.rs: the version goes out with the form and comes back with the save
+        #[derive(sqlx::FromRow)]
+        pub struct Profile {
+            pub id: String,
+            pub address: String,
+            pub phone: String,
+            pub version: i64,
+        }
+
+        pub enum SaveError {
+            Stale, // someone else saved this customer first
+            Db(sqlx::Error),
+        }
+
+        pub async fn load(db: &PgPool, id: &str) -> sqlx::Result<Profile> {
+            sqlx::query_as("SELECT id, address, phone, version FROM customers WHERE id = $1")
+                .bind(id).fetch_one(db).await
+        }
+
+        pub async fn save(db: &PgPool, p: &Profile) -> Result<(), SaveError> {
+            let done = sqlx::query(
+                "UPDATE customers SET address = $2, phone = $3, version = version + 1
+                 WHERE id = $1 AND version = $4",
+            )
+            .bind(&p.id).bind(&p.address).bind(&p.phone).bind(p.version)
+            .execute(db).await.map_err(SaveError::Db)?;
+            if done.rows_affected() == 0 {
+                return Err(SaveError::Stale); // the row moved on since this form was read
+            }
+            Ok(())
+        }
+      roles: { client: [15, 18], context: [21, 26], strategy: [21, 26], conflict: [27, 29], ben: [20, 31] }
+    again:
+      file: http.rs
+      source: |
+        // http.rs: Ben's save arrives with the version his form was read at
+        async fn put_customer(
+            State(db): State<PgPool>,
+            Path(id): Path<String>,
+            headers: HeaderMap,
+            Json(body): Json<ProfileBody>,
+        ) -> StatusCode {
+            let version = headers.get("if-match")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim_matches('"').parse::<i64>().ok());
+            let Some(version) = version else {
+                return StatusCode::PRECONDITION_REQUIRED;
+            };
+            let profile = Profile { id, address: body.address, phone: body.phone, version };
+            match save(&db, &profile).await {
+                Ok(()) => StatusCode::NO_CONTENT,
+                Err(SaveError::Stale) => StatusCode::PRECONDITION_FAILED,
+                Err(SaveError::Db(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
+    cost:
+      before: { text: 1 change erased · 0 errors, value: 0.9 }
+      after: { text: 0 erased · 1 save refused, value: 0.25 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'The borrow checker stops two parts of one program from changing a value at once. It has no say over two browsers and a row. Returning an enum with a `Stale` variant helps, because a caller who matches on it cannot overlook the case.'
+      seenIn: '`rows_affected` in SQLx. The row count that Diesel''s `execute` returns. `HeaderMap` in axum for `If-Match`.'
+
+walk:
+  - text: Ana and Ben both open the customer. Each form holds the fields and the version it read, which is 7.
+    nodes: [client, ben]
+    edges: []
+    role: client
+  - text: Ana saves first. The UPDATE asks for the row at version 7 and finds it.
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: strategy
+  - text: The same statement writes her fields and raises the version to 8. The check and the write cannot be separated.
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: context
+  - text: Ben saves. His UPDATE also asks for version 7. No row has it any more, so nothing is written.
+    nodes: [ben, strategy]
+    edges: [ben>strategy]
+    role: ben
+  - text: Zero rows changed, and the code turns that into a conflict. Ben sees the current customer, puts his phone number in and saves again.
+    nodes: [conflict, ben]
+    edges: [strategy>conflict, conflict>ben]
+    role: conflict
+
+checks:
+  overview:
+    question: Two people have the same form open. Both save, a few minutes apart, and nothing checks for conflicts. What happens?
+    options:
+      - text: The second save puts back the old values of every field it did not change, and nobody sees an error.
+        correct: true
+        why: Right. The form sends what it read earlier. The database does exactly what it is told.
+      - text: The database notices the two writers and rejects one.
+        why: It sees two separate updates, minutes apart. Nothing about them conflicts from its point of view.
+      - text: Both changes are kept, because they are in different fields.
+        why: Only if each save sends just the field that changed. This form sends all of them.
+  engineer:
+    question: A contract takes an hour to edit, and two lawyers often open the same one. Which protection fits?
+    options:
+      - text: A lock taken when the contract is opened, with an expiry and a way to take it over.
+        correct: true
+        why: Right. Losing an hour at the end is worse than being told at the start that someone else is working on it.
+      - text: A version number, because it never makes anyone wait.
+        why: It never makes anyone wait, and it refuses the save after an hour of work. Conflicts are frequent here and expensive to repair.
+      - text: The highest isolation level the database has.
+        why: Isolation works inside a transaction. The hour of editing happens outside of any.
+  deep:
+    question: An edit lock expires after 15 minutes. Ana holds it, goes to lunch, comes back and saves. What must the save check?
+    options:
+      - text: That she still holds the lock, or that the version has not moved, in the same statement that writes.
+        correct: true
+        why: Right. Someone may have taken the expired lock and saved. Having held the lock once proves nothing about now.
+      - text: Nothing. She took the lock, so she may write.
+        why: An expired lock can be taken by someone else, and then two people both believe they have it.
+      - text: That her computer's clock says less than 15 minutes have passed.
+        why: Clocks differ, and time also passes between the check and the write. The database that stores the lock has to decide.
+
+reference:
+  roles:
+    - role: Business transaction
+      example: Edit a customer
+      job: What a person sees as one action. Covers several requests, with minutes between them.
+    - role: Version
+      example: customers.version
+      job: Goes out with the data, comes back with the save, and rises with every write.
+    - role: Conflict
+      example: 412, zero rows
+      job: Tells the person what changed and lets them put their edit on top of it.
+    - role: Edit lock
+      example: a row in edit_locks
+      job: Says who is editing and until when. Taken on open, given back on save or close.
+  useWhen:
+    - "Version number: any record that people edit in a form. It costs a column and a condition, so make it the default."
+    - "Lock: edits that take long, collide often, and cannot be merged by looking at them."
+    - "Both: a lock to warn early, and the version to be sure."
+  avoidWhen:
+    - The change is a sum or a counter. Let the database do it in one statement, as in SET stock = stock - 1.
+    - The data is only ever added, such as comments or log entries. Then there is nothing to overwrite.
+    - A program is the writer and can redo its work in milliseconds. A short transaction with a retry is simpler.
+  tradeoffs:
+    - A version number lets people finish work that will be refused.
+    - A lock turns people away who would not have collided at all.
+    - Every lock needs an expiry, a way to break it and a screen that shows who holds it.
+    - A refused save is only useful with a page that shows both versions. Without one, people copy their text to a notepad and overwrite.
+  lookalikes:
+    - name: Isolation level
+      how: Protects the reads and writes inside one transaction. Here the read and the write are in two.
+    - name: SELECT … FOR UPDATE
+      how: A lock that lasts until the transaction ends. An edit lock lasts across requests and is a row of its own.
+    - name: Lease in a distributed system
+      how: The same idea between machines, held for seconds and renewed by a program.
+---
+
+## [concept] An edit is longer than a transaction
+
+**A person reads a record, works on it for minutes and saves it. No transaction is open in between, so another save can slip in and the later one erases it. A version number catches that when saving. A lock prevents it when opening.**
+
+What a person calls one edit is a <Term id="business-transaction">business transaction</Term>. For the database it is two short transactions with a long gap, one that read the row and one that wrote it. Each is correct, and nothing connects them.
+
+A <Term id="optimistic-offline-lock">version number</Term> lets everyone work and refuses a save that is based on an old copy. A <Term id="pessimistic-offline-lock">lock</Term> lets only one person start. The first wastes work when people collide. The second wastes time when they would not have.
+
+<Depth level={2}>
+Two questions decide between them. How often do two people edit the same record at the same time? How much does it hurt to do the edit again? If it is rare or cheap, use a version number. If it is frequent and expensive, use a lock. Most records in most systems are in the first group.
+</Depth>
+
+<Depth level={3}>
+"Offline" is Martin Fowler's word for work that happens outside a database transaction. The network may be fine. The name separates these locks from [the locks a database takes](/databases/locking-and-deadlocks/), which end when the transaction does. Keeping one transaction open while someone types is possible and a bad idea. It occupies a connection and holds the row lock for as long as a person needs to finish a coffee.
+</Depth>
+
+## [problem] A form that reads and writes the whole row
+
+The support tool has a page for editing a customer. It loads the address and the phone number, and the save writes both. This is how nearly every form works, and with one person at a time it is correct.
+
+<Depth level={2}>
+Look at what the save sends. It includes the fields nobody touched, with the values they had when the page was opened. The form states them as facts, and they are a few minutes old.
+</Depth>
+
+<Depth level={3}>
+Sending only the changed fields makes this much rarer. Ana's address and Ben's phone number then no longer touch. It does not help when both change the same field, or when one rule covers two fields, such as a country and a postcode that must fit together.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** an address that Support corrected this morning is wrong again, and nobody changed it back. Saves must stop erasing each other.
+
+Ana and Ben had the same customer open. She corrected the address. He added a phone number a moment later, and his form put the old address back. This is a <Term id="lost-update-across-services">lost update</Term>. The log shows two successful saves.
+
+The marked lines are the first fix people try, which is a transaction with a row lock around the UPDATE. It changes nothing. Ben's save waits for Ana's to finish, politely, and then erases it.
+
+<Depth level={2}>
+The lock in that fix covers a few milliseconds. The stale copy was read minutes earlier, in a different request. Any fix has to connect the save to that earlier read, and so the form must bring something back that says what it had read.
+</Depth>
+
+<Depth level={3}>
+A stricter [isolation level](/databases/isolation-levels-and-anomalies/) fails for the same reason. Serializable would catch a conflict if the read and the write were in one transaction. Here the transaction that saves has read nothing, so the database has nothing to compare.
+</Depth>
+
+## [morph] The version comes back with the save
+
+Drag the slider. Each row gets a version. The form carries the version it read, and the save writes only if the row still has it. Ana's save finds version 7 and makes it 8. Ben's save looks for 7 and finds nothing.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The <Term id="optimistic-version-check">version check</Term> and the write must be one statement. If the code first reads the version, compares it and then updates, two saves can both pass the comparison. With the condition inside the UPDATE, the database checks it under the row lock.
+
+What the person sees matters as much. "Save failed" with an empty form costs them their work. Keep what they typed, show what changed underneath, and let them decide.
+</Depth>
+
+<Depth level={3}>
+A column such as `updated_at` can serve as the version, with a weakness. Two saves within the clock's resolution get the same value. A counter has no such problem. Every writer has to raise it, including the nightly script, so a database trigger is sometimes the safer place.
+
+Records with parts need a decision. An invoice and its lines are one thing to the person editing it. Put the version on the invoice and raise it when any line changes. This is a <Term id="coarse-grained-lock">coarse-grained lock</Term>. It also reports a conflict when two people change two different lines.
+</Depth>
+
+## [walk] Follow two saves
+
+Both forms were read at version 7. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`Save` returns `ErrStale` for a deleted customer too, since no row matches in either case. If the difference matters to the person, run a SELECT by id after the miss.</Lang>
+<Lang only="python">`rowcount` is 0 for a deleted customer too, since no row matches in either case. If the difference matters to the person, run a SELECT by id after the miss.</Lang>
+<Lang only="typescript">`rowCount` is 0 for a deleted customer too, since no row matches in either case. `rows` is empty after every UPDATE without RETURNING, so check `rowCount` and never `rows.length`. node-postgres also returns a `bigint` column as a string, so make the version column an `integer` here.</Lang>
+<Lang only="rust">`rows_affected` is 0 for a deleted customer too, since no row matches in either case. `Profile` needs an `i64` for a `bigint` column. With an `integer` column it has to be `i32`, or decoding fails.</Lang>
+</Depth>
+
+## [again] The same request, the second time
+
+The same two people save the same customer. The version travels as an HTTP header now. `GET` returns it as an <Term id="http-etag">ETag</Term>, and the save sends it back in `If-Match`. Ben gets 412 Precondition Failed, and his page can show him the new address next to his phone number.
+
+<Depth level={2}>
+Never answer a conflict by loading the new version and sending the same form again. That is the old bug with an extra step. A program may retry only if it computes its change again from the fresh data. For a person, that means looking.
+</Depth>
+
+<Depth level={3}>
+RFC 9110 defines `If-Match` for this purpose, and names the lost update problem as the reason. A client that sends no `If-Match` would skip the check, and RFC 6585 has a status for that, 428 Precondition Required. Without it, one old script that forgets the header can still erase everyone's work.
+</Depth>
+
+## [play] Be both of them
+
+Open the same customer as Ana and as Ben, type, wait and save in any order. Your steps are replayed under all three designs, so the table shows what each would have done with the day you just made.
+
+## [lens] How each language does it
+
+The check is SQL and looks the same everywhere. The difference is whether your library does it for you, and whether it covers a form that was open for ten minutes or only an object that was in memory for ten milliseconds.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="software-architecture-offline-concurrency" />
+
+### A lock that gives itself back
+
+An edit lock is a row with a holder and an expiry. One statement takes it if it is free, renews it if it is yours, and takes it over if it ran out. No row comes back if someone else has it.
+
+```sql
+INSERT INTO edit_locks (customer_id, holder, expires_at)
+VALUES ($1, $2, now() + interval '15 minutes')
+ON CONFLICT (customer_id) DO UPDATE
+SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
+WHERE edit_locks.holder = EXCLUDED.holder OR edit_locks.expires_at < now()
+RETURNING holder;
+```
+
+The page renews it every few minutes while it is open and deletes it on save or close. Browsers crash and people go home, so the expiry is what gives most forgotten locks back. After an expiry two people can both think they hold the lock. Keep the version check as well, and the second save is refused. Between machines the same job is done by a <Term id="fencing-token">fencing token</Term>, explained in [leader election](/distributed-systems/leader-election-and-fencing/).
