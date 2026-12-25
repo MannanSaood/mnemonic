@@ -1,0 +1,603 @@
+---
+title: "Safe retries for writes"
+track: api-design
+group: Writing safely
+order: 7
+summary: "The client names the attempt; the server remembers the answer."
+intent: "Offer a write that clients may send again at any moment, and that still happens once."
+changeRequest: "Some invoices were paid twice, although the payment call checks an idempotency key."
+languages: [go, python, typescript, rust]
+glossary: [idempotency-key, request-fingerprint, in-flight-duplicate, idempotent-retry]
+
+prerequisites: [api-design/method-semantics, distributed-systems/reliable-links-and-idempotency, databases/isolation-levels-and-anomalies]
+skills: [api-design, resilience]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-idempotency-keys
+  scenarios:
+    - try: "Keep \"check, then save\" and move the retry to 150 ms."
+      notice: "Both requests look for the key before either has saved it. The invoice is paid twice, and each request did its check."
+    - try: "Move the retry to 700 ms and let the server crash at 320 ms."
+      notice: "The payment is stored and the key is not. Even a late retry pays again."
+    - try: "Switch to \"one transaction\" and try to break it with both sliders."
+      notice: "There is no moment left. A retry waits, gets the stored answer, or finds that nothing had happened."
+    - try: "Choose a new key for each try."
+      notice: "The server cannot help any more. The two requests look like two payments, because the client says that they are."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: client, sub: "same key, twice" }
+      after:  { x: 12, y: 36, w: 118, h: 56, title: client, sub: "same key, twice" }
+    - id: api
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: payments api, sub: "look, pay, save key" }
+      after:  { x: 204, y: 36, w: 142, h: 56, title: payments api, sub: one transaction }
+    - id: claim
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 180, w: 142, h: 56, title: "" }
+      after:  { x: 204, y: 180, w: 142, h: 56, title: key, sub: claimed first }
+    - id: first
+      kind: concrete
+      before: { x: 436, y: 50, w: 112, h: 56, title: payment 1, sub: first request }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: payment, sub: with its answer }
+    - id: second
+      kind: concrete
+      before: { x: 436, y: 160, w: 112, h: 56, title: payment 2, sub: the retry }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: retry, sub: same answer }
+  edges:
+    - { from: client, to: api, label: pay }
+    - { from: api, to: claim, label: claims }
+    - { from: claim, to: first }
+    - { from: claim, to: second }
+
+code:
+  go:
+    before:
+      file: pay.go
+      source: |
+        // pay.go: POST /v1/payments with an Idempotency-Key header
+        func (a *API) pay(ctx context.Context, key string, in PayInput) (Payment, error) {
+            var saved Payment
+            err := a.db.GetContext(ctx, &saved,
+                `SELECT p.* FROM payments p JOIN idempotency_keys k
+                 ON k.payment_id = p.id WHERE k.key = $1`, key)
+            if err == nil {
+                return saved, nil
+            }
+            p, err := a.insertPayment(ctx, a.db, in)
+            if err != nil {
+                return Payment{}, err
+            }
+            _, err = a.db.ExecContext(ctx,
+                `INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)`, key, p.ID)
+            return p, err
+        }
+      roles: { client: [2, 2], api: [2, 15], second: [6, 6], first: [10, 10] }
+      change:
+        - { line: 6, replace: '         ON k.payment_id = p.id WHERE k.key = $1`, key) // the first request is still busy: not found' }
+        - { line: 10, replace: '    p, err := a.insertPayment(ctx, a.db, in) // so both pay' }
+        - { line: 15, replace: '        `INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)`, key, p.ID) // or a crash comes first' }
+    after:
+      file: pay.go
+      source: |
+        // pay.go: the key, the payment and the answer are one transaction
+        func (a *API) pay(ctx context.Context, caller, key string, in PayInput) (Payment, error) {
+            hash := fingerprint(in) // SHA-256 of the fields that matter
+            tx, err := a.db.BeginTxx(ctx, nil)
+            if err != nil {
+                return Payment{}, err
+            }
+            defer tx.Rollback() // a crash or an error undoes the key as well
+
+            // A twin that is still running holds this row. We wait here until it ends.
+            res, err := tx.ExecContext(ctx, `INSERT INTO idempotency_keys (caller, key, hash)
+                VALUES ($1, $2, $3) ON CONFLICT (caller, key) DO NOTHING`, caller, key, hash)
+            if err != nil {
+                return Payment{}, err
+            }
+            if n, _ := res.RowsAffected(); n == 0 {
+                return a.replay(ctx, tx, caller, key, hash)
+            }
+
+            p, err := a.insertPayment(ctx, tx, in)
+            if err != nil {
+                return Payment{}, err
+            }
+            if _, err = tx.ExecContext(ctx, `UPDATE idempotency_keys SET payment_id = $3
+                WHERE caller = $1 AND key = $2`, caller, key, p.ID); err != nil {
+                return Payment{}, err
+            }
+            return p, tx.Commit()
+        }
+
+        func (a *API) replay(ctx context.Context, tx *sqlx.Tx, caller, key string, hash []byte) (p Payment, err error) {
+            var oldHash []byte
+            var paymentID string
+            if err = tx.QueryRowContext(ctx, `SELECT hash, payment_id
+                FROM idempotency_keys WHERE caller = $1 AND key = $2`, caller, key).Scan(&oldHash, &paymentID); err != nil {
+                return p, err
+            }
+            if !bytes.Equal(oldHash, hash) {
+                return p, ErrKeyReused // 422: same key, another request
+            }
+            return a.getPayment(ctx, tx, paymentID)
+        }
+      roles: { client: [2, 3], api: [2, 8], together: [4, 28], claim: [10, 12], second: [16, 31], replay: [16, 41], first: [20, 28], mismatch: [38, 40] }
+    again:
+      file: pay.go
+      source: |
+        // pay_test.go: twenty copies of one request at the same moment
+        func TestTwinsPayOnce(t *testing.T) {
+            api := newTestAPI(t)
+            var wg sync.WaitGroup
+            for range 20 {
+                wg.Go(func() {
+                    if _, err := api.pay(t.Context(), "acme", "key-1", invoice42); err != nil {
+                        t.Error(err)
+                    }
+                })
+            }
+            wg.Wait()
+            if n := api.countPayments("inv_42"); n != 1 {
+                t.Fatalf("%d payments for one key", n)
+            }
+        }
+    cost:
+      before: { text: "a retry can pay again", value: 0.92 }
+      after: { text: "one payment at any moment", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: 'The client can retry for you'
+      note: '`http.Transport` treats a request with an `Idempotency-Key` header as safe to repeat, and may send it again after a broken connection. Set the header once, outside your own retry loop. A key made inside the loop is the most common mistake with this pattern.'
+      seenIn: '`http.Transport`. `database/sql` transactions with a deferred `Rollback`. `uuid.NewString()` for the key.'
+
+  python:
+    before:
+      file: pay.py
+      source: |
+        # pay.py: POST /v1/payments with an Idempotency-Key header
+        def pay(key: str, data: PayInput) -> Payment:
+            saved = db.query_one(
+                "SELECT p.* FROM payments p JOIN idempotency_keys k "
+                "ON k.payment_id = p.id WHERE k.key = %s", [key],
+            )
+            if saved:
+                return saved
+            payment = insert_payment(db, data)
+            db.execute(
+                "INSERT INTO idempotency_keys (key, payment_id) VALUES (%s, %s)",
+                [key, payment.id],
+            )
+            return payment
+      roles: { client: [2, 2], api: [2, 12], second: [5, 5], first: [9, 9] }
+      change:
+        - { line: 5, replace: '        "ON k.payment_id = p.id WHERE k.key = %s", [key],  # the first is still busy: None' }
+        - { line: 9, replace: '    payment = insert_payment(db, data)  # so both pay' }
+        - { line: 11, replace: '        "INSERT INTO idempotency_keys (key, payment_id) VALUES (%s, %s)",  # or a crash comes first' }
+    after:
+      file: pay.py
+      source: |
+        # pay.py: the key, the payment and the answer are one transaction
+        def pay(caller: str, key: str, data: PayInput) -> Payment:
+            fingerprint = sha256(data.model_dump_json().encode()).digest()
+            with pool.connection() as conn:  # commits at the end, or undoes the key as well
+                # A twin that is still running holds this row. We wait here until it ends.
+                claimed = conn.execute(
+                    """INSERT INTO idempotency_keys (caller, key, hash) VALUES (%s, %s, %s)
+                       ON CONFLICT (caller, key) DO NOTHING""",
+                    [caller, key, fingerprint],
+                ).rowcount
+                if not claimed:
+                    return replay(conn, caller, key, fingerprint)
+                payment = insert_payment(conn, data)
+                conn.execute(
+                    "UPDATE idempotency_keys SET payment_id = %s WHERE caller = %s AND key = %s",
+                    [payment.id, caller, key],
+                )
+                return payment
+
+
+        def replay(conn: Connection, caller: str, key: str, fingerprint: bytes) -> Payment:
+            old_hash, payment_id = conn.execute(
+                "SELECT hash, payment_id FROM idempotency_keys WHERE caller = %s AND key = %s",
+                [caller, key],
+            ).fetchone()
+            if old_hash != fingerprint:
+                raise KeyReused(key)  # 422: same key, another request
+            return get_payment(conn, payment_id)
+      roles: { client: [2, 3], api: [2, 4], together: [4, 18], claim: [5, 10], second: [11, 21], replay: [11, 28], first: [13, 18], mismatch: [26, 27] }
+    again:
+      file: pay.py
+      source: |
+        # test_pay.py: twenty copies of one request at the same moment
+        def test_twins_pay_once():
+            with ThreadPoolExecutor(20) as executor:
+                futures = [executor.submit(pay, "acme", "key-1", INVOICE_42) for _ in range(20)]
+                payments = [f.result() for f in futures]
+
+            assert len({p.id for p in payments}) == 1
+            assert count_payments("inv_42") == 1
+    cost:
+      before: { text: "a retry can pay again", value: 0.92 }
+      after: { text: "one payment at any moment", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: 'Where you make the key matters'
+      note: 'Create the key before the retry decorator runs, and pass it in. With `tenacity`, everything inside the decorated function runs again on each try, so a `uuid4()` in there makes a new payment each time.'
+      seenIn: '`uuid.uuid4()`. Transactions in psycopg, which roll back when the block raises. `tenacity.retry`.'
+
+  typescript:
+    before:
+      file: pay.ts
+      source: |
+        // pay.ts: POST /v1/payments with an Idempotency-Key header
+        export async function pay(key: string, input: PayInput): Promise<Payment> {
+          const saved = await db.query<Payment>(
+            `SELECT p.* FROM payments p JOIN idempotency_keys k
+             ON k.payment_id = p.id WHERE k.key = $1`, [key]);
+          if (saved.rows[0]) return saved.rows[0];
+
+          const payment = await insertPayment(db, input);
+          await db.query(
+            "INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)",
+            [key, payment.id]);
+          return payment;
+        }
+      roles: { client: [2, 2], api: [2, 11], second: [5, 5], first: [8, 8] }
+      change:
+        - { line: 5, replace: '     ON k.payment_id = p.id WHERE k.key = $1`, [key]); // the first is still busy: no rows' }
+        - { line: 8, replace: '  const payment = await insertPayment(db, input); // so both pay' }
+        - { line: 10, replace: '    "INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)", // or a crash comes first' }
+    after:
+      file: pay.ts
+      source: |
+        // pay.ts: the key, the payment and the answer are one transaction
+        export async function pay(caller: string, key: string, input: PayInput): Promise<Payment> {
+          const hash = createHash("sha256").update(JSON.stringify(input)).digest();
+          // inTransaction: BEGIN, then COMMIT, or ROLLBACK if we throw. That undoes the key as well.
+          return inTransaction(pool, async (tx) => {
+            // A twin that is still running holds this row. We wait here until it ends.
+            const { rowCount } = await tx.query(
+              `INSERT INTO idempotency_keys (caller, key, hash) VALUES ($1, $2, $3)
+               ON CONFLICT (caller, key) DO NOTHING`, [caller, key, hash]);
+            if (rowCount === 0) return replay(tx, caller, key, hash);
+
+            const payment = await insertPayment(tx, input);
+            await tx.query(
+              "UPDATE idempotency_keys SET payment_id = $3 WHERE caller = $1 AND key = $2",
+              [caller, key, payment.id]);
+            return payment;
+          });
+        }
+
+        async function replay(tx: PoolClient, caller: string, key: string, hash: Buffer): Promise<Payment> {
+          const { rows: [old] } = await tx.query(
+            "SELECT hash, payment_id FROM idempotency_keys WHERE caller = $1 AND key = $2", [caller, key]);
+          if (!hash.equals(old.hash)) throw new KeyReused(key); // 422: same key, another request
+          return getPayment(tx, old.payment_id);
+        }
+      roles: { client: [2, 3], api: [2, 5], together: [4, 16], claim: [6, 9], second: [10, 20], replay: [10, 24], first: [12, 16], mismatch: [23, 23] }
+    again:
+      file: pay.ts
+      source: |
+        // pay.test.ts: twenty copies of one request at the same moment
+        test("twins pay once", async () => {
+          const twins = Array.from({ length: 20 }, () => pay("acme", "key-1", invoice42));
+          const payments = await Promise.all(twins);
+
+          assert.equal(new Set(payments.map((p) => p.id)).size, 1);
+          assert.equal(await countPayments("inv_42"), 1);
+        });
+    cost:
+      before: { text: "a retry can pay again", value: 0.92 }
+      after: { text: "one payment at any moment", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: 'One key for one press'
+      note: 'In the browser, make the key when the form opens or the button is pressed, and keep it until you have an answer. A component that makes the key while it renders gets a new one each time. Store it with the form if a reload must not lose it. `crypto.randomUUID()` needs a page served over HTTPS or localhost.'
+      seenIn: '`crypto.randomUUID()`. Retry options in `axios-retry` and `ky`, which leave POST out by default.'
+
+  rust:
+    before:
+      file: pay.rs
+      source: |
+        // pay.rs: POST /v1/payments with an Idempotency-Key header
+        async fn pay(db: &PgPool, key: &str, input: PayInput) -> Result<Payment, AppError> {
+            let saved: Option<Payment> = sqlx::query_as(
+                "SELECT p.* FROM payments p JOIN idempotency_keys k
+                 ON k.payment_id = p.id WHERE k.key = $1",
+            )
+            .bind(key).fetch_optional(db).await?;
+            if let Some(payment) = saved {
+                return Ok(payment);
+            }
+            let payment = insert_payment(db, input).await?;
+            sqlx::query("INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)")
+                .bind(key).bind(&payment.id).execute(db).await?;
+            Ok(payment)
+        }
+      roles: { client: [2, 2], api: [2, 13], second: [5, 5], first: [11, 11] }
+      change:
+        - { line: 5, replace: '         ON k.payment_id = p.id WHERE k.key = $1", // the first is still busy: None' }
+        - { line: 11, replace: '    let payment = insert_payment(db, input).await?; // so both pay' }
+        - { line: 12, replace: '    sqlx::query("INSERT INTO idempotency_keys (key, payment_id) VALUES ($1, $2)") // or a crash comes first' }
+    after:
+      file: pay.rs
+      source: |
+        // pay.rs: the key, the payment and the answer are one transaction
+        async fn pay(db: &PgPool, caller: &str, key: &str, input: PayInput) -> Result<Payment, AppError> {
+            let hash = input.fingerprint(); // SHA-256 of the fields that matter
+            let mut tx = db.begin().await?; // dropped without commit: the key is undone as well
+
+            // A twin that is still running holds this row. We wait here until it ends.
+            let claimed = sqlx::query(
+                "INSERT INTO idempotency_keys (caller, key, hash) VALUES ($1, $2, $3)
+                 ON CONFLICT (caller, key) DO NOTHING",
+            )
+            .bind(caller).bind(key).bind(&hash)
+            .execute(&mut *tx).await?
+            .rows_affected();
+            if claimed == 0 {
+                return replay(&mut tx, caller, key, &hash).await;
+            }
+
+            let payment = insert_payment(&mut tx, input).await?;
+            sqlx::query("UPDATE idempotency_keys SET payment_id = $3 WHERE caller = $1 AND key = $2")
+                .bind(caller).bind(key).bind(&payment.id)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(payment)
+        }
+
+        async fn replay(tx: &mut PgConnection, caller: &str, key: &str, hash: &[u8]) -> Result<Payment, AppError> {
+            let (old, payment_id): (Vec<u8>, String) = sqlx::query_as(
+                "SELECT hash, payment_id FROM idempotency_keys WHERE caller = $1 AND key = $2",
+            )
+            .bind(caller).bind(key).fetch_one(&mut *tx).await?;
+            if old != hash {
+                return Err(AppError::KeyReused); // 422: same key, another request
+            }
+            get_payment(tx, &payment_id).await
+        }
+      roles: { client: [2, 3], api: [2, 4], together: [4, 23], claim: [6, 13], second: [14, 26], replay: [14, 34], first: [18, 23], mismatch: [31, 33] }
+    again:
+      file: pay.rs
+      source: |
+        // pay_test.rs: twenty copies of one request at the same moment
+        #[tokio::test]
+        async fn twins_pay_once() {
+            let db = test_db().await;
+            let twins = (0..20).map(|_| pay(&db, "acme", "key-1", invoice_42()));
+
+            let payments = futures::future::try_join_all(twins).await.unwrap();
+
+            assert!(payments.iter().all(|p| p.id == payments[0].id));
+            assert_eq!(count_payments(&db, "inv_42").await, 1);
+        }
+    cost:
+      before: { text: "a retry can pay again", value: 0.92 }
+      after: { text: "one payment at any moment", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: 'A dropped transaction rolls back'
+      note: 'An sqlx transaction that is dropped without `commit()` is rolled back, so every early return with `?` also gives back the key. Keep the key in the value that describes the payment, so that a retry layer cannot make a new one.'
+      seenIn: '`sqlx::Transaction`. `uuid::Uuid::new_v4()`. `tower::retry::Policy`, which must be told that a POST with a key may be repeated.'
+
+walk:
+  - text: The client makes one key for one wish, before the first try. Each retry carries the same key and the same body.
+    nodes: [client, api]
+    edges: [client>api]
+    role: client
+  - text: The server first writes the key. The table allows each key once for each caller. If a twin is still busy with it, the database makes this request wait.
+    nodes: [api, claim]
+    edges: [api>claim]
+    role: claim
+  - text: The payment and its id are written in the same transaction as the key. Either all of it is there after a crash, or none of it.
+    nodes: [claim, first]
+    edges: [claim>first]
+    role: together
+  - text: A retry finds the key taken. It pays nothing, looks up the first answer and returns it.
+    nodes: [claim, second]
+    edges: [claim>second]
+    role: replay
+  - text: If the same key comes with another body, something is wrong in the client. The server says so. A silent old answer would hide it.
+    nodes: [second]
+    edges: []
+    role: mismatch
+
+checks:
+  overview:
+    question: "Who has to create the idempotency key, and when?"
+    options:
+      - text: The client, once for each wish, before the first try.
+        correct: true
+        why: Right. Only the client knows that the second request means the same payment as the first.
+      - text: The client, a fresh one for each request it sends.
+        why: Then a retry looks like a new payment, and the server has no way to tell.
+      - text: The server, when it receives the request.
+        why: The client may never hear about it. The reply that carries it can be the one that gets lost.
+  engineer:
+    question: "A handler looks for the key, pays, and then saves the key. All three steps work. How can an invoice still be paid twice?"
+    options:
+      - text: A retry can arrive before the key is saved. It finds nothing and pays as well.
+        correct: true
+        why: Right. The gap is as long as the payment takes, and slow payments are exactly the ones that clients retry.
+      - text: The database may lose the key.
+        why: A committed row stays. The trouble is the time before it is committed.
+      - text: Two clients may use the same key by chance.
+        why: With random keys of 122 bits that does not happen in practice. Two copies of the same request happen every day.
+  deep:
+    question: "The payment is made by an outside card provider and cannot be part of your transaction. What is the best design?"
+    options:
+      - text: Commit a row that says "started" first, then call the provider with a key of your own, then store the result. After a crash, ask the provider with the same key.
+        correct: true
+        why: Right. The row survives the crash and says that something is open. The provider's key makes it safe to ask again.
+      - text: Keep the transaction open during the call, so that all of it is atomic.
+        why: A rollback does not take the money back. The connection and the locks are held for as long as the provider takes.
+      - text: Call the provider first and store the key when it answers.
+        why: A crash in between leaves a payment that your side knows nothing about.
+
+reference:
+  roles:
+    - role: Idempotency key
+      example: "Idempotency-Key: \"8e03978e-40d5-...\""
+      job: The client's name for one wish. Random, and the same for every retry.
+    - role: Claim
+      example: "a row with a unique (caller, key)"
+      job: Lets exactly one request do the work. The others wait or are turned away.
+    - role: Fingerprint
+      example: a hash of the body
+      job: Shows that a repeated key really belongs to the same request.
+    - role: Stored answer
+      example: the payment id, or status and body
+      job: What each later copy gets.
+  useWhen:
+    - Every POST that creates something, moves money or sends something.
+    - Require the key for those calls. If it is optional, the clients that need it most will not send it.
+    - Make the key unique for each caller, so that one customer cannot find the answers of another.
+  avoidWhen:
+    - GET, PUT and DELETE do not need it. Repeating them does no harm if you built them as the method says.
+    - Where a natural key exists, use it. A unique index on the invoice id stops a second payment even with a new key.
+  tradeoffs:
+    - Stored answers cost space. Delete them after a time that is longer than any client retries, and document it.
+    - Waiting for the twin gives the client its answer in one call. Answering 409 at once frees the connection sooner.
+    - Storing failures too keeps the rule simple. It also means that a client needs a new key after it has fixed the cause.
+  lookalikes:
+    - name: Unique constraint
+      how: It stops a second row and says "duplicate". A key also returns the first answer, so the client can go on.
+    - name: If-Match
+      how: Guards against writing over somebody else's change. A key guards against repeating your own.
+    - name: Exactly-once delivery
+      how: The request may still arrive five times. It only takes effect once.
+---
+
+## [concept] Safe retries for writes
+
+**A client that gets no answer to a payment cannot know whether it went through. With an idempotency key it does not have to know. It sends the same request again, and the server returns the first answer.**
+
+The client gives the wish a name. The server does the work once for that name and remembers the result.
+
+<Depth level={2}>
+Why requests arrive twice, and why a key helps, is covered in [reliable links and idempotency](/distributed-systems/reliable-links-and-idempotency/). This lesson is about the parts that decide whether it works in an API. What happens to a retry that arrives while the first request is still running? Where exactly is the key stored? And what do you answer in each case?
+</Depth>
+
+<Depth level={3}>
+The header `Idempotency-Key` is described in an Internet-Draft of the IETF. In December 2026 it is still a draft, at version 09, although many payment APIs have used the name for years. The draft proposes 400 for a missing key where one is required, 409 while the first request is still running, and 422 for a key that comes back with another body.
+</Depth>
+
+## [problem] Look, pay, save the key
+
+The payments API accepts a key. The handler looks it up. If it is known, the old payment is returned. If not, the invoice is paid and the key is saved.
+
+It passes its test. The test sends a request, waits for the answer, and sends the same one again.
+
+<Depth level={2}>
+The test is too polite. A real client does not wait for the first answer. It sends the second request because the first one has not answered. So the interesting case is two copies at the same time, and it is the one nobody tried.
+</Depth>
+
+<Depth level={3}>
+This is a [race between check and act](/databases/isolation-levels-and-anomalies/). At the usual isolation level, a query sees only what is committed. The key of a request that is still running is not, so the second request reads "not there", and that is true.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** some invoices were paid twice, although the payment call checks an idempotency key.
+
+The log shows two requests with the same key, 150 ms apart. The payment took 300 ms that day. The second request looked for the key before the first had saved it. This is an <Term id="in-flight-duplicate">in-flight duplicate</Term>.
+
+A second case is rarer. A server was restarted between the payment and the saving of the key. The retry came a minute later and paid again.
+
+<Depth level={2}>
+Both gaps grow when the system is slow, and that is when clients retry. So the design fails under load and works on quiet days. A shorter timeout on the client makes it worse.
+</Depth>
+
+<Depth level={3}>
+A cache with a short lock seems to help, for example a key in a separate store that expires. It closes the first gap most of the time. It leaves the second one open, because the lock and the payment live in two places and a crash can separate them.
+</Depth>
+
+## [morph] Claim the key first, in the same transaction
+
+Drag the slider. The order is turned around. The key is written first, and the payment and the answer join it in one transaction. A unique constraint decides who goes first.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+A second copy tries to write the same key. In PostgreSQL, `ON CONFLICT DO NOTHING` waits until the first transaction ends. If it committed, the insert does nothing and the stored answer is returned. If it was rolled back, the second copy gets the key and does the work.
+
+The <Term id="request-fingerprint">fingerprint</Term> catches a client that uses one key for two different payments. Returning the old answer would tell it that the second payment went through.
+</Depth>
+
+<Depth level={3}>
+Waiting holds a connection. Under many retries, set `lock_timeout` for this transaction and answer 409 when it runs out, with a `Retry-After`. Rows for keys should be deleted after some time. The time must be longer than the longest retry, including a phone that was in a tunnel or a job that runs again tomorrow.
+
+What to store is a choice. The payment id is small, and the reply is built from today's data. Status and body give the identical reply, also for failures.
+</Depth>
+
+## [walk] Follow two copies of one request
+
+One key, two requests, one payment. Step through it with the numbered buttons.
+
+## [again] The same day, the second time
+
+The same slow afternoon, the same retry after 150 ms. The second request writes its key, waits, and returns the payment that the first one made. The client cannot tell which of the two it got.
+
+The test now sends twenty copies at once.
+
+<Depth level={2}>
+Add the restart as a test too. Stop the program between the payment and the commit, and send the request again. If the invoice is paid once in both tests, the design holds.
+</Depth>
+
+<Depth level={3}>
+Many payments involve an outside provider, and no transaction covers both sides. Then you need steps that can be continued: save "started", call the provider with your own key, save the result. A job looks for rows that stayed at "started" and asks the provider what happened. The [outbox](/distributed-systems/sagas-and-outbox/) uses the same idea for messages.
+</Depth>
+
+## [play] Find the moment that pays twice
+
+An invoice is paid. The reply gets lost and the client tries again. You choose when the retry arrives and whether the server crashes on the way. Find a moment that pays twice, then look for one in the other design.
+
+Predict first, then move the sliders.
+
+## [lens] How each language does it
+
+The server part is SQL and is the same everywhere. The mistakes happen on the client, where a new key is made in the wrong place.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-idempotency-keys" />
+
+### What to answer
+
+| Situation | Answer |
+|---|---|
+| New key | Do the work, 201 |
+| Known key, same body, finished | The stored answer |
+| Known key, same body, still running | Wait for it, or 409 with `Retry-After` |
+| Known key, another body | 422, and do nothing |
+| No key on a call that needs one | 400, with a link to the documentation |
+
+### The table
+
+```sql
+CREATE TABLE idempotency_keys (
+  caller     text NOT NULL,
+  key        text NOT NULL,
+  hash       bytea NOT NULL, -- of the fields that matter
+  payment_id text REFERENCES payments (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (caller, key)
+);
+```
