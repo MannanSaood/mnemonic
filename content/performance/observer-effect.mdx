@@ -1,0 +1,593 @@
+---
+title: "The observer effect and tool overhead"
+track: performance
+group: Measuring
+order: 17
+summary: Every measurement costs time, and the measured program pays for it. The cost is that of one event times the number of events. Work it out before you switch a tool on, and choose the cheapest one that still answers the question.
+intent: Know what a tool will cost before it runs in production, and get the answer for a small part of that.
+changeRequest: We need the slowest one percent of the cache lookups from production, all day long.
+languages: [go, python, typescript, rust]
+glossary: [measurement-overhead, overhead-budget, event-sampling, latency-histogram, event-tracing, in-kernel-aggregation]
+
+prerequisites: [performance/counters-tracing-profiling]
+skills: [observability, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-observer-effect
+  scenarios:
+    - try: "Predict, then write a line for every cache lookup."
+      notice: "The tool wants 4 CPUs, and a lookup seems to take eleven times as long as it does."
+    - try: "Look for the cheapest tool for each of the three questions, within one percent of a CPU."
+      notice: "Slow disk requests are so rare that even a line for each costs almost nothing. The same tool is ruinous for cache lookups."
+    - try: "Try a sampling profiler for the slowest one percent."
+      notice: "It is cheap and does not answer the question. It sees where time goes, and never sees a single lookup from start to end."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: "Requests", sub: "200,000 per s" }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: "Requests", sub: "200,000 per s" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "Lookup", sub: "2 µs of real work" }
+      after:  { x: 164, y: 109, w: 112, h: 52, title: "Lookup", sub: "2 µs" }
+    - id: clock
+      kind: concrete
+      before: { x: 170, y: 68, w: 220, h: 44, title: "Take the time", sub: "every time" }
+      after:  { x: 324, y: 109, w: 104, h: 52, title: "Take the time", sub: "1 in 64" }
+    - id: line
+      kind: concrete
+      before: { x: 170, y: 128, w: 220, h: 44, title: "Write a line", sub: "20 µs" }
+      after:  { x: 324, y: 200, w: 104, h: 48, title: "No line", sub: "not needed" }
+    - id: on
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 188, w: 220, h: 44, title: "always on", sub: "4 CPUs" }
+      after:  { x: 164, y: 200, w: 112, h: 48, title: "always on", sub: "affordable" }
+    - id: sample
+      kind: strategy
+      appears: after
+      before: { x: 164, y: 18, w: 112, h: 52, title: "" }
+      after:  { x: 164, y: 18, w: 112, h: 52, title: "Sampler", sub: "whose turn?" }
+    - id: hist
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Log files", sub: "sorted later" }
+      after:  { x: 448, y: 109, w: 100, h: 52, title: "Histogram", sub: "64 counters" }
+  edges:
+    - { from: client, to: context }
+    - { from: sample, to: context }
+    - { from: context, to: clock }
+    - { from: clock, to: hist }
+
+code:
+  go:
+    before:
+      file: meter.go
+      source: |
+        // meter.go: measures how long a cache lookup takes.
+        type Meter struct {
+            On  bool
+            Log *log.Logger
+        }
+
+        func (m *Meter) Time(what string, work func()) {
+            if !m.On {
+                work()
+                return
+            }
+            start := time.Now()
+            work()
+            d := time.Since(start)
+            m.Log.Printf("%s took %d ns", what, d.Nanoseconds())
+        }
+
+        func Default() *Meter {
+            return &Meter{On: false, Log: log.New(os.Stderr, "", log.LstdFlags)}
+        }
+      roles: { hist: [2, 5], context: [7, 16], client: [7, 16], clock: [12, 14], line: [15, 15] }
+      change:
+        - { line: 19, replace: "    return &Meter{On: true, Log: log.New(os.Stderr, \"\", log.LstdFlags)}" }
+    after:
+      file: meter.go
+      source: |
+        // meter.go: measures how long a cache lookup takes. Every call is counted, one in 64 is timed.
+        const every = 64
+
+        type Meter struct {
+            calls   atomic.Uint64
+            buckets [64]atomic.Uint64 // number i: at least 2^(i-1) ns, less than 2^i ns
+        }
+
+        func (m *Meter) Time(work func()) {
+            m.calls.Add(1)
+            if rand.Uint64N(every) != 0 { // at random, not each 64th
+                work()
+                return
+            }
+            start := time.Now()
+            work()
+            d := time.Since(start)
+            m.buckets[bits.Len64(uint64(d))].Add(1)
+        }
+
+        // Quantile returns an upper limit for the fastest part q of the calls, such as 0.99.
+        func (m *Meter) Quantile(q float64) time.Duration {
+            var total, seen uint64
+            for i := range m.buckets {
+                total += m.buckets[i].Load()
+            }
+            for i := range m.buckets {
+                seen += m.buckets[i].Load()
+                if total > 0 && float64(seen) >= q*float64(total) {
+                    return time.Duration(1) << i
+                }
+            }
+            return 0
+        }
+      roles: { hist: [6, 6], context: [9, 19], client: [9, 19], sample: [11, 14], clock: [15, 17], line: [22, 34] }
+    again:
+      file: meter_test.go
+      source: |
+        // meter_test.go
+        func TestFindsTheSlowCallsInASmallSample(t *testing.T) {
+            m := &Meter{}
+            for i := range 20_000 {
+                m.Time(func() {
+                    if i%20 == 0 { // one call in 20 is slow
+                        time.Sleep(time.Millisecond)
+                    }
+                })
+            }
+
+            if p50 := m.Quantile(0.50); p50 >= time.Millisecond {
+                t.Errorf("half of the calls take %v", p50)
+            }
+            if p99 := m.Quantile(0.99); p99 < time.Millisecond {
+                t.Errorf("99%% of the calls take less than %v", p99)
+            }
+        }
+    cost:
+      before: { text: "4 CPUs for 200,000 lines per second", value: 0.95 }
+      after: { text: "less than 0.1 CPU · same answer", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Clocks are cheap
+      note: '`time.Now` takes some tens of nanoseconds on usual hosts and makes no system call. What costs is what happens afterwards: formatting, allocating, writing. A shared atomic counter also costs more when many cores write it. Measure your own meter with `go test -bench`.'
+      seenIn: 'Prometheus: `NewHistogram`. `runtime/pprof` samples 100 times per second.'
+
+  python:
+    before:
+      file: meter.py
+      source: |
+        # meter.py: measures how long a cache lookup takes.
+        class Meter:
+            def __init__(self, on: bool = False) -> None:
+                self.on = on
+                self.log = logging.getLogger("meter")
+
+            def time[T](self, what: str, work: Callable[[], T]) -> T:
+                if not self.on:
+                    return work()
+                start = time.perf_counter_ns()
+                result = work()
+                took = time.perf_counter_ns() - start
+                self.log.info("%s took %d ns", what, took)
+                return result
+      roles: { hist: [3, 5], context: [7, 14], client: [7, 14], clock: [10, 12], line: [13, 13] }
+      change:
+        - { line: 3, replace: "    def __init__(self, on: bool = True) -> None:" }
+    after:
+      file: meter.py
+      source: |
+        # meter.py: measures how long a cache lookup takes. One call in 64 is timed.
+        EVERY = 64
+
+        class Meter:
+            def __init__(self) -> None:
+                self.buckets = [0] * 64  # number i: at least 2^(i-1) ns, less than 2^i ns
+
+            def time[T](self, work: Callable[[], T]) -> T:
+                if random.random() >= 1 / EVERY:  # at random, not each 64th
+                    return work()
+                start = time.perf_counter_ns()
+                result = work()
+                took = time.perf_counter_ns() - start
+                self.buckets[took.bit_length()] += 1
+                return result
+
+            def quantile(self, q: float) -> int:
+                """An upper limit in ns for the fastest part q of the calls, such as 0.99."""
+                total, seen = sum(self.buckets), 0
+                for i, n in enumerate(self.buckets):
+                    seen += n
+                    if total and seen >= q * total:
+                        return 1 << i
+                return 0
+      roles: { hist: [6, 6], context: [8, 15], client: [8, 15], sample: [9, 10], clock: [11, 13], line: [17, 24] }
+    again:
+      file: test_meter.py
+      source: |
+        # test_meter.py
+        def test_finds_the_slow_calls_in_a_small_sample():
+            meter = Meter()
+            for i in range(20_000):
+                # one call in 20 is slow
+                meter.time((lambda: time.sleep(0.001)) if i % 20 == 0 else (lambda: None))
+
+            assert meter.quantile(0.50) < 1_000_000
+            assert meter.quantile(0.99) >= 1_000_000
+    cost:
+      before: { text: "4 CPUs for 200,000 lines per second", value: 0.95 }
+      after: { text: "less than 0.1 CPU · same answer", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Watch the hooks
+      note: 'A single extra function call already counts in Python. Tools such as `cProfile` hook into every call and make programs with many small functions look slower than they are, unevenly so. For production take a sampler from outside: `py-spy`, or the sampling profiler that newer versions of Python bring along.'
+      seenIn: '`cProfile` against `py-spy`. `sys.monitoring` lets tools switch off single places.'
+
+  typescript:
+    before:
+      file: meter.ts
+      source: |
+        // meter.ts: measures how long a cache lookup takes.
+        export class Meter {
+          constructor(readonly on = false, readonly log: (line: string) => void = console.log) {}
+
+          time<T>(what: string, work: () => T): T {
+            if (!this.on) return work();
+            const start = process.hrtime.bigint();
+            const result = work();
+            const took = process.hrtime.bigint() - start;
+            this.log(`${what} took ${took} ns`);
+            return result;
+          }
+        }
+      roles: { hist: [3, 3], context: [5, 12], client: [5, 12], clock: [7, 9], line: [10, 10] }
+      change:
+        - { line: 3, replace: "  constructor(readonly on = true, readonly log: (line: string) => void = console.log) {}" }
+    after:
+      file: meter.ts
+      source: |
+        // meter.ts: measures how long a cache lookup takes. One call in 64 is timed.
+        import { createHistogram, performance } from "node:perf_hooks";
+
+        const EVERY = 64;
+
+        export class Meter {
+          readonly #took = createHistogram(); // nanoseconds, a fixed amount of memory
+
+          time<T>(work: () => T): T {
+            if (Math.random() >= 1 / EVERY) return work(); // at random, not each 64th
+            const start = performance.now();
+            const result = work();
+            const took = performance.now() - start;
+            this.#took.record(Math.max(1, Math.round(took * 1e6)));
+            return result;
+          }
+
+          /** The time in ns that the fastest part q of the calls stay within, such as 0.99. */
+          quantile(q: number): number {
+            return this.#took.percentile(q * 100);
+          }
+        }
+      roles: { hist: [7, 7], context: [9, 16], client: [9, 16], sample: [10, 10], clock: [11, 13], line: [19, 21] }
+    again:
+      file: meter.test.ts
+      source: |
+        // meter.test.ts
+        const busy = (ms: number): void => {
+          const end = performance.now() + ms;
+          while (performance.now() < end);
+        };
+
+        test("finds the slow calls in a small sample", () => {
+          const meter = new Meter();
+          // One call in 20 is slow.
+          for (let i = 0; i < 20_000; i++) meter.time(() => i % 20 === 0 && busy(1));
+
+          assert.ok(meter.quantile(0.5) < 1e6);
+          assert.ok(meter.quantile(0.99) >= 0.99e6);
+        });
+    cost:
+      before: { text: "4 CPUs for 200,000 lines per second", value: 0.95 }
+      after: { text: "less than 0.1 CPU · same answer", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Console is not free
+      note: '`console.log` to a file or a terminal is synchronous, so every line holds up all other requests of the process. `perf_hooks` has a histogram ready to use. The built-in profiler, `node --cpu-prof`, takes samples and is much cheaper than timing each function.'
+      seenIn: '`perf_hooks.createHistogram`, `monitorEventLoopDelay`. `node --cpu-prof`.'
+
+  rust:
+    before:
+      file: meter.rs
+      source: |
+        // meter.rs: measures how long a cache lookup takes.
+        pub struct Meter {
+            pub on: bool,
+        }
+
+        impl Default for Meter {
+            fn default() -> Self {
+                Meter { on: false }
+            }
+        }
+
+        impl Meter {
+            pub fn time<T>(&self, what: &str, work: impl FnOnce() -> T) -> T {
+                if !self.on {
+                    return work();
+                }
+                let start = Instant::now();
+                let result = work();
+                let took = start.elapsed();
+                eprintln!("{what} took {} ns", took.as_nanos());
+                result
+            }
+        }
+      roles: { hist: [2, 4], context: [13, 22], client: [13, 22], clock: [17, 19], line: [20, 20] }
+      change:
+        - { line: 8, replace: "        Meter { on: true }" }
+    after:
+      file: meter.rs
+      source: |
+        // meter.rs: measures how long a cache lookup takes. One call in 64 is timed.
+        const EVERY: u32 = 64;
+
+        pub struct Meter {
+            buckets: [AtomicU64; 65], // number i: at least 2^(i-1) ns, less than 2^i ns
+        }
+
+        impl Default for Meter {
+            fn default() -> Self {
+                Meter { buckets: std::array::from_fn(|_| AtomicU64::new(0)) }
+            }
+        }
+
+        impl Meter {
+            pub fn time<T>(&self, work: impl FnOnce() -> T) -> T {
+                if !rand::random_ratio(1, EVERY) { // at random, not each 64th
+                    return work();
+                }
+                let start = Instant::now();
+                let result = work();
+                let ns = start.elapsed().as_nanos() as u64;
+                self.buckets[(u64::BITS - ns.leading_zeros()) as usize].fetch_add(1, Relaxed);
+                result
+            }
+
+            /// An upper limit for the fastest part q of the calls, such as 0.99.
+            pub fn quantile(&self, q: f64) -> Duration {
+                let counts: Vec<u64> = self.buckets.iter().map(|b| b.load(Relaxed)).collect();
+                let total: u64 = counts.iter().sum();
+                let mut seen = 0;
+                for (i, n) in counts.iter().enumerate() {
+                    seen += n;
+                    if total > 0 && seen as f64 >= q * total as f64 {
+                        return Duration::from_nanos(1u64.checked_shl(i as u32).unwrap_or(u64::MAX));
+                    }
+                }
+                Duration::ZERO
+            }
+        }
+      roles: { hist: [5, 5], context: [15, 24], client: [15, 24], sample: [16, 18], clock: [19, 21], line: [27, 38] }
+    again:
+      file: meter_test.rs
+      source: |
+        // meter_test.rs
+        #[test]
+        fn finds_the_slow_calls_in_a_small_sample() {
+            let meter = Meter::default();
+            for i in 0..20_000 {
+                meter.time(|| {
+                    if i % 20 == 0 {
+                        thread::sleep(Duration::from_millis(1)); // one call in 20 is slow
+                    }
+                });
+            }
+
+            assert!(meter.quantile(0.50) < Duration::from_millis(1));
+            assert!(meter.quantile(0.99) >= Duration::from_millis(1));
+        }
+    cost:
+      before: { text: "4 CPUs for 200,000 lines per second", value: 0.95 }
+      after: { text: "less than 0.1 CPU · same answer", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Off at build time
+      note: 'The crates `log` and `tracing` can leave out levels when the program is built, so a debug line in a hot loop costs nothing in a release. For the others the check whether the level is on is very cheap. `eprintln!` takes a lock and writes at once, so keep it out of hot paths.'
+      seenIn: '`tracing`: the feature `release_max_level_info`. `hdrhistogram`, `criterion`.'
+
+walk:
+  - text: "A lookup begins. The sampler decides at random whether it is timed. For 63 out of 64 the answer is no, and the lookup runs as if no meter were there."
+    nodes: [client, context, sample]
+    edges: [client>context, sample>context]
+    role: sample
+  - text: "For the one that is chosen, the meter looks at the clock before and after. That is two short calls without a system call."
+    nodes: [context, clock]
+    edges: [context>clock]
+    role: clock
+  - text: "The result goes into a histogram: one counter for each range of durations. Nothing is written to a disk, and the memory does not grow."
+    nodes: [clock, hist]
+    edges: [clock>hist]
+    role: hist
+  - text: "Once a minute somebody asks for the slowest one percent. That adds up 64 numbers. At 200,000 lookups a second it rests on almost 190,000 samples a minute."
+    nodes: [hist]
+    edges: []
+    role: line
+
+checks:
+  overview:
+    question: You want to know whether a tool is safe to run in production. Which two numbers do you multiply?
+    options:
+      - text: The cost of one event, and the number of events per second.
+        correct: true
+        why: Right. The product is the CPU time the tool takes per second.
+      - text: The number of servers, and the size of the tool.
+        why: Neither says how much work the tool does while it runs.
+      - text: The number of users, and the length of the measurement.
+        why: The length decides how long the cost lasts. It does not change how high it is per second.
+  engineer:
+    question: With a tracer on, each of the 40 system calls in a request takes 30 µs longer. The trace shows that system calls take most of the time. What do you conclude?
+    options:
+      - text: Not much. Of these times 1.2 ms per request come from the tracer. Compare the request time with and without it.
+        correct: true
+        why: Right. The more often something happens, the more a tracer with a cost per event blows it up.
+      - text: The system calls are the problem, since that is what the trace says.
+        why: The trace contains its own cost, and spreads it only over the things it traces.
+      - text: Traces cannot be used for performance work.
+        why: They can, for rare events, for order and for counts. Just do not take the durations at face value.
+  deep:
+    question: "Why does the sampler choose at random, and not each 64th lookup?"
+    options:
+      - text: The program may have a rhythm of its own. If each request makes 64 lookups, a fixed step would always hit the same one.
+        correct: true
+        why: Right. For the same reason profilers often run at 99 or 997 times a second, and not at a round number.
+      - text: A random number is cheaper than a counter.
+        why: Often it is the other way round. The price is paid for a fair choice.
+      - text: Otherwise the first lookups would be missing.
+        why: A few missing ones at the start do no harm. A step that fits the rhythm of the program does.
+
+reference:
+  roles:
+    - role: Event
+      example: { go: "one lookup", python: "one lookup", typescript: "one lookup", rust: "one lookup" }
+      job: What the tool reacts to. How often it happens decides the cost.
+    - role: Work per event
+      example: { go: "two clocks, one Add", python: "two clocks, one +=", typescript: "two clocks, one record", rust: "two clocks, one fetch_add" }
+      job: What the tool does each time. Keep files, locks and text out of it.
+    - role: Sampler
+      example: { go: "rand.Uint64N", python: "random.random", typescript: "Math.random", rust: "random_ratio" }
+      job: Looks at a part and leaves the others alone.
+  useWhen:
+    - A tool is about to be switched on in production, or left on.
+    - Numbers from two tools disagree, and you wonder which one to believe.
+    - A benchmark is slower under a tool than without it.
+  avoidWhen:
+    - The event is rare. For ten deployments a day you can store everything.
+    - Every single event matters, as for payments or an audit log. Then the cost is part of the job.
+  tradeoffs:
+    - Sampling misses rare things. An event that happens once an hour has a chance of 1 in 64 to be seen.
+    - A histogram gives you the range, and forgets which request it was. Keep an example or two for the slow ranges.
+    - Less detail means that some later questions cannot be answered. Decide which ones you need all day, and trace the others for a minute.
+  lookalikes:
+    - name: Benchmark noise
+      how: Results differ from run to run for many reasons. Overhead always points in one direction, towards slower.
+    - name: Heisenbug
+      how: A fault that goes away when you look. Often the reason is that the tool changes the timing.
+    - name: Monitoring cost
+      how: Storing and querying the data costs money too. Here the question is what the measured program pays.
+---
+
+## [concept] The program pays for the measurement
+
+**Cost per event times events per second. Do this sum before you switch on a tool.**
+
+A tool that watches a program uses CPU, memory and time. Part of that is taken from the program itself. So a program under a tool behaves differently from one without. This is the observer effect.
+
+For most tools the <Term id="measurement-overhead">overhead</Term> can be estimated with a short sum: what does one event cost, and how many are there?
+
+<Depth level={2}>
+Set yourself a limit first, an <Term id="overhead-budget">overhead budget</Term>. Something like one percent of a CPU for tools that are always on, and more for a tool that runs for a minute while you look on.
+</Depth>
+
+<Depth level={3}>
+Tools of the same kind can differ by a factor of a thousand. `strace` stops the program twice for each system call and switches to another process. An eBPF program that adds one to a counter at the same place needs a fraction of a microsecond.
+</Depth>
+
+## [problem] A meter for bad days
+
+A service has a meter around its cache lookups. It is off. If someone suspects the cache, they switch it on for a few seconds on a test host. The meter takes the time and writes one line for each lookup.
+
+For this purpose it is perfect.
+
+<Depth level={2}>
+When it is off, it costs one comparison. That is why it could stay in the code for years without anyone asking what it costs when it is on.
+</Depth>
+
+<Depth level={3}>
+In the example a lookup takes 2 µs and writing a line 20 µs, with formatting, a lock and a system call. These are example values. Measure yours, they depend on the logger and on where the lines go.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** we need the slowest one percent of the cache lookups from production, all day long.
+
+Someone changes the marked word. The service handles 200,000 lookups a second. At 20 µs per line that is 4 seconds of work in every second. The service slows down, and the log shows lookups that are far slower than yesterday's.
+
+<Depth level={2}>
+Now the log blames the cache. In truth the threads wait for the lock of the logger, and some of them do so between the two looks at the clock. The tool has produced the finding.
+</Depth>
+
+<Depth level={3}>
+The lines have to go somewhere, too. At 40 bytes each it is 8 MB per second, or almost 700 GB a day, for one number that somebody wants to look at in the evening.
+</Depth>
+
+## [morph] Less often, and less each time
+
+Drag the slider. Two things change. The meter times only one lookup in 64, chosen at random. And it keeps a <Term id="latency-histogram">histogram</Term> instead of lines.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+These are the two factors of the sum. <Term id="event-sampling">Sampling</Term> lowers the number of events. Adding up at the place where it happens lowers the cost of each one. The question decides how far you can go with both.
+</Depth>
+
+<Depth level={3}>
+Is a sample enough for the slowest percent? From 200,000 lookups a second it takes some 3,000. About 30 of these belong to the slowest percent, each second. After a minute there are almost 1,900. That is plenty.
+</Depth>
+
+## [walk] A lookup that is chosen
+
+Follow the numbered buttons.
+
+<Depth level={2}>
+The histogram here has one range for each power of two. An answer such as "less than 4,096 ns" can be wrong by a factor of two. Libraries use finer ranges and stay cheap.
+</Depth>
+
+<Depth level={3}>
+The counters are shared by all threads. On a host with many cores that costs more than the clock, since the cache line with the counter travels from core to core. The way out is one set of counters per thread, added up when somebody asks.
+</Depth>
+
+## [again] A meter for every day
+
+The meter stays on. Weeks later the slowest percent goes from 4 to 16 µs after a deployment. Nobody had to switch anything on, and yesterday's values are there to compare with.
+
+<Depth level={2}>
+Test the meter like any other change. Run the same load with and without it, several times, and compare the latency of the whole service. Write down the result next to the tool.
+</Depth>
+
+<Depth level={3}>
+Tools of the kernel follow the same rule. eBPF adds up in the kernel and sends only the result, see [Maps, ring buffers and lost events](/performance/ebpf-maps-and-buffers/). A profiler takes 99 samples a second for each CPU, no matter how much the program does. That is why its cost is easy to predict.
+</Depth>
+
+## [play] Stay within the budget
+
+Three questions, five tools, and a budget of one percent of a CPU. Pick a tool for each question.
+
+## [lens] How each language does it
+
+The sum is the same everywhere. What a clock, a line and a counter cost differs, and so do the ready-made samplers.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-observer-effect" />
+
+### Before you switch it on
+
+1. What is the event, and how often does it happen? Count it first. Counting is almost always affordable: `perf stat -e 'syscalls:sys_enter_read' -a sleep 1`.
+2. What does the tool do for each event? In ascending order: count, add to a histogram, copy to a buffer, write a line, stop the program.
+3. Multiply. Compare the result with your budget.
+4. Try it on one host for a short time, and watch the latency of the service, not only its CPU.
+5. Decide who switches it off again, and when.
