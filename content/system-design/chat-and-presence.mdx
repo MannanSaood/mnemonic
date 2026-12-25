@@ -1,0 +1,725 @@
+---
+title: "Chat: persistent connections, ordering and presence"
+track: system-design
+group: Building blocks
+order: 15
+summary: A message goes to the few people in its conversation. A green dot goes to everyone who may see it, so in a large company the dots outnumber the messages by far. Send a status only to those who have the name on screen, and let the server number the messages of each conversation, since phones do not share a clock.
+intent: Keep the connections free for messages, and show every member of a conversation the same order.
+changeRequest: "The whole company, 5,000 people, now uses the chat. At nine o'clock messages arrive late. And yesterday a \"Yes, go ahead\" appeared under the wrong question. Fix both."
+languages: [go, python, typescript, rust]
+glossary: [presence-status, presence-subscription, conversation-sequence, chat-catch-up, presence-grace-period, liveness-heartbeat, clock-skew]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/replication-and-sharding, system-design/unique-ids]
+skills: [networking, system-design]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-chat-and-presence
+  scenarios:
+    - try: "Answer the prediction, then press Run the day."
+      notice: "Status makes 200 million deliveries and messages make 2.2 million. The feature nobody thinks about is 91 times the size of the one people came for."
+    - try: "Choose 50 people, then 500, then 5,000."
+      notice: "At 50 the two are about equal. With ten times the people, messages grow ten times and status grows a hundred times."
+    - try: "At 5,000 people, send status only to those with the name on screen."
+      notice: "It falls to 1.1 million, less than the messages. Every viewer still sees a correct dot."
+    - try: "Let Ana and Ben write all four messages with Ana's clock 15 s fast."
+      notice: "On the left, the yes answers the question about payments. On the right, it answers the one about email, as it was meant."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 107, w: 96, h: 56, title: Phones, sub: own clocks }
+      after:  { x: 8, y: 107, w: 96, h: 56, title: Phones, sub: one order }
+    - id: context
+      kind: context
+      before: { x: 134, y: 18, w: 160, h: 236, title: Chat server, sub: passes on }
+      after:  { x: 134, y: 107, w: 124, h: 56, title: Chat server, sub: passes on }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 292, y: 30, w: 118, h: 60, title: "" }
+      after:  { x: 292, y: 30, w: 118, h: 60, title: Numbers, sub: 1 per chat }
+    - id: messages
+      kind: concrete
+      before: { x: 396, y: 32, w: 156, h: 56, title: Messages, sub: sorted by phone time }
+      after:  { x: 444, y: 32, w: 108, h: 56, title: Messages, sub: "1, 2, 3, ..." }
+    - id: watch
+      kind: concrete
+      appears: after
+      before: { x: 292, y: 182, w: 118, h: 56, title: "" }
+      after:  { x: 292, y: 182, w: 118, h: 56, title: Watch lists, sub: who is looking }
+    - id: people
+      kind: concrete
+      before: { x: 396, y: 182, w: 156, h: 56, title: Everybody, sub: "4,999 per change" }
+      after:  { x: 444, y: 182, w: 108, h: 56, title: Viewers, sub: about 20 }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: strategy }
+    - { from: strategy, to: messages }
+    - { from: context, to: watch }
+    - { from: watch, to: people }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: chat.go
+      source: |
+        // chat.go
+        type Message struct {
+            Conv, Author, Body string
+            SentAt             time.Time // set by the phone, which sorts by it
+        }
+
+        func (c *Chat) Send(ctx context.Context, m Message) error {
+            _, err := c.db.ExecContext(ctx, `INSERT INTO messages (conv, author, body, sent_at)
+                VALUES ($1, $2, $3, $4)`, m.Conv, m.Author, m.Body, m.SentAt)
+            if err != nil {
+                return err
+            }
+            c.push.To(c.members(m.Conv), m)
+            return nil
+        }
+
+        // Online runs when a connection opens, and with false when it closes.
+        func (c *Chat) Online(user string, online bool) {
+            c.push.To(c.everyone(), Status{user, online})
+        }
+      roles: { client: [4, 4], context: [7, 14], messages: [8, 9], people: [18, 19] }
+      change:
+        - { line: 4, replace: "    SentAt             time.Time // set by the phone; Ana's is 15 s fast" }
+        - { line: 19, replace: "    c.push.To(c.everyone(), Status{user, online}) // 4,999 sends for each change" }
+    after:
+      file: chat.go
+      source: |
+        // chat.go
+        type Message struct {
+            Conv, Author, Body string
+            Seq                int64 // place in the conversation, set by the server
+        }
+
+        func (c *Chat) Send(ctx context.Context, m Message) (int64, error) {
+            tx, err := c.db.BeginTx(ctx, nil)
+            if err != nil {
+                return 0, err
+            }
+            defer tx.Rollback() // does nothing after Commit
+            // The row lock makes writers to one conversation take turns.
+            err = tx.QueryRowContext(ctx, `UPDATE conversations SET last_seq = last_seq + 1
+                WHERE id = $1 RETURNING last_seq`, m.Conv).Scan(&m.Seq)
+            if err != nil {
+                return 0, err
+            }
+            _, err = tx.ExecContext(ctx, `INSERT INTO messages (conv, seq, author, body)
+                VALUES ($1, $2, $3, $4)`, m.Conv, m.Seq, m.Author, m.Body)
+            if err != nil {
+                return 0, err
+            }
+            if err := tx.Commit(); err != nil {
+                return 0, err
+            }
+            c.push.To(c.members(m.Conv), m)
+            return m.Seq, nil
+        }
+
+        // Watch replaces the list of people on a viewer's screen.
+        func (c *Chat) Watch(viewer string, names []string) {
+            c.mu.Lock()
+            defer c.mu.Unlock()
+            for _, old := range c.screen[viewer] {
+                delete(c.watchers[old], viewer)
+            }
+            c.screen[viewer] = names
+            for _, name := range names {
+                if c.watchers[name] == nil {
+                    c.watchers[name] = map[string]bool{}
+                }
+                c.watchers[name][viewer] = true
+                c.push.To([]string{viewer}, Status{name, c.online[name]}) // To only queues
+            }
+        }
+
+        func (c *Chat) Online(user string, online bool) {
+            c.mu.Lock()
+            defer c.mu.Unlock()
+            c.online[user] = online
+            c.push.To(slices.Collect(maps.Keys(c.watchers[user])), Status{user, online})
+        }
+      roles: { client: [7, 7], context: [7, 28], strategy: [13, 15], messages: [19, 20], deliver: [24, 28], watch: [31, 44], people: [48, 52] }
+    again:
+      file: chat_test.go
+      source: |
+        // chat_test.go
+        func TestOrderFromServerAndStatusToWatchers(t *testing.T) {
+            ctx, push := t.Context(), &recorder{}
+            c := newChat(t, push) // a real Postgres in a container
+            c.Watch("ana", []string{"ben"}) // Ana has Ben on her screen, Cleo does not
+            push.sent = nil
+
+            c.Online("ben", true)
+            if want := []string{"ana: ben online"}; !slices.Equal(push.sent, want) {
+                t.Errorf("sent %v, want %v", push.sent, want)
+            }
+            for i, m := range []Message{
+                {Conv: "ops", Author: "ana", Body: "Can I restart the payments service?"},
+                {Conv: "ops", Author: "ben", Body: "No, an export is running."},
+                {Conv: "random", Author: "cleo", Body: "Lunch?"},
+            } {
+                seq, err := c.Send(ctx, m)
+                if want := []int64{1, 2, 1}[i]; err != nil || seq != want {
+                    t.Errorf("%q got number %d, %v; want %d", m.Body, seq, err, want)
+                }
+            }
+        }
+    cost:
+      before: { text: "200 million status sends a day · answers out of order", value: 1 }
+      after: { text: "1.1 million status sends · one order for all", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Same idea"
+      note: "One goroutine reads and one writes for each connection, and the writer drains a channel. `push.To` only puts the event in that channel. Give the channel a limit and close the connection when it is full, or one slow phone holds up everybody it shares a conversation with."
+      seenIn: "`database/sql` transactions. `maps.Keys` with `slices.Collect`. `Conn.Ping` in coder/websocket."
+  python:
+    before:
+      file: chat.py
+      source: |
+        # chat.py
+        @dataclass
+        class Message:
+            conv: str
+            author: str
+            body: str
+            sent_at: datetime  # set by the phone, which sorts by it
+
+        class Chat:
+            async def send(self, m: Message) -> None:
+                async with self.pool.connection() as conn:  # commits at the end of the block
+                    await conn.execute(
+                        "INSERT INTO messages (conv, author, body, sent_at) VALUES (%s, %s, %s, %s)",
+                        (m.conv, m.author, m.body, m.sent_at),
+                    )
+                self.push(self.members(m.conv), m)
+
+            def set_online(self, user: str, online: bool) -> None:
+                """Runs when a connection opens, and with False when it closes."""
+                self.push(self.everyone(), Status(user, online))
+      roles: { client: [7, 7], context: [10, 16], messages: [12, 15], people: [18, 20] }
+      change:
+        - { line: 7, replace: "    sent_at: datetime  # set by the phone; Ana's is 15 s fast" }
+        - { line: 20, replace: "        self.push(self.everyone(), Status(user, online))  # 4,999 sends for each change" }
+    after:
+      file: chat.py
+      source: |
+        # chat.py
+        @dataclass
+        class Message:
+            conv: str
+            author: str
+            body: str
+            seq: int = 0  # place in the conversation, set by the server
+
+        class Chat:
+            async def send(self, m: Message) -> int:
+                async with self.pool.connection() as conn:  # commits at the end of the block
+                    # The row lock makes writers to one conversation take turns.
+                    cur = await conn.execute(
+                        "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = %s RETURNING last_seq",
+                        (m.conv,),
+                    )
+                    (m.seq,) = await cur.fetchone()
+                    await conn.execute(
+                        "INSERT INTO messages (conv, seq, author, body) VALUES (%s, %s, %s, %s)",
+                        (m.conv, m.seq, m.author, m.body),
+                    )
+                self.push(self.members(m.conv), m)
+                return m.seq
+
+            def watch(self, viewer: str, names: list[str]) -> None:
+                """Replaces the list of people on a viewer's screen."""
+                for old in self.screen.get(viewer, []):
+                    self.watchers[old].discard(viewer)
+                self.screen[viewer] = names
+                for name in names:
+                    self.watchers[name].add(viewer)  # a defaultdict(set)
+                    self.push([viewer], Status(name, name in self.online))  # push only queues
+
+            def set_online(self, user: str, online: bool) -> None:
+                (self.online.add if online else self.online.discard)(user)
+                self.push(list(self.watchers[user]), Status(user, online))
+      roles: { client: [10, 10], context: [10, 23], strategy: [12, 17], messages: [18, 21], deliver: [22, 23], watch: [25, 32], people: [34, 36] }
+    again:
+      file: test_chat.py
+      source: |
+        # test_chat.py
+        async def test_order_from_server_and_status_to_watchers(chat, pushed):  # a real Postgres in a container
+            chat.watch("ana", ["ben"])  # Ana has Ben on her screen, Cleo does not
+            pushed.clear()
+
+            chat.set_online("ben", True)
+            assert pushed == [(["ana"], Status("ben", True))]
+
+            assert await chat.send(Message("ops", "ana", "Can I restart the payments service?")) == 1
+            assert await chat.send(Message("ops", "ben", "No, an export is running.")) == 2
+            assert await chat.send(Message("random", "cleo", "Lunch?")) == 1
+    cost:
+      before: { text: "200 million status sends a day · answers out of order", value: 1 }
+      after: { text: "1.1 million status sends · one order for all", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Same idea"
+      note: "With asyncio the watch lists need no lock, because nothing else runs between two `await`s, and `watch` has none. That holds within one process only. `push` puts the event in an `asyncio.Queue` per connection, and a task for each connection sends from it."
+      seenIn: "`AsyncConnectionPool.connection` in psycopg, which commits at the end of the block. The `ping_interval` of the websockets library."
+  typescript:
+    before:
+      file: chat.ts
+      source: |
+        // chat.ts
+        export interface Message { conv: string; author: string; body: string; sentAt: Date } // the phone's clock
+
+        export class Chat {
+          constructor(private pool: Pool, private people: People, private push: Push) {}
+
+          async send(m: Message): Promise<void> {
+            await this.pool.query(
+              "INSERT INTO messages (conv, author, body, sent_at) VALUES ($1, $2, $3, $4)",
+              [m.conv, m.author, m.body, m.sentAt], // phones sort by sent_at
+            );
+            this.push(this.people.members(m.conv), m);
+          }
+
+          /** Runs when a connection opens, and with false when it closes. */
+          setOnline(user: string, online: boolean): void {
+            this.push(this.people.everyone(), { user, online });
+          }
+        }
+      roles: { client: [2, 2], context: [7, 12], messages: [8, 11], people: [16, 17] }
+      change:
+        - { line: 2, replace: "export interface Message { conv: string; author: string; body: string; sentAt: Date } // Ana's is 15 s fast" }
+        - { line: 17, replace: "    this.push(this.people.everyone(), { user, online }); // 4,999 sends for each change" }
+    after:
+      file: chat.ts
+      source: |
+        // chat.ts
+        export interface Message { conv: string; author: string; body: string }
+
+        export class Chat {
+          private watchers = new Map<string, Set<string>>(); // name -> who has it on screen
+          private screen = new Map<string, string[]>();
+          private online = new Set<string>();
+          constructor(private pool: Pool, private people: People, private push: Push) {}
+
+          async send(m: Message): Promise<number> {
+            const db = await this.pool.connect();
+            let seq: number;
+            try {
+              await db.query("BEGIN");
+              // The row lock makes writers to one conversation take turns.
+              const { rows } = await db.query<{ last_seq: number }>(
+                "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+                [m.conv],
+              );
+              seq = rows[0].last_seq;
+              await db.query(
+                "INSERT INTO messages (conv, seq, author, body) VALUES ($1, $2, $3, $4)",
+                [m.conv, seq, m.author, m.body],
+              );
+              await db.query("COMMIT");
+            } catch (e) {
+              await db.query("ROLLBACK");
+              throw e;
+            } finally {
+              db.release();
+            }
+            this.push(this.people.members(m.conv), { ...m, seq });
+            return seq;
+          }
+
+          /** Replaces the list of people on a viewer's screen. */
+          watch(viewer: string, names: string[]): void {
+            for (const old of this.screen.get(viewer) ?? []) this.watchers.get(old)?.delete(viewer);
+            this.screen.set(viewer, names);
+            for (const name of names) {
+              const seen = this.watchers.get(name) ?? new Set<string>();
+              this.watchers.set(name, seen.add(viewer));
+              this.push([viewer], { user: name, online: this.online.has(name) }); // push only queues
+            }
+          }
+
+          setOnline(user: string, online: boolean): void {
+            if (online) this.online.add(user);
+            else this.online.delete(user);
+            this.push([...(this.watchers.get(user) ?? [])], { user, online });
+          }
+        }
+      roles: { client: [10, 10], context: [10, 33], strategy: [15, 20], messages: [22, 23], deliver: [25, 33], watch: [37, 43], people: [47, 50] }
+    again:
+      file: chat.test.ts
+      source: |
+        // chat.test.ts
+        test("order comes from the server, status goes to those looking", async () => {
+          const pushed: [string[], unknown][] = [];
+          const chat = new Chat(pool, people, (to, event) => pushed.push([to, event])); // a real Postgres in a container
+          chat.watch("ana", ["ben"]); // Ana has Ben on her screen, Cleo does not
+          pushed.length = 0;
+
+          chat.setOnline("ben", true);
+          assert.deepEqual(pushed, [[["ana"], { user: "ben", online: true }]]);
+
+          assert.equal(await chat.send({ conv: "ops", author: "ana", body: "Can I restart the payments service?" }), 1);
+          assert.equal(await chat.send({ conv: "ops", author: "ben", body: "No, an export is running." }), 2);
+          assert.equal(await chat.send({ conv: "random", author: "cleo", body: "Lunch?" }), 1);
+        });
+    cost:
+      before: { text: "200 million status sends a day · answers out of order", value: 1 }
+      after: { text: "1.1 million status sends · one order for all", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Same idea"
+      note: "All statements of a transaction must use the same client, so `send` takes one from the pool and gives it back in `finally`. The watch lists need no lock, since no other callback runs in the middle of `watch`. `last_seq` is an `integer` column here."
+      seenIn: "`pool.connect` in node-postgres. `ws.ping` and `bufferedAmount` in the ws package. Rooms in Socket.IO."
+  rust:
+    before:
+      file: chat.rs
+      source: |
+        // chat.rs
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Message {
+            pub conv: String,
+            pub author: String,
+            pub body: String,
+            pub sent_at: DateTime<Utc>, // set by the phone, which sorts by it
+        }
+
+        impl Chat {
+            pub async fn send(&self, m: Message) -> sqlx::Result<()> {
+                sqlx::query("INSERT INTO messages (conv, author, body, sent_at) VALUES ($1, $2, $3, $4)")
+                    .bind(&m.conv).bind(&m.author).bind(&m.body).bind(m.sent_at)
+                    .execute(&self.pool)
+                    .await?;
+                self.push.to(self.people.members(&m.conv), Event::Message(m));
+                Ok(())
+            }
+
+            /// Runs when a connection opens, and with false when it closes.
+            pub fn set_online(&self, user: &str, online: bool) {
+                self.push.to(self.people.everyone(), Event::Status(user.into(), online));
+            }
+        }
+      roles: { client: [7, 7], context: [11, 17], messages: [12, 15], people: [21, 22] }
+      change:
+        - { line: 7, replace: "    pub sent_at: DateTime<Utc>, // set by the phone; Ana's is 15 s fast" }
+        - { line: 22, replace: "        self.push.to(self.people.everyone(), Event::Status(user.into(), online)); // 4,999 sends for each change" }
+    after:
+      file: chat.rs
+      source: |
+        // chat.rs
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Message {
+            pub conv: String,
+            pub author: String,
+            pub body: String,
+            pub seq: i64, // place in the conversation, set by the server
+        }
+
+        #[derive(Default)]
+        struct Presence {
+            watchers: HashMap<String, HashSet<String>>, // name -> who has it on screen
+            screen: HashMap<String, Vec<String>>,
+            online: HashSet<String>,
+        }
+
+        impl Chat {
+            pub async fn send(&self, mut m: Message) -> sqlx::Result<i64> {
+                let mut tx = self.pool.begin().await?; // rolls back if dropped before commit
+                // The row lock makes writers to one conversation take turns.
+                m.seq = sqlx::query_scalar(
+                    "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+                )
+                .bind(&m.conv)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO messages (conv, seq, author, body) VALUES ($1, $2, $3, $4)")
+                    .bind(&m.conv).bind(m.seq).bind(&m.author).bind(&m.body)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                let seq = m.seq;
+                self.push.to(self.people.members(&m.conv), Event::Message(m));
+                Ok(seq)
+            }
+
+            /// Replaces the list of people on a viewer's screen.
+            pub fn watch(&self, viewer: &str, names: Vec<String>) {
+                let mut p = self.presence.lock().unwrap();
+                for old in p.screen.insert(viewer.into(), names.clone()).unwrap_or_default() {
+                    if let Some(seen) = p.watchers.get_mut(&old) {
+                        seen.remove(viewer);
+                    }
+                }
+                for name in names {
+                    let online = p.online.contains(&name);
+                    p.watchers.entry(name.clone()).or_default().insert(viewer.into());
+                    self.push.to(vec![viewer.into()], Event::Status(name, online)); // `to` only queues
+                }
+            }
+
+            pub fn set_online(&self, user: &str, online: bool) {
+                let mut p = self.presence.lock().unwrap();
+                if online { p.online.insert(user.into()); } else { p.online.remove(user); }
+                let viewers = p.watchers.get(user).into_iter().flatten().cloned().collect();
+                self.push.to(viewers, Event::Status(user.into(), online));
+            }
+        }
+      roles: { client: [18, 18], context: [18, 34], strategy: [20, 26], messages: [27, 30], deliver: [31, 34], watch: [37, 48], people: [52, 56] }
+    again:
+      file: chat_test.rs
+      source: |
+        // chat_test.rs
+        #[tokio::test]
+        async fn order_from_server_and_status_to_watchers() -> sqlx::Result<()> {
+            let (chat, pushed) = test_chat().await?; // a real Postgres in a container
+            chat.watch("ana", vec!["ben".into()]); // Ana has Ben on her screen, Cleo does not
+            pushed.clear();
+
+            chat.set_online("ben", true);
+            assert_eq!(pushed.all(), [(vec!["ana".to_string()], Event::Status("ben".into(), true))]);
+
+            for (conv, author, body, want) in [
+                ("ops", "ana", "Can I restart the payments service?", 1),
+                ("ops", "ben", "No, an export is running.", 2),
+                ("random", "cleo", "Lunch?", 1),
+            ] {
+                let m = Message { conv: conv.into(), author: author.into(), body: body.into(), seq: 0 };
+                assert_eq!(chat.send(m).await?, want, "{body}");
+            }
+            Ok(())
+        }
+    cost:
+      before: { text: "200 million status sends a day · answers out of order", value: 1 }
+      after: { text: "1.1 million status sends · one order for all", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: "Same idea"
+      note: "The presence data sits behind a standard `Mutex`. That is safe here because no function holds the guard across an `.await`. `send` never touches it. A transaction that is dropped before `commit` rolls back, so every early return with `?` is covered."
+      seenIn: "`Pool::begin` and `query_scalar` in sqlx. A bounded `tokio::sync::mpsc` channel per connection."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Ana sends a question over the connection that her phone keeps open. The server looks at which conversation it belongs to. What time her phone shows does not matter.
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: The server raises the counter of this conversation by one and takes the result as the message's number. Another message for the same conversation waits for the row, which takes milliseconds. Other conversations have their own row and do not wait.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: strategy
+  - text: The message is stored with its number, in the same transaction. If storing fails, the counter goes back too, so no number is lost.
+    nodes: [strategy, messages]
+    edges: [strategy>messages]
+    role: messages
+  - text: After the commit the message goes to the members who are connected. Each phone sorts by number. A phone that has 6 and receives 8 knows that 7 is missing and asks for everything after 6.
+    nodes: [context, client]
+    edges: [client>context]
+    role: deliver
+  - text: Ben's connection opens and his status changes. The server looks up who has Ben on screen now, and tells only them. Everybody else learns it when Ben comes into view.
+    nodes: [context, watch, people]
+    edges: [context>watch, watch>people]
+    role: people
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A chat for 5,000 people sends every change of status to everybody. Why does this cost more than the messages?
+    options:
+      - text: A message goes to the members of one conversation, and a status goes to thousands of people.
+        correct: true
+        why: Right. The number of status changes is smaller, but each one is sent 4,999 times.
+      - text: A status is larger than a message.
+        why: It is tiny, a name and one bit. The cost is in how many times it is sent.
+      - text: People change their status more often than they write.
+        why: Usually they write more. In the example it is 40 messages and 8 changes a day.
+  engineer:
+    question: Phone B shows message 6, then receives message 8. What should it do?
+    options:
+      - text: Ask the server for the messages after 6, and show them in the order of their numbers.
+        correct: true
+        why: Right. The numbers of one conversation have no holes, so a jump means that something is missing. The same request serves a phone that was offline for a week.
+      - text: Show 8 below 6, since messages arrive in order on one connection.
+        why: The connection keeps the order in which the server wrote to it. Two handlers can write 7 and 8 the other way round, and 7 may have been sent while the phone was offline.
+      - text: Sort by the time each phone wrote on its message.
+        why: That is the order this lesson replaced. It depends on every phone's clock being right.
+  deep:
+    question: You use one counter for all conversations in the system, to keep things simple. What do you lose?
+    options:
+      - text: All messages queue for one row, and a phone can no longer tell a missing message from one in another conversation.
+        correct: true
+        why: Right. Nobody reads two conversations as one list, so an order across them buys nothing. It costs a single point that every message passes, and the numbers of a conversation now have holes.
+      - text: Two messages could get the same number.
+        why: A locked counter never gives the same number twice, however many use it.
+      - text: Messages of one conversation could come out in the wrong order.
+        why: They would still be in order. The problem is the waiting and the holes.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Connection
+      example: one WebSocket per device
+      job: Stays open, so the server can send without being asked. Pings and pongs show whether the other side is still there.
+    - role: Counter
+      example: "conversations.last_seq"
+      job: Gives each message of one conversation its place. The only thing that decides order.
+    - role: Watch list
+      example: "ben -> ana, dana"
+      job: Remembers who has a name on screen. It lives in memory and is rebuilt when phones reconnect.
+    - role: Cursor
+      example: "ops: read up to 41"
+      job: The last number a device has seen in each conversation. Everything after it is what the device missed.
+  useWhen:
+    - Many people are connected at once, and each sees only a few names and conversations at a time.
+    - Everyone must see one conversation in the same order.
+    - Devices go offline and must catch up without gaps.
+  avoidWhen:
+    - The team is small. For 50 people, sending each status to everybody costs about as much as the messages, and needs no watch lists.
+    - Updates go one way and may be seconds late. Asking every few seconds or server-sent events are simpler.
+    - You need an order across all conversations, for example for an audit. Write a separate log for that.
+  tradeoffs:
+    - Watch lists save nearly all status traffic. Phones must now say what is on screen each time it changes.
+    - A numbered conversation has one order and visible gaps. Its writers take turns, which limits one conversation to some hundreds of messages a second.
+    - Waiting before saying away hides short drops. A person who really left looks present a little longer.
+  lookalikes:
+    - name: Notification
+      how: Reaches a person who is not connected, through another company's service. Chat sends over its own open connection first and falls back to a notification.
+    - name: News feed
+      how: Also sends one thing to many people. A feed can be a few seconds late and mixes many authors, while a conversation needs one exact order.
+    - name: Failure detection
+      how: Uses the same heartbeats to decide whether a server is dead. A wrong answer there moves data around. Here it shows a wrong dot.
+---
+
+## [concept] Chat: persistent connections, ordering and presence
+
+**A message goes to the people in one conversation. A status goes to everyone who can see it. Send the status only to those who are looking, and let the server number each conversation's messages.**
+
+Each phone keeps one connection to the server open, so the server can send at any time. Two kinds of news travel over it. Messages go to the members of a conversation, perhaps a dozen. The green dot, called <Term id="presence-status">presence</Term>, says who is online. If every change of it goes to the whole company, 5,000 people produce far more dots than messages.
+
+The order of messages is the second question. Each phone has its own clock, and clocks differ. If phones sort by the time written on a message, an answer can appear above its question. So one place gives out the order, a counter on the server for each conversation.
+
+<Depth level={2}>
+Messages grow with the number of people. Status sent to everybody grows with the square, since twice as many people change their status and each change goes to twice as many. That is why a design that is fine at 50 people fails at 5,000. Slack stopped sending status changes for everyone in a workspace to connected apps for this reason. Apps now [subscribe to the names they need](https://docs.slack.dev/changelog/2017-10-making-rtm-presence-subscription-only).
+</Depth>
+
+<Depth level={3}>
+Nobody reads two conversations as one list, so an order across them has no use. That makes the conversation the natural unit to split by. Put a conversation's counter and its messages on the same [shard](/system-design/replication-and-sharding/), and the whole system needs no common order.
+</Depth>
+
+## [problem] A chat for one team
+
+A team of 50 has a small chat server. Every phone keeps a WebSocket open. A message is stored with the time from the phone and passed to the members of its conversation, and phones sort by that time. When somebody connects or leaves, everybody hears about it.
+
+<Depth level={2}>
+Both choices are reasonable for this team. Status costs about 20,000 sends a day, as much as the messages. The phones set their clocks over the network, so they are nearly always within a second of each other.
+</Depth>
+
+<Depth level={3}>
+The open connection is what sets this apart from an ordinary web service. The server that holds Ben's connection is the only one that can reach Ben. A second server needs to know where he is connected, or each server must listen to a shared channel for the people it holds.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the whole company, 5,000 people, now uses the chat. At nine o'clock messages arrive late. And yesterday a "Yes, go ahead" appeared under the wrong question. Fix both.
+
+The marked lines are the two causes. At nine, thousands of people connect within minutes, and each connection sends 4,999 statuses. Messages wait in the same connections behind them. The wrong answer came from Ana's phone, whose clock was 15 seconds fast. Her questions were sorted 15 seconds too late, so Ben's yes about the email service stood under her question about payments.
+
+<Depth level={2}>
+Using the server's clock in place of the phone's is a good first step and not a full answer. Two servers have two clocks, and two messages can get the same millisecond. A time also cannot show that something is missing. After 10:04:07 the next message may be at 10:04:09, and nothing says whether there was one between.
+</Depth>
+
+<Depth level={3}>
+A flaky network makes status worse. A phone on a train may lose its connection and return ten times in an hour. Each time is two changes, and each change goes to everybody. This traffic says nothing true, since the person was there all along.
+</Depth>
+
+## [morph] A number per conversation, a list of viewers
+
+Drag the slider. A counter now stands before the messages, one for each conversation. And between the server and the people there is a watch list. Each phone tells the server which names are on its screen, and a change of status goes only to the phones that show that name.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+When a new name comes on screen, the server adds the viewer first and then sends the current status. In the other order, a change between the two steps would be missed and the dot would stay wrong until the next change. This is a <Term id="presence-subscription">subscription</Term>, and it ends with the connection. After a reconnect the phone sends its list again.
+</Depth>
+
+<Depth level={3}>
+The counter is a row in the database, and raising it locks the row until the commit. If a commit takes 2 ms, one conversation can take about 500 messages a second, which is more than people can read. For a live event with a huge audience, give the numbers out in memory from one owner per conversation and write in batches. That owner must be the only one, which needs a [lease and a fencing token](/distributed-systems/leader-election-and-fencing/).
+</Depth>
+
+## [walk] Follow a question and a green dot
+
+One message from Ana, then one change of Ben's status. Step through it with the numbered buttons.
+
+<Depth level={2}>
+Catching up is one query, whether the phone missed one message or a week. It sends the last number it has for a conversation, its <Term id="chat-catch-up">cursor</Term>.
+
+```sql
+SELECT seq, author, body FROM messages
+WHERE conv = $1 AND seq > $2
+ORDER BY seq LIMIT 200;
+```
+
+Each device has its own cursor, so a laptop and a phone of the same person catch up separately.
+</Depth>
+
+<Depth level={3}>
+A phone that loses its connection after sending does not know whether the message arrived, so it sends again. Let the phone put a random ID on each message, and add a unique constraint on the conversation and that ID. The second insert then fails, the transaction rolls back together with the counter, and the server answers with the number of the first one. [Reliable links](/distributed-systems/reliable-links-and-idempotency/) has the general form.
+</Depth>
+
+## [again] The same company, a fraction of the traffic
+
+The test puts Ben on Ana's screen and not on Cleo's. When Ben comes online, exactly one event goes out. Then three messages get their numbers. The two in one conversation are 1 and 2, and the one in another conversation starts at 1 again. No message carries a time from a phone any more.
+
+<Depth level={2}>
+You may still show a time next to a message. Take it from the server, and use it for reading only. The order comes from the number.
+</Depth>
+
+<Depth level={3}>
+A server is also replaced now and then, and all its phones reconnect at once. Each sends its watch list and its cursors, so this is the busiest moment of the day. Close the old connections a few at a time, and let the phones wait a random time before they reconnect (<Term id="jitter">jitter</Term>).
+</Depth>
+
+## [play] Run a day, then swap two clocks
+
+Run a working day and see what fills the connections. Change the size of the company and who hears about a status. Then let Ana and Ben write four messages, with one clock that is wrong.
+
+## [lens] How each language does it
+
+The counter is SQL and is the same everywhere. What differs is how each language guards the watch lists, which many connections change at the same time.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+In every version, passing an event to a connection only puts it in a queue. Sending over the network from inside `watch` would let one slow phone stop everybody.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-chat-and-presence" />
+
+### Deciding who is online
+
+A closed connection is easy to notice when the phone says goodbye. When it enters a tunnel, nothing arrives at all. So the server sends a WebSocket ping at a fixed interval, and the phone must answer with a pong. This is a <Term id="liveness-heartbeat">heartbeat</Term>.
+
+| Setting | Too short | Too long |
+|---|---|---|
+| Time between pings | Traffic and battery | A lost phone looks online for long |
+| Wait before saying away (<Term id="presence-grace-period">grace period</Term>) | Dots flicker on every bad network | Someone who left looks present |
+
+The longest wrong green dot is about the time between pings, plus the time allowed for the pong, plus the grace period. Work that number out and ask whether your users can live with it. Most can live with a minute.
