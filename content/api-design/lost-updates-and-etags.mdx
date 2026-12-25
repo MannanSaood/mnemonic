@@ -1,0 +1,579 @@
+---
+title: "Two people edit the same thing"
+track: api-design
+group: Writing safely
+order: 8
+summary: "A version on each read lets the server refuse a write based on old data."
+intent: "Make your API refuse a save that is based on an old copy, for every client and also for the ones that never heard of versions."
+changeRequest: "The new page is safe, but tickets still lose changes when someone uses last year's app."
+languages: [go, python, typescript, rust]
+glossary: [http-etag, conditional-request, strong-etag, lost-update-across-services]
+
+prerequisites: [api-design/filtering-and-partial-updates, software-architecture/offline-concurrency]
+skills: [api-design, http]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-lost-updates-and-etags
+  scenarios:
+    - try: "Keep \"check it if it is sent\" and let Ben use last year's app."
+      notice: "Ana's change is gone and both got a 200. The API supports versions, and this client never sent one."
+    - try: "Switch to \"require it\"."
+      notice: "The old app gets a 428 and cannot save. That is visible, and nobody's work disappears behind their back."
+    - try: "Give Ben the new page and choose \"fetch the new tag and send again\" after the 412."
+      notice: "The check worked and the client defeated it. Ana's change is lost again, this time with a correct tag."
+    - try: "Try merge and show the difference, first with two different fields and then with the same field."
+      notice: "A merge needs no question when the fields differ. With the same field only a person can decide."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: ben
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: old app, sub: sends no version }
+      after:  { x: 12, y: 36, w: 118, h: 56, title: any client, sub: "If-Match: \"7\"" }
+    - id: api
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: tickets api, sub: checks if it is sent }
+      after:  { x: 204, y: 36, w: 142, h: 56, title: tickets api, sub: "no tag: 428" }
+    - id: rule
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 180, w: 142, h: 56, title: "" }
+      after:  { x: 204, y: 180, w: 142, h: 56, title: tag check, sub: "still version 7?" }
+    - id: ticket
+      kind: concrete
+      before: { x: 436, y: 50, w: 112, h: 56, title: ticket, sub: Ana was erased }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: ticket, sub: version 8 }
+    - id: answer
+      kind: concrete
+      before: { x: 436, y: 160, w: 112, h: 56, title: "200", sub: to both }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: "412", sub: with version 8 }
+  edges:
+    - { from: ben, to: api, label: save }
+    - { from: api, to: rule, label: asks }
+    - { from: rule, to: ticket }
+    - { from: rule, to: answer }
+
+code:
+  go:
+    before:
+      file: tickets.go
+      source: |
+        // tickets.go: PUT /v1/tickets/{id}
+        func (a *API) putTicket(w http.ResponseWriter, r *http.Request) {
+            var t Ticket
+            if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+                writeError(w, err)
+                return
+            }
+            id := r.PathValue("id")
+            if tag := r.Header.Get("If-Match"); tag != "" {
+                current, err := a.tickets.Get(r.Context(), id)
+                if err != nil || etag(current.Version) != tag {
+                    w.WriteHeader(http.StatusPreconditionFailed)
+                    return
+                }
+            }
+            if err := a.tickets.Save(r.Context(), id, t); err != nil {
+                writeError(w, err)
+                return
+            }
+            writeJSON(w, http.StatusOK, t)
+        }
+      roles: { ben: [2, 2], api: [2, 11], answer: [12, 12], ticket: [16, 16] }
+      change:
+        - { line: 9, replace: '    if tag := r.Header.Get("If-Match"); tag != "" { // the old app sends none and skips the check' }
+        - { line: 10, replace: '        current, err := a.tickets.Get(r.Context(), id) // read here, written below: a gap' }
+    after:
+      file: tickets.go
+      source: |
+        // tickets.go: the version goes out with every read and has to come back with every write
+        func etag(version int64) string { return fmt.Sprintf(`"%d"`, version) } // the quotes belong to it
+
+        func (a *API) getTicket(w http.ResponseWriter, r *http.Request) {
+            t, err := a.tickets.Get(r.Context(), r.PathValue("id"))
+            if err != nil {
+                writeError(w, err)
+                return
+            }
+            w.Header().Set("ETag", etag(t.Version))
+            writeJSON(w, http.StatusOK, t)
+        }
+
+        func (a *API) putTicket(w http.ResponseWriter, r *http.Request) {
+            var version int64
+            tag := r.Header.Get("If-Match")
+            if tag == "" {
+                writeProblem(w, 428, "version-required", "Read the ticket first and send its ETag in If-Match.")
+                return
+            }
+            if _, err := fmt.Sscanf(tag, `"%d"`, &version); err != nil {
+                writeProblem(w, 412, "changed", "This ETag is not known.")
+                return
+            }
+            var t Ticket
+            if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+                writeError(w, err)
+                return
+            }
+            // UPDATE tickets SET ..., version = version + 1 WHERE id = $1 AND version = $2
+            saved, err := a.tickets.SaveIf(r.Context(), r.PathValue("id"), version, t)
+            switch {
+            case errors.Is(err, ErrStale): // hand over what is there now, so the client can compare
+                w.Header().Set("ETag", etag(saved.Version))
+                writeJSON(w, http.StatusPreconditionFailed, saved)
+            case err != nil:
+                writeError(w, err)
+            default:
+                w.Header().Set("ETag", etag(saved.Version)) // the next save needs it
+                writeJSON(w, http.StatusOK, saved)
+            }
+        }
+      roles: { tag: [2, 11], ben: [14, 14], api: [14, 20], need: [16, 20], rule: [30, 31], ticket: [30, 40], answer: [32, 36], tell: [32, 35] }
+    again:
+      file: tickets.go
+      source: |
+        // tickets_test.go: last year's app saves without a version
+        func TestSavingWithoutAVersionIsRefused(t *testing.T) {
+            api := newTestAPI(t)
+            api.insert(Ticket{ID: "tic_7", Owner: "Ana", Version: 8})
+
+            res := api.put("/v1/tickets/tic_7", `{"owner": "nobody"}`, nil) // no If-Match
+
+            if res.StatusCode != http.StatusPreconditionRequired {
+                t.Fatalf("got %d, want 428", res.StatusCode)
+            }
+            if owner := api.get("tic_7").Owner; owner != "Ana" {
+                t.Fatalf("owner is now %q", owner)
+            }
+        }
+    cost:
+      before: { text: "one old client erases work", value: 0.85 }
+      after: { text: "no save without a version", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'A header and a row count'
+      note: 'The server needs `RowsAffected` and one more header. `http.ServeContent` handles `If-Match` and `If-None-Match` for you when you set an `ETag` first, but only for reads. For writes you compare the version in the `UPDATE` itself.'
+      seenIn: '`http.ServeContent`. `sql.Result.RowsAffected`. `resourceVersion` in the Kubernetes client, the same idea in the body.'
+
+  python:
+    before:
+      file: tickets.py
+      source: |
+        # tickets.py: PUT /v1/tickets/{id}
+        @app.put("/v1/tickets/{ticket_id}")
+        def put_ticket(ticket_id: str, ticket: Ticket, if_match: str | None = Header(None)):
+            if if_match is not None:
+                current = tickets.get(ticket_id)
+                if etag(current.version) != if_match:
+                    raise HTTPException(412)
+            tickets.save(ticket_id, ticket)
+            return ticket
+      roles: { ben: [2, 3], api: [2, 6], answer: [7, 7], ticket: [8, 8] }
+      change:
+        - { line: 4, replace: '    if if_match is not None:  # the old app sends none and skips the check' }
+        - { line: 5, replace: '        current = tickets.get(ticket_id)  # read here, written below: a gap' }
+    after:
+      file: tickets.py
+      source: |
+        # tickets.py: the version goes out with every read and has to come back with every write
+        def etag(version: int) -> str:
+            return f'"{version}"'  # the quotes belong to it
+
+
+        @app.get("/v1/tickets/{ticket_id}")
+        def get_ticket(ticket_id: str, response: Response) -> Ticket:
+            ticket = tickets.get(ticket_id)
+            response.headers["ETag"] = etag(ticket.version)
+            return ticket
+
+
+        @app.put("/v1/tickets/{ticket_id}")
+        def put_ticket(ticket_id: str, ticket: TicketIn, response: Response,
+                       if_match: str | None = Header(None)):
+            if if_match is None:
+                raise Problem(428, "version-required",
+                              "Read the ticket first and send its ETag in If-Match.")
+            version = if_match.strip('"')
+            if not version.isdecimal():
+                raise Problem(412, "changed", "This ETag is not known.")
+
+            # UPDATE tickets SET ..., version = version + 1 WHERE id = %s AND version = %s
+            saved = tickets.save_if(ticket_id, int(version), ticket)  # None: no row had that version
+            if saved is None:
+                # hand over what is there now, so the client can compare
+                now = tickets.get(ticket_id)
+                return JSONResponse(now.model_dump(mode="json"), 412, {"ETag": etag(now.version)})
+            response.headers["ETag"] = etag(saved.version)  # the next save needs it
+            return saved
+      roles: { tag: [2, 10], ben: [13, 15], api: [13, 18], need: [16, 18], rule: [23, 24], ticket: [23, 30], answer: [25, 28], tell: [25, 28] }
+    again:
+      file: tickets.py
+      source: |
+        # test_tickets.py: last year's app saves without a version
+        def test_saving_without_a_version_is_refused(api):
+            api.insert(id="tic_7", owner="Ana", version=8)
+
+            res = api.put("/v1/tickets/tic_7", json={"owner": "nobody"})  # no If-Match
+
+            assert res.status_code == 428
+            assert api.get("/v1/tickets/tic_7").json()["owner"] == "Ana"
+    cost:
+      before: { text: "one old client erases work", value: 0.85 }
+      after: { text: "no save without a version", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'Make the header required yourself'
+      note: 'If you declare the header without a default, FastAPI answers 422 for a missing one, which says that the input is wrong. Take it as optional and answer 428, which tells the client what to do. Django has a `condition` decorator that compares tags, and it checks before your view runs, so the write still needs its own version test.'
+      seenIn: '`Header()` in FastAPI. `django.views.decorators.http.condition`. `version_id_col` in SQLAlchemy.'
+
+  typescript:
+    before:
+      file: tickets.ts
+      source: |
+        // tickets.ts: PUT /v1/tickets/:id
+        export async function putTicket(id: string, req: Request): Promise<Response> {
+          const ticket = (await req.json()) as Ticket;
+          const tag = req.headers.get("If-Match");
+          if (tag !== null) {
+            const current = await tickets.get(id);
+            if (etag(current.version) !== tag) return new Response(null, { status: 412 });
+          }
+          await tickets.save(id, ticket);
+          return Response.json(ticket);
+        }
+      roles: { ben: [2, 2], api: [2, 7], answer: [7, 7], ticket: [9, 9] }
+      change:
+        - { line: 5, replace: '  if (tag !== null) { // the old app sends none and skips the check' }
+        - { line: 6, replace: '    const current = await tickets.get(id); // read here, written below: a gap' }
+    after:
+      file: tickets.ts
+      source: |
+        // tickets.ts: the version goes out with every read and has to come back with every write
+        const etag = (version: number): string => `"${version}"`; // the quotes belong to it
+
+        const reply = (t: Ticket, status = 200): Response =>
+          Response.json(t, { status, headers: { ETag: etag(t.version) } });
+
+        export const getTicket = async (id: string): Promise<Response> => reply(await tickets.get(id));
+
+        export async function putTicket(id: string, req: Request): Promise<Response> {
+          const tag = req.headers.get("If-Match");
+          if (tag === null) {
+            return problem(428, "version-required", "Read the ticket first and send its ETag in If-Match.");
+          }
+          const version = /^"(\d+)"$/.exec(tag)?.[1];
+          if (version === undefined) return problem(412, "changed", "This ETag is not known.");
+
+          const input = (await req.json()) as TicketInput;
+          // UPDATE tickets SET ..., version = version + 1 WHERE id = $1 AND version = $2
+          const saved = await tickets.saveIf(id, Number(version), input); // null: no row had that version
+          if (saved === null) {
+            return reply(await tickets.get(id), 412); // what is there now, so the client can compare
+          }
+          return reply(saved); // with the new tag, for the next save
+        }
+      roles: { tag: [2, 7], ben: [9, 9], api: [9, 13], need: [10, 13], rule: [18, 19], ticket: [18, 23], answer: [20, 22], tell: [20, 22] }
+    again:
+      file: tickets.ts
+      source: |
+        // tickets.test.ts: last year's app saves without a version
+        test("saving without a version is refused", async () => {
+          await insert({ id: "tic_7", owner: "Ana", version: 8 });
+
+          const res = await put("/v1/tickets/tic_7", { owner: "nobody" }); // no If-Match
+
+          assert.equal(res.status, 428);
+          assert.equal((await tickets.get("tic_7")).owner, "Ana");
+        });
+    cost:
+      before: { text: "one old client erases work", value: 0.85 }
+      after: { text: "no save without a version", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'Keep the tag with the data'
+      note: 'In the browser the tag comes from `response.headers.get("ETag")`. From another origin the server has to list `ETag` in `Access-Control-Expose-Headers`, or you get null. Store the tag in the same place as the form data. If a library refreshes the data in the background and you take its newest tag, you skip the check.'
+      seenIn: '`Access-Control-Expose-Headers`. `If-Match` on `putObject` in object stores. The `weak` and `strong` settings for `etag` in Express, which are for reads.'
+
+  rust:
+    before:
+      file: tickets.rs
+      source: |
+        // tickets.rs: PUT /v1/tickets/{id}
+        async fn put_ticket(
+            State(tickets): State<Tickets>,
+            Path(id): Path<String>,
+            headers: HeaderMap,
+            Json(ticket): Json<Ticket>,
+        ) -> Result<Response, AppError> {
+            if let Some(tag) = headers.get(IF_MATCH) {
+                let current = tickets.get(&id).await?;
+                if tag != etag(current.version).as_str() {
+                    return Ok(StatusCode::PRECONDITION_FAILED.into_response());
+                }
+            }
+            tickets.save(&id, &ticket).await?;
+            Ok(Json(ticket).into_response())
+        }
+      roles: { ben: [2, 6], api: [2, 10], answer: [11, 11], ticket: [14, 14] }
+      change:
+        - { line: 8, replace: '    if let Some(tag) = headers.get(IF_MATCH) { // the old app sends none and skips the check' }
+        - { line: 9, replace: '        let current = tickets.get(&id).await?; // read here, written below: a gap' }
+    after:
+      file: tickets.rs
+      source: |
+        // tickets.rs: the version goes out with every read and has to come back with every write
+        fn etag(version: i64) -> String { format!("\"{version}\"") } // the quotes belong to it
+
+        fn reply(status: StatusCode, t: Ticket) -> Response {
+            (status, [(ETAG, etag(t.version))], Json(t)).into_response()
+        }
+
+        async fn get_ticket(
+            State(tickets): State<Tickets>,
+            Path(id): Path<String>,
+        ) -> Result<Response, AppError> {
+            Ok(reply(StatusCode::OK, tickets.get(&id).await?))
+        }
+
+        async fn put_ticket(
+            State(tickets): State<Tickets>,
+            Path(id): Path<String>,
+            headers: HeaderMap,
+            Json(input): Json<TicketInput>,
+        ) -> Result<Response, AppError> {
+            let Some(tag) = headers.get(IF_MATCH) else {
+                return Err(AppError::VersionRequired); // 428: read it first and send its ETag
+            };
+            let version: i64 = tag.to_str().ok()
+                .and_then(|t| t.strip_prefix('"')?.strip_suffix('"')?.parse().ok())
+                .ok_or(AppError::UnknownTag)?; // 412
+
+            // UPDATE tickets SET ..., version = version + 1 WHERE id = $1 AND version = $2
+            match tickets.save_if(&id, version, &input).await? { // None: no row had that version
+                Some(saved) => Ok(reply(StatusCode::OK, saved)), // new tag, for the next save
+                // what is there now, so the client can compare
+                None => Ok(reply(StatusCode::PRECONDITION_FAILED, tickets.get(&id).await?)),
+            }
+        }
+      roles: { tag: [2, 13], ben: [15, 19], api: [15, 23], need: [21, 23], rule: [28, 29], ticket: [28, 30], answer: [31, 32], tell: [31, 32] }
+    again:
+      file: tickets.rs
+      source: |
+        // tickets_test.rs: last year's app saves without a version
+        #[tokio::test]
+        async fn saving_without_a_version_is_refused() {
+            let api = TestApi::start().await;
+            api.insert("tic_7", "Ana", 8).await;
+
+            let res = api.put("/v1/tickets/tic_7", r#"{"owner": "nobody"}"#).await; // no If-Match
+
+            assert_eq!(res.status(), StatusCode::PRECONDITION_REQUIRED);
+            assert_eq!(api.get("tic_7").await.owner, "Ana");
+        }
+    cost:
+      before: { text: "one old client erases work", value: 0.85 }
+      after: { text: "no save without a version", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'Return the row or nothing'
+      note: 'Let the store return `Option<Ticket>` for a conditional save. The handler then has to say what happens on `None`, and the compiler reminds you. The `headers` crate has typed `IfMatch` and `ETag` values if you do not want to handle the quotes yourself.'
+      seenIn: '`http::header::{ETAG, IF_MATCH}`. `StatusCode::PRECONDITION_REQUIRED`. `axum_extra::TypedHeader`.'
+
+walk:
+  - text: "Each read carries a tag for the exact version, such as `\"7\"`. The client keeps the tag together with the data it shows."
+    nodes: [ben, api]
+    edges: []
+    role: tag
+  - text: "Each save must bring the tag back in `If-Match`. A save without one gets a 428 and an explanation. This is the step that covers old clients."
+    nodes: [ben, api]
+    edges: [ben>api]
+    role: need
+  - text: "The check and the write are one statement: update this ticket if it is still version 7. Nothing can slip in between."
+    nodes: [api, rule]
+    edges: [api>rule]
+    role: rule
+  - text: If the version fits, the ticket gets version 8, and the reply carries the new tag for the next save.
+    nodes: [rule, ticket]
+    edges: [rule>ticket]
+    role: ticket
+  - text: If it does not fit, nothing is written. The 412 brings the present state along, so the client can merge or ask.
+    nodes: [rule, answer]
+    edges: [rule>answer]
+    role: tell
+
+checks:
+  overview:
+    question: "What does `If-Match: \"7\"` on a save mean?"
+    options:
+      - text: Save this only if the record is still at version 7, the one I read.
+        correct: true
+        why: Right. If somebody saved in the meantime, the server answers 412 and changes nothing.
+      - text: Give the record the version number 7.
+        why: The server sets the numbers. The client only repeats what it was given.
+      - text: Lock version 7 until I am done.
+        why: Nothing is locked. Others may save, and then your own save is refused.
+  engineer:
+    question: "A client gets 412. It loads the ticket, takes the new ETag and sends the same form again. What is the result?"
+    options:
+      - text: The other person's change is erased. The tag is right, and the data in the form is still old.
+        correct: true
+        why: Right. The tag promises that the sender has seen this version. Here nobody looked at it.
+      - text: A correct save, since the tag matches now.
+        why: The server is satisfied. It cannot know that the form was filled in from version 7.
+      - text: Another 412, because the form is old.
+        why: The server compares the tag and nothing else.
+  deep:
+    question: "Saves fail with 412 for everybody since a proxy started to compress replies. The tag arrives as `W/\"7\"`. Why?"
+    options:
+      - text: "The proxy marked the tag as weak, and `If-Match` needs a strong comparison, in which a weak tag never matches."
+        correct: true
+        why: "Right. RFC 9110 asks for strong comparison here. Send the version in the body too, or keep the proxy from changing the tag."
+      - text: Compressed replies cannot have an ETag.
+        why: They can. A strong tag must differ from that of the plain version, which is why the proxy weakened it.
+      - text: "`W/` means that the record was written."
+        why: It means weak. The content is equivalent and maybe not the same byte for byte.
+
+reference:
+  roles:
+    - role: ETag
+      example: "ETag: \"8\""
+      job: Goes out with a reply and names the exact version.
+    - role: If-Match
+      example: "If-Match: \"7\""
+      job: Comes back with a write. Do it only if this is still the version.
+    - role: 412 Precondition Failed
+      example: with the present record in the body
+      job: Somebody was faster. Nothing was written.
+    - role: 428 Precondition Required
+      example: with an explanation
+      job: This write needs an If-Match, and none came.
+  useWhen:
+    - For each record that two people or programs may change. Decide it before the first client exists, since requiring it later breaks clients.
+    - For deletes too. "Delete the draft that I looked at" is a different wish from "delete whatever is there now".
+    - "Use `If-None-Match: *` on a PUT to create something only if it is not there yet."
+  avoidWhen:
+    - A change that does not depend on what was read, such as adding a comment, needs no tag. Let it always go through.
+    - For counters and stock, send the change itself as an action. A tag would make busy clients fail again and again.
+  tradeoffs:
+    - Requiring a tag costs every client an extra header and a first read. Making it optional protects only the careful ones.
+    - One tag for the whole record is simple. It reports a conflict also when two people touched different fields.
+  lookalikes:
+    - name: Version number in the database
+      how: The same check seen from inside. The ETag carries it across HTTP in a form that proxies and libraries know.
+    - name: Idempotency key
+      how: Guards against your own request arriving twice. An ETag guards against somebody else's save.
+    - name: If-None-Match on a GET
+      how: Uses the same tag to save bytes. If nothing has changed, the reply is an empty 304.
+---
+
+## [concept] Two people edit the same thing
+
+**A read gives the client a tag for the version it saw. A write brings the tag back. If the record has moved on, the server refuses and nothing is lost.**
+
+HTTP has this built in. The tag is called <Term id="http-etag">ETag</Term>, and the header that brings it back is `If-Match`. A request with such a condition is a <Term id="conditional-request">conditional request</Term>.
+
+<Depth level={2}>
+Why the last save wins, and why a database transaction does not help, is explained in [offline locks](/software-architecture/offline-concurrency/). The read happened a minute earlier, in another request. This lesson is about offering the check in an API with many clients, where some are old, some are careless, and none of them can be changed by you today.
+</Depth>
+
+<Depth level={3}>
+The specification of `If-Match` names the lost update as its purpose. Google's guide puts the tag into the record as a field called `etag` and answers a mismatch with ABORTED, which is 409 in HTTP. Both work. A header is known to generic clients, and a field survives a client that throws headers away.
+</Depth>
+
+## [problem] A check for those who ask for it
+
+The support tool has tickets with an owner and a note. The API sends an ETag, and the save checks `If-Match` if the client sends it. The new web page does that. Everyone agrees that lost updates are solved.
+
+<Depth level={2}>
+Leaving it optional was a friendly choice. When the check was added, last year's phone app and two scripts were already in use, and nobody wanted to break them. So they were left as they are.
+</Depth>
+
+<Depth level={3}>
+There is a second fault. The code reads the version, compares, and then saves. Another save can happen between the comparison and the write. Under load, two clients with a correct tag can both pass.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the new page is safe, but tickets still lose changes when someone uses last year's app.
+
+Ana takes a ticket on the web page. Ben has the same ticket open in the old app and corrects the note. His app sends the whole ticket, with "nobody" as the owner, and without a tag. The server has nothing to compare, and saves it. Two people now work on the ticket, or none.
+
+The careful client was not protected by being careful. The careless one erased its work.
+
+<Depth level={2}>
+This is the rule to remember. A guard that a client can skip protects nobody, because the damage is done to others. It is the same reason why you do not ask a client to check its own permissions.
+</Depth>
+
+<Depth level={3}>
+It is also hard to see. Each request is valid and gets a 200. Only an audit log that keeps old and new values shows that a change went back to an earlier value. If you cannot require tags yet, log every write without one, with the name of the client. That list tells you who to talk to.
+</Depth>
+
+## [morph] Ask for the version, every time
+
+Drag the slider. A save without a tag is refused with 428, which says what is missing. A save with an old tag gets 412 together with the present record.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The check moves into the write, as `WHERE id = … AND version = …`. If no row was changed, someone was faster. The number of changed rows is the answer, and there is no gap left.
+
+RFC 6585 made the status 428 for this case. It should explain how to do it right, so put the words "read the ticket first and send its ETag" into the reply.
+</Depth>
+
+<Depth level={3}>
+What about the old app? Requiring the tag breaks it, and that is a decision. You can introduce the rule per client version, or switch it on for one hour a week and see who complains. For an app that cannot be updated, a kinder way is to treat its save as a [partial change](/api-design/filtering-and-partial-updates/): write only the fields that differ from what it could have read. That needs old versions of the record, so few teams do it.
+
+A <Term id="strong-etag">strong tag</Term> stands for exactly these bytes, a weak one for the same meaning. `If-Match` compares strongly. Some proxies turn strong tags into weak ones when they compress a reply, and then no save can match.
+</Depth>
+
+## [walk] Follow one tag
+
+It goes out with a read and comes back with a write. Step through it with the numbered buttons.
+
+## [again] The old app tries again
+
+The old app sends its save without a tag and gets a 428. It shows "could not save". That is not nice for Ben, but Ana's work is still there, and support hears about it the same day. The app is updated in the next release and sends the tag.
+
+<Depth level={2}>
+Then the question moves to the screen: what does Ben see after a 412? Four answers are common. Throw his text away. Send it again with the new tag. Merge the fields that do not collide. Or show both versions. The second one is the old bug, and it is often built into a client library with a good conscience.
+</Depth>
+
+<Depth level={3}>
+A program may repeat a save after a 412 if it computes the change again from the fresh record. "Add the tag urgent" can be computed again. "The note is now this text" cannot, because a person wrote it while looking at the old one.
+</Depth>
+
+## [play] Ana saves, then Ben saves
+
+Both opened version 7. Ana takes the ticket. Then Ben saves, with a program and a server of your choice. See whose work is left and who knows about it.
+
+Predict first, then let Ben save.
+
+## [lens] How each language does it
+
+The code is short everywhere: a header out, a header in, and the version in the `WHERE`. What differs is what the framework does for you, which is mostly the reading side.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-lost-updates-and-etags" />
+
+### Four conditions with one tag
+
+| Request | Meaning | If not |
+|---|---|---|
+| `PUT` with `If-Match: "7"` | Save if it is still version 7 | 412 |
+| `DELETE` with `If-Match: "7"` | Delete what I looked at | 412 |
+| `PUT` with `If-None-Match: *` | Create, but never overwrite | 412 |
+| `GET` with `If-None-Match: "7"` | Send it only if it is new | 304, without a body |
+
+`If-Match: *` means "any version, as long as it exists". It skips the comparison, so decide whether you allow it.
