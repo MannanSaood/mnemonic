@@ -1,0 +1,590 @@
+---
+title: "One call for a hundred things"
+track: api-design
+group: Writing safely
+order: 10
+summary: "A batch call needs a rule for the items that fail."
+intent: "Take many changes in one call, and tell the client exactly what happened to each of them."
+changeRequest: "The nightly job sends 5,000 prices, one request each. It takes ten minutes. Let it send them together."
+languages: [go, python, typescript, rust]
+glossary: [batch-endpoint, all-or-nothing-batch, item-result, partial-failure]
+
+prerequisites: [api-design/errors-as-an-interface, api-design/idempotency-keys]
+skills: [api-design, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: api-design-batch-and-partial-failure
+  scenarios:
+    - try: "Choose \"stop at the first mistake\" and send 100 prices with 3 bad rows."
+      notice: "Some prices are new and some are old. The reply says that one price is wrong. It says nothing about the other 99."
+    - try: "Switch to \"all or nothing\"."
+      notice: "The state is clear, and three bad rows hold back 97 good ones. Each round finds the next one."
+    - try: "Switch to \"a result for each row\"."
+      notice: "97 prices are saved at once and the job knows the three rows it has to fix."
+    - try: "Send 5,000 prices and raise the batch size to 2,500."
+      notice: "Fewer calls are faster, until one call runs into the time limit. Then the whole batch is in doubt."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: job
+      kind: client
+      before: { x: 12, y: 100, w: 118, h: 56, title: price job, sub: 100 rows }
+      after:  { x: 12, y: 36, w: 118, h: 56, title: price job, sub: 100 rows with ids }
+    - id: api
+      kind: context
+      before: { x: 184, y: 40, w: 196, h: 180, title: prices api, sub: one loop }
+      after:  { x: 204, y: 36, w: 142, h: 56, title: prices api, sub: at most 500 }
+    - id: rows
+      kind: strategy
+      appears: after
+      before: { x: 204, y: 180, w: 142, h: 56, title: "" }
+      after:  { x: 204, y: 180, w: 142, h: 56, title: each row, sub: on its own }
+    - id: good
+      kind: concrete
+      before: { x: 436, y: 50, w: 112, h: 56, title: 41 rows, sub: saved, not said }
+      after:  { x: 424, y: 36, w: 124, h: 56, title: 97 rows, sub: saved }
+    - id: bad
+      kind: concrete
+      before: { x: 436, y: 160, w: 112, h: 56, title: row 42, sub: error 422 }
+      after:  { x: 424, y: 180, w: 124, h: 56, title: 3 rows, sub: with a reason }
+  edges:
+    - { from: job, to: api, label: send }
+    - { from: api, to: rows, label: tries }
+    - { from: rows, to: good }
+    - { from: rows, to: bad }
+
+code:
+  go:
+    before:
+      file: prices.go
+      source: |
+        // prices.go: PUT /v1/products/{sku}/price
+        func (a *API) putPrice(w http.ResponseWriter, r *http.Request) {
+            p, err := decode[Price](r) // one price per call
+            if err != nil {
+                writeError(w, err)
+                return
+            }
+            if err := a.prices.Set(r.Context(), p); err != nil {
+                writeError(w, err) // 422: price must be above zero
+                return
+            }
+            w.WriteHeader(http.StatusNoContent)
+        }
+      roles: { job: [2, 3], api: [2, 9], good: [8, 8], bad: [9, 9] }
+      change:
+        - { line: 3, replace: '    batch, err := decode[[]Price](r) // now a list' }
+        - { line: 8, replace: '    for _, p := range batch {' }
+        - { after: 8, add: ['        if err := a.prices.Set(r.Context(), p); err != nil {'] }
+        - { line: 9, replace: '            writeError(w, err) // which row? and what about the 41 before it?' }
+        - { line: 10, replace: '            return' }
+        - { line: 11, replace: '        }' }
+        - { after: 11, add: ['    }'] }
+    after:
+      file: prices.go
+      source: |
+        // prices.go: POST /v1/prices/batch-set
+        type ItemResult struct {
+            SKU    string   `json:"sku"`             // the client's own name for the row
+            Status string   `json:"status"`          // "saved" or "failed"
+            Error  *Problem `json:"error,omitempty"` // the same error as in the single call
+        }
+
+        const maxBatch = 500 // in the documentation, and checked
+
+        func (a *API) setPrices(w http.ResponseWriter, r *http.Request) {
+            in, err := decode[struct{ Prices []Price }](r)
+            if err != nil {
+                writeError(w, err) // not readable at all: 400, and nothing was done
+                return
+            }
+            if len(in.Prices) > maxBatch {
+                writeProblem(w, 422, "batch-too-large", "Send at most 500 prices in one call.")
+                return
+            }
+
+            results := make([]ItemResult, len(in.Prices)) // one for each row, in the same order
+            failed := 0
+            for i, p := range in.Prices {
+                results[i] = ItemResult{SKU: p.SKU, Status: "saved"}
+                if err := a.prices.Set(r.Context(), p); err != nil { // its own short transaction
+                    results[i] = ItemResult{SKU: p.SKU, Status: "failed", Error: toProblem(err)}
+                    failed++
+                }
+            }
+            writeJSON(w, http.StatusOK, map[string]any{
+                "saved": len(results) - failed, "failed": failed, // look here first
+                "results": results,
+            })
+        }
+      roles: { result: [2, 6], api: [8, 19], limit: [8, 19], job: [10, 11], rows: [21, 29], each: [21, 29], good: [24, 33], bad: [26, 33], reply: [30, 33] }
+    again:
+      file: prices.go
+      source: |
+        // job.go: send again what may work later, and report the rest
+        func (j *Job) send(ctx context.Context, prices []Price) (rejected []ItemResult, err error) {
+            for batch := range slices.Chunk(prices, 500) {
+                reply, err := j.api.SetPrices(ctx, batch)
+                if err != nil {
+                    return rejected, err // no reply: the whole batch may be sent again
+                }
+                for i, r := range reply.Results {
+                    switch {
+                    case r.Status == "saved":
+                    case r.Error.Retryable:
+                        j.later = append(j.later, batch[i])
+                    default:
+                        rejected = append(rejected, r) // a person has to look at these
+                    }
+                }
+            }
+            return rejected, nil
+        }
+    cost:
+      before: { text: "half saved, nobody knows which", value: 0.88 }
+      after: { text: "a result for each row", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'Errors in a slice'
+      note: '`errors.Join` puts many errors into one, and then you cannot tell which row each belongs to. Keep a slice of results with the same length as the input. A database driver can send all rows in one round trip, which is where the time goes.'
+      seenIn: '`slices.Chunk`. `pgx.Batch`. `BatchWriteItem` in the AWS SDK, which hands back `UnprocessedItems`.'
+
+  python:
+    before:
+      file: prices.py
+      source: |
+        # prices.py: PUT /v1/products/{sku}/price
+        @app.put("/v1/products/{sku}/price", status_code=204)
+        def put_price(price: Price) -> None:  # one price per call
+            prices.set(price)  # raises 422: price must be above zero
+      roles: { job: [2, 3], api: [2, 4], good: [4, 4], bad: [4, 4] }
+      change:
+        - { line: 2, replace: '@app.put("/v1/prices", status_code=204)' }
+        - { line: 3, replace: 'def put_prices(batch: list[Price]) -> None:  # now a list' }
+        - { line: 4, replace: '    for price in batch:' }
+        - { after: 4, add: ['        prices.set(price)  # which row failed? and what about the 41 before it?'] }
+    after:
+      file: prices.py
+      source: |
+        # prices.py: POST /v1/prices/batch-set
+        class ItemResult(BaseModel):
+            sku: str  # the client's own name for the row
+            status: Literal["saved", "failed"]
+            error: dict | None = None  # the same error as in the single call
+
+
+        MAX_BATCH = 500  # in the documentation, and checked
+
+
+        @app.post("/v1/prices/batch-set")
+        def set_prices(batch: PriceBatch) -> dict:
+            if len(batch.prices) > MAX_BATCH:
+                raise Problem(422, "batch-too-large", "Send at most 500 prices in one call.")
+
+            results = []  # one for each row, in the same order
+            for price in batch.prices:
+                try:
+                    prices.set(price)  # its own short transaction
+                    results.append(ItemResult(sku=price.sku, status="saved"))
+                except PriceError as exc:
+                    results.append(ItemResult(sku=price.sku, status="failed", error=exc.problem()))
+
+            failed = sum(r.status == "failed" for r in results)
+            return {
+                "saved": len(results) - failed, "failed": failed,  # look here first
+                "results": results,
+            }
+      roles: { result: [2, 5], api: [8, 14], limit: [8, 14], job: [11, 12], rows: [16, 19], each: [16, 22], good: [20, 28], bad: [21, 28], reply: [24, 28] }
+    again:
+      file: prices.py
+      source: |
+        # job.py: send again what may work later, and report the rest
+        def send(api: Client, prices: list[Price]) -> tuple[list[Price], list[dict]]:
+            later, rejected = [], []
+            for batch in itertools.batched(prices, 500):
+                reply = api.set_prices(batch)  # no reply: the whole batch may be sent again
+                for price, result in zip(batch, reply["results"], strict=True):
+                    if result["status"] == "saved":
+                        continue
+                    if result["error"]["retryable"]:
+                        later.append(price)
+                    else:
+                        rejected.append(result)  # a person has to look at these
+            return later, rejected
+    cost:
+      before: { text: "half saved, nobody knows which", value: 0.88 }
+      after: { text: "a result for each row", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: 'Validation runs too early'
+      note: 'If the body is declared as `list[Price]`, Pydantic checks all rows before your function starts, and one bad row turns the whole call into a 422. In `PriceBatch`, accept loose rows and validate each one inside the loop with `Price.model_validate`.'
+      seenIn: '`TypeAdapter.validate_python`. `itertools.batched`. `executemany` in psycopg.'
+
+  typescript:
+    before:
+      file: prices.ts
+      source: |
+        // prices.ts: PUT /v1/products/:sku/price
+        export async function putPrice(req: Request): Promise<Response> {
+          const price = priceSchema.parse(await req.json()); // one price per call
+          await prices.set(price); // throws a 422: price must be above zero
+          return new Response(null, { status: 204 });
+        }
+      roles: { job: [2, 3], api: [2, 4], good: [4, 4], bad: [4, 4] }
+      change:
+        - { line: 3, replace: '  const batch = priceSchema.array().parse(await req.json()); // now a list' }
+        - { line: 4, replace: '  await Promise.all(batch.map((p) => prices.set(p))); // first error wins, the others go on unseen' }
+    after:
+      file: prices.ts
+      source: |
+        // prices.ts: POST /v1/prices/batch-set
+        type ItemResult = // sku is the client's own name for the row
+          | { sku: string; status: "saved" }
+          | { sku: string; status: "failed"; error: Problem }; // the same error as in the single call
+
+        const MAX_BATCH = 500; // in the documentation, and checked
+
+        export async function setPrices(req: Request): Promise<Response> {
+          const { prices: batch } = batchSchema.parse(await req.json());
+          if (batch.length > MAX_BATCH) {
+            return problem(422, "batch-too-large", "Send at most 500 prices in one call.");
+          }
+
+          const results: ItemResult[] = []; // one for each row, in the same order
+          for (const row of batch) {
+            try {
+              await prices.set(row); // its own short transaction
+              results.push({ sku: row.sku, status: "saved" });
+            } catch (err) {
+              results.push({ sku: row.sku, status: "failed", error: toProblem(err) });
+            }
+          }
+
+          const failed = results.filter((r) => r.status === "failed").length;
+          return Response.json({
+            saved: results.length - failed, failed, // look here first
+            results,
+          });
+        }
+      roles: { result: [2, 4], api: [6, 12], limit: [6, 12], job: [8, 9], rows: [14, 22], each: [14, 22], good: [18, 28], bad: [19, 28], reply: [24, 28] }
+    again:
+      file: prices.ts
+      source: |
+        // job.ts: send again what may work later, and report the rest
+        export async function send(prices: Price[]) {
+          const later: Price[] = [], rejected: ItemResult[] = [];
+          for (let i = 0; i < prices.length; i += 500) {
+            const batch = prices.slice(i, i + 500);
+            const { results } = await api.setPrices(batch); // no reply: the whole batch may be sent again
+            results.forEach((r, n) => {
+              if (r.status === "saved") return;
+              if (r.error.retryable) later.push(batch[n]);
+              else rejected.push(r); // a person has to look at these
+            });
+          }
+          return { later, rejected };
+        }
+    cost:
+      before: { text: "half saved, nobody knows which", value: 0.88 }
+      after: { text: "a result for each row", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: 'Promise.all forgets the others'
+      note: '`Promise.all` rejects with the first error. The other calls go on, and you never learn how they ended. `Promise.allSettled` gives a result for each one, in order, which is the shape you want to return. Limit how many run at once, or one batch takes all connections.'
+      seenIn: '`Promise.allSettled`. `p-limit`. The `errors` array of the bulk APIs in search engines.'
+
+  rust:
+    before:
+      file: prices.rs
+      source: |
+        // prices.rs: PUT /v1/products/{sku}/price
+        async fn put_price(
+            State(app): State<App>,
+            Json(price): Json<Price>, // one price per call
+        ) -> Result<StatusCode, AppError> {
+            app.prices.set(&price).await?; // 422: price must be above zero
+            Ok(StatusCode::NO_CONTENT)
+        }
+      roles: { job: [2, 4], api: [2, 6], good: [6, 6], bad: [6, 6] }
+      change:
+        - { line: 4, replace: '    Json(batch): Json<Vec<Price>>, // now a list' }
+        - { line: 6, replace: '    for price in &batch {' }
+        - { after: 6, add: ['        app.prices.set(price).await?; // which row failed? and what about the 41 before it?', '    }'] }
+    after:
+      file: prices.rs
+      source: |
+        // prices.rs: POST /v1/prices/batch-set
+        #[derive(Serialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum ItemResult {
+            Saved { sku: String }, // the client's own name for the row
+            Failed { sku: String, error: Problem }, // the same error as in the single call
+        }
+
+        const MAX_BATCH: usize = 500; // in the documentation, and checked
+
+        async fn set_prices(
+            State(app): State<App>,
+            Json(batch): Json<PriceBatch>,
+        ) -> Result<Json<BatchReply>, AppError> {
+            if batch.prices.len() > MAX_BATCH {
+                return Err(AppError::BatchTooLarge { max: MAX_BATCH }); // 422
+            }
+
+            let mut results = Vec::with_capacity(batch.prices.len()); // same order as the rows
+            let mut failed = 0;
+            for price in batch.prices {
+                let outcome = app.prices.set(&price).await; // its own short transaction
+                results.push(match outcome {
+                    Ok(()) => ItemResult::Saved { sku: price.sku },
+                    Err(e) => {
+                        failed += 1;
+                        ItemResult::Failed { sku: price.sku, error: e.into() }
+                    }
+                });
+            }
+            let saved = results.len() - failed; // look here first
+            Ok(Json(BatchReply { saved, failed, results }))
+        }
+      roles: { result: [2, 7], api: [9, 17], limit: [9, 17], job: [11, 13], rows: [19, 30], each: [19, 30], good: [24, 32], bad: [25, 32], reply: [31, 32] }
+    again:
+      file: prices.rs
+      source: |
+        // job.rs: send again what may work later, and report the rest
+        async fn send(api: &Client, prices: &[Price]) -> anyhow::Result<(Vec<Price>, Vec<Rejected>)> {
+            let (mut later, mut rejected) = (Vec::new(), Vec::new());
+            for batch in prices.chunks(500) {
+                let reply = api.set_prices(batch).await?; // no reply: the whole batch may be sent again
+                for (price, result) in batch.iter().zip(reply.results) {
+                    match result {
+                        ItemResult::Saved { .. } => {}
+                        ItemResult::Failed { error, .. } if error.retryable => later.push(price.clone()),
+                        ItemResult::Failed { sku, error } => rejected.push(Rejected { sku, error }),
+                    }
+                }
+            }
+            Ok((later, rejected))
+        }
+    cost:
+      before: { text: "half saved, nobody knows which", value: 0.88 }
+      after: { text: "a result for each row", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: 'The question mark ends the loop'
+      note: '`?` inside the loop returns at the first error, and so does collecting into `Result<Vec<_>, _>`. That is right for all or nothing. For results per row, keep each `Result` and turn it into your own enum.'
+      seenIn: '`Iterator::collect` into `Result`. `itertools::partition_result`. `sqlx::QueryBuilder::push_values`.'
+
+walk:
+  - text: The job sends a list. Each row carries its own name, here the product number, so that a result can be matched to it.
+    nodes: [job, api]
+    edges: [job>api]
+    role: job
+  - text: The API first checks the call as a whole. Too many rows, or a body that cannot be read, is refused before anything is changed.
+    nodes: [api]
+    edges: []
+    role: limit
+  - text: Then each row is tried on its own. A bad one leaves the others alone.
+    nodes: [api, rows]
+    edges: [api>rows]
+    role: each
+  - text: The reply has one result for each row, in the order of the rows. A failed one carries the same error that the single call would give.
+    nodes: [good, bad]
+    edges: [rows>good, rows>bad]
+    role: result
+  - text: The numbers come first. A client that only looks at the status sees 200, so the count of failures must be hard to miss.
+    nodes: [good, bad]
+    edges: []
+    role: reply
+
+checks:
+  overview:
+    question: "A batch of 100 prices comes back with \"error: price must be above zero\". What is missing?"
+    options:
+      - text: Which rows are bad, and whether the others were saved.
+        correct: true
+        why: Right. Without that, the client can only guess, or send everything again.
+      - text: A nicer wording of the error.
+        why: The wording is clear. It does not say which of the hundred rows it means.
+      - text: Nothing, the client can look for the row itself.
+        why: It would find one row by itself, perhaps. It still does not know what happened to the other 99.
+  engineer:
+    question: "When is all or nothing the right rule for a batch?"
+    options:
+      - text: When the rows only make sense together, such as the two sides of a transfer.
+        correct: true
+        why: Right. Half of it would be wrong. For independent rows, one bad row should not stop the others.
+      - text: Always, because it is easier to understand.
+        why: It is easy to understand. With 5,000 independent rows, one typing mistake then stops the prices for a night.
+      - text: Never, because it is slow.
+        why: One transaction for the whole batch is often the fastest way. The question is what a failure should mean.
+  deep:
+    question: "A batch with results per row gets no reply, and the client sends it again. When is that safe?"
+    options:
+      - text: When each row may be repeated, because it sets a value or carries its own key. Or when the server stored the reply under a key for the call.
+        correct: true
+        why: Right. After a lost reply, some rows are done and some are not. Repeating must do no harm to those that are.
+      - text: Always, since the second reply shows the results again.
+        why: Rows that create something would create it twice.
+      - text: Never. The client must first read all rows.
+        why: That works and costs a hundred reads. Rows that can be repeated make it unnecessary.
+
+reference:
+  roles:
+    - role: Batch endpoint
+      example: "POST /v1/prices/batch-set"
+      job: Takes a list of the same kind of change in one call, up to a limit.
+    - role: Item result
+      example: "{ \"sku\": \"SKU-42\", \"status\": \"failed\", \"error\": {…} }"
+      job: Says what happened to one row, by the name that the client gave it.
+    - role: Summary
+      example: "saved: 97, failed: 3"
+      job: Tells the client at a glance whether it has to look at the rows.
+    - role: Size limit
+      example: 500 rows
+      job: Keeps one call short, and the damage of a lost reply small.
+  useWhen:
+    - Clients send many small changes of the same kind, and most of the time goes into waiting for replies.
+    - The rows are independent. Then give a result for each one.
+    - The rows belong together. Then use one transaction, and name every bad row in the error, not only the first.
+  avoidWhen:
+    - A handful of calls. Sending them at the same time over one HTTP/2 connection is simpler and nearly as fast.
+    - Slow work in each row. Start an operation, and put the results in there.
+    - A batch that takes any request for any path. Rights, limits and logs all have to look inside it.
+  tradeoffs:
+    - Results per row keep the good ones. A client that ignores them believes that all is well, so some of them will.
+    - All or nothing is easy to reason about. A single bad row then blocks the rest, and a long transaction holds locks.
+    - Larger batches need fewer calls. They take longer, and more is in doubt when one is lost.
+  lookalikes:
+    - name: Bulk import from a file
+      how: For millions of rows. Upload the file, start an operation, and offer the rejected rows as a second file.
+    - name: Sending in parallel
+      how: Keeps the simple call and its clear status. The number of requests stays the same, and so do the limits on them.
+    - name: Status 207 Multi-Status
+      how: Made for WebDAV with an XML body. In a JSON API, a 200 with results is common, and either works if it is documented.
+---
+
+## [concept] One call for a hundred things
+
+**Sending many changes in one call saves a lot of waiting. It also raises a question that a single call never had: what if some of them fail? The API must decide this, and the reply must say what happened to each one.**
+
+A <Term id="batch-endpoint">batch endpoint</Term> has two honest rules to choose from. Either all rows are saved or none. Or each row stands alone and gets its own result.
+
+<Depth level={2}>
+Most of the time in small calls is waiting. If a call takes 120 ms and 5 ms of that is work, a hundred calls in a row take 12 seconds, and one call with a hundred rows takes well under one. So batches are worth it, and people will ask for them.
+</Depth>
+
+<Depth level={3}>
+Google's guide is strict here. A batch that answers directly must be atomic. Partial success is allowed for the kind that returns an operation, with a map from the index of each failed row to its error. Other well-known APIs return a result per row in a direct reply. Both are workable. What does harm is a batch whose rule is not written down.
+</Depth>
+
+## [problem] One price for each call
+
+The price job runs at night. For each product it sends one request. If a price is wrong, that request gets a 422, the job writes a line to its log, and the next one goes out.
+
+<Depth level={2}>
+This has a quality that is easy to overlook: each status belongs to exactly one price. Nobody ever had to ask what a failure means for the others.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the nightly job sends 5,000 prices, one request each. It takes ten minutes. Let it send them together.
+
+The handler gets a loop. In the first night, row 42 has a price of zero. The loop stops there and the call answers 422. Rows 1 to 41 are saved. Rows 43 to 100 are not, and the reply mentions neither.
+
+The marked lines are the change. The error is the same as before, and it now means something else.
+
+<Depth level={2}>
+What should the job do? If it repeats the batch, it stops at row 42 again. If it skips the batch, 58 good prices are missing in the morning. The information it needs was there on the server and was thrown away.
+</Depth>
+
+<Depth level={3}>
+Running the rows at the same time makes it less predictable. The first error comes back while other rows are still being saved, so even the server does not know the state when it answers. This is a <Term id="partial-failure">partial failure</Term> made at home.
+</Depth>
+
+## [morph] A result for each row
+
+Drag the slider. Each row is tried on its own and gets a line in the reply. The numbers on top say how many failed.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Three details matter. The results come in the order of the rows and also repeat the client's own name for each, so nobody has to count. A failed row carries the [same error](/api-design/errors-as-an-interface/) as the single call, with its code and whether trying again makes sense. And the call as a whole fails only for reasons that concern the whole call.
+</Depth>
+
+<Depth level={3}>
+An <Term id="all-or-nothing-batch">all or nothing</Term> batch should check every row before it gives up, and list all the bad ones. Otherwise a job with three bad rows needs four rounds.
+
+Each row in its own transaction costs a commit per row. For speed, write the good rows in one statement after checking all of them, and fall back to single rows if that statement fails. A savepoint for each row is another way, and it is slower than it looks in PostgreSQL when there are many.
+</Depth>
+
+## [walk] Follow a hundred rows
+
+One call in, a hundred results out. Step through it with the numbered buttons.
+
+## [again] The next night
+
+The job sends ten calls with 500 rows each and is done in under half a minute. Three rows come back as failed. The job writes them into a report with the product number and the reason. In the morning, a person corrects three prices.
+
+The code on the right is that job. It treats three cases differently: saved, worth another try, and hopeless.
+
+<Depth level={2}>
+A call can also get no reply at all. Then the job sends the same batch again. That is fine for prices, since setting a price twice changes nothing. For rows that create something, each row needs its own [idempotency key](/api-design/idempotency-keys/).
+</Depth>
+
+<Depth level={3}>
+Count rows and not calls in your limits, or the batch becomes a way around them. Check rights for each row as well. A list may mix products of two shops, and a check of the first row says nothing about the second.
+</Depth>
+
+## [play] A hundred prices, three of them wrong
+
+You are the price job. Choose the rule of the API, the batch size and the number of bad rows. Then send, repair what the reply tells you to repair, and send again until all is right.
+
+Predict first, then send the first round.
+
+## [lens] How each language does it
+
+Each language has a short way to run a list, and in each the short way stops at the first error. You have to ask for all results.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="api-design-batch-and-partial-failure" />
+
+### A reply that answers everything
+
+```json
+{
+  "saved": 97,
+  "failed": 3,
+  "results": [
+    { "sku": "SKU-41", "status": "saved" },
+    {
+      "sku": "SKU-42",
+      "status": "failed",
+      "error": {
+        "code": "price-not-positive",
+        "detail": "The price must be above zero.",
+        "retryable": false
+      }
+    }
+  ]
+}
+```
+
+### Which rule fits
+
+| The rows | Rule | A bad row means |
+|---|---|---|
+| Independent, such as prices or contacts | A result for each row | Fix that row, the others are saved |
+| Belong together, such as the lines of one booking | All or nothing | Nothing is saved, and all bad rows are named |
+| Thousands, or slow | An operation with results | Read them when it is done |
