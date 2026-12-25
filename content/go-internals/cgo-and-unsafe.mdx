@@ -1,0 +1,545 @@
+---
+title: cgo and unsafe
+track: go-internals
+group: Memory
+order: 28
+summary: "Every call from Go into C pays a fixed price for switching stacks and telling the scheduler. Cross rarely and do more on each trip. C must not keep a Go pointer after the call unless the memory is pinned."
+intent: Decide when a C library is worth calling from Go, shape the calls so that the crossing costs little, and pass memory over without breaking the garbage collector.
+changeRequest: The nightly payout export grows from 2,000 to 5 million records. The C library was chosen because it is faster than our Go code, and the export is now slower than the old version.
+languages: [go, python, typescript, rust]
+glossary: [cgo, cgo-crossing, cgo-pinner, unsafe-pointer, foreign-function-interface, go-p, sysmon, escape-analysis, stack-copying, gil]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [go-internals/gmp-scheduler, go-internals/stack-growth]
+skills: [go-runtime, os]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: go-internals-cgo-and-unsafe
+  scenarios:
+    - try: "Predict, then run a million small checks with one record per call."
+      notice: "C needs 5 ns for a record and Go needs 15, and Go still wins, 15 ms against 45. Of the 45 ms, 40 are crossings."
+    - try: "Find the smallest batch with which C wins."
+      notice: "Five records per call. The 40 ns are now shared by five records, which makes 14 ns for each."
+    - try: "Switch to the heavy check and go back to one record per call."
+      notice: "Now C wins without any batching. The crossing is 40 ns next to 2 µs of work."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: caller
+      kind: client
+      before: { x: 12, y: 109, w: 130, h: 52, title: export, sub: a goroutine }
+      after:  { x: 12, y: 109, w: 130, h: 52, title: export, sub: a goroutine }
+    - id: cfunc
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: C function, sub: called like any other }
+      after:  { x: 418, y: 109, w: 130, h: 52, title: C function, sub: on its own stack }
+    - id: crossing
+      kind: strategy
+      appears: after
+      before: { x: 214, y: 109, w: 132, h: 52, title: "" }
+      after:  { x: 214, y: 109, w: 132, h: 52, title: crossing, sub: a fixed price }
+    - id: batch
+      kind: concrete
+      appears: after
+      before: { x: 214, y: 206, w: 132, h: 52, title: "" }
+      after:  { x: 214, y: 206, w: 132, h: 52, title: records, sub: one block }
+  edges:
+    - { from: caller, to: crossing, label: call }
+    - { from: crossing, to: cfunc }
+    - { from: caller, to: batch }
+    - { from: cfunc, to: batch }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: checksum.go
+      source: |
+        // checksum.go: a check number for every payout record, computed by a C library
+
+        // #include "paysum.h"
+        import "C"
+
+        const recordSize = 40
+
+        // Checks returns one check number for each record in data.
+        func Checks(data []byte) []uint32 {
+            out := make([]uint32, 0, len(data)/recordSize)
+            for len(data) >= recordSize {
+                p := (*C.uint8_t)(unsafe.Pointer(&data[0]))
+                out = append(out, uint32(C.ps_check(p)))
+                data = data[recordSize:]
+            }
+            return out
+        }
+      roles: { caller: [9, 17], cfunc: [11, 13] }
+      change:
+        - { line: 11, replace: '    for len(data) >= recordSize { // 5 million times' }
+        - { line: 13, replace: '        out = append(out, uint32(C.ps_check(p))) // out to C and back, for 5 ns of work' }
+    after:
+      file: checksum.go
+      source: |
+        // checksum.go: a check number for every payout record, computed by a C library
+
+        // #include "paysum.h"
+        import "C"
+
+        const recordSize = 40
+
+        // Checks returns one check number for each record in data.
+        func Checks(data []byte) []uint32 {
+            n := len(data) / recordSize
+            if n == 0 {
+                return nil // there is no &data[0]
+            }
+            out := make([]uint32, n)
+            C.ps_check_many(
+                (*C.uint8_t)(unsafe.Pointer(&data[0])),
+                C.size_t(n),
+                (*C.uint32_t)(unsafe.Pointer(&out[0])),
+            ) // C may use both pointers until here, and not after
+            return out
+        }
+      roles: { caller: [9, 20], batch: [14, 18], fill: [14, 14], crossing: [15, 19], cfunc: [15, 19], cross: [15, 15], work: [16, 18], back: [19, 20] }
+    again:
+      file: in pieces
+      source: |
+        // CheckAll works in pieces, because nobody can interrupt a running C call.
+        func CheckAll(ctx context.Context, data []byte) ([]uint32, error) {
+            const piece = 4096 * recordSize
+            var out []uint32
+            for part := range slices.Chunk(data, piece) {
+                if err := ctx.Err(); err != nil {
+                    return nil, err
+                }
+                out = append(out, Checks(part)...)
+            }
+            return out, nil
+        }
+    cost:
+      before: { text: "5,000,000 crossings for 5,000,000 records", value: 0.9 }
+      after: { text: "1 crossing for 5,000,000 records", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Know it
+      note: 'A call into C is a crossing in Go: another stack, and a word to the scheduler. Batch the calls, or use a Go version if there is one. cgo also needs a C compiler for every platform you build for, so leaving it out makes builds simpler.'
+      seenIn: '`runtime/cgocall.go`, `runtime.Pinner`, `runtime/cgo.Handle`, and the rules for passing pointers in the `cmd/cgo` documentation.'
+
+  python:
+    before:
+      file: checksum.py
+      source: |
+        # checksum.py: a check number for every payout record, computed by a C library
+        RECORD = 40
+        lib = ctypes.CDLL("libpaysum.so")
+        lib.ps_check.argtypes = [ctypes.c_char_p]
+        lib.ps_check.restype = ctypes.c_uint32
+
+
+        def checks(data: bytes) -> list[int]:
+            """One check number for each record in data."""
+            return [
+                lib.ps_check(data[at : at + RECORD])
+                for at in range(0, len(data), RECORD)
+            ]
+      roles: { caller: [8, 13], cfunc: [11, 11] }
+      change:
+        - { line: 11, replace: '        lib.ps_check(data[at : at + RECORD])  # 5 million times' }
+    after:
+      file: checksum.py
+      source: |
+        # checksum.py: a check number for every payout record, computed by a C library
+        RECORD = 40
+        lib = ctypes.CDLL("libpaysum.so")
+        lib.ps_check_many.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.ps_check_many.restype = None
+
+
+        def checks(data: bytes) -> list[int]:
+            """One check number for each record in data."""
+            n = len(data) // RECORD
+            out = (ctypes.c_uint32 * n)()  # a C array, owned by Python
+            lib.ps_check_many(data, n, out)
+            return list(out)
+      roles: { caller: [12, 17], batch: [15, 16], fill: [15, 15], crossing: [16, 16], cfunc: [16, 16], cross: [16, 16], work: [16, 16], back: [17, 17] }
+    again:
+      file: on every core
+      source: |
+        def checks_on_all_cores(data: bytes) -> list[int]:
+            """CDLL gives up the GIL during the call, so the pieces run side by side."""
+            piece = 100_000 * RECORD
+            parts = [data[at : at + piece] for at in range(0, len(data), piece)]
+            with ThreadPoolExecutor() as pool:
+                return [c for part in pool.map(checks, parts) for c in part]
+    cost:
+      before: { text: "5,000,000 ctypes calls for 5,000,000 records", value: 0.95 }
+      after: { text: "1 ctypes call for 5,000,000 records", value: 0.08 }
+    lens:
+      need: 3
+      needLabel: Know it
+      note: 'This is how fast Python works. NumPy and the like take a whole array over in one call. A `ctypes` call has to look up the function and convert each argument, so it costs more than a Python function call.'
+      seenIn: 'The C API, `ctypes`, `cffi`. `ctypes.CDLL` releases the GIL during the call, and `ctypes.PyDLL` keeps it.'
+
+  typescript:
+    before:
+      file: checksum.ts
+      source: |
+        // checksum.ts: a check number for every payout record, computed by a C library.
+        // native.node is a small Node-API addon around it.
+        import { createRequire } from "node:module";
+        const native = createRequire(import.meta.url)("./native.node");
+
+        const RECORD = 40;
+
+        /** One check number for each record in data. */
+        export function checks(data: Uint8Array): Uint32Array {
+          const out = new Uint32Array(data.length / RECORD);
+          for (let i = 0; i < out.length; i++) {
+            const at = i * RECORD;
+            out[i] = native.check(data.subarray(at, at + RECORD));
+          }
+          return out;
+        }
+      roles: { caller: [9, 16], cfunc: [11, 13] }
+      change:
+        - { line: 11, replace: '  for (let i = 0; i < out.length; i++) { // 5 million times' }
+    after:
+      file: checksum.ts
+      source: |
+        // checksum.ts: a check number for every payout record, computed by a C library.
+        // native.node is a small Node-API addon around it.
+        import { createRequire } from "node:module";
+        const native = createRequire(import.meta.url)("./native.node");
+
+        const RECORD = 40;
+
+        /** One check number for each record in data. */
+        export function checks(data: Uint8Array): Uint32Array {
+          const out = new Uint32Array(data.length / RECORD);
+          native.checkMany(data, out); // C reads one array and fills the other
+          return out;
+        }
+      roles: { caller: [9, 12], batch: [10, 11], fill: [10, 10], crossing: [11, 11], cfunc: [11, 11], cross: [11, 11], work: [11, 11], back: [12, 12] }
+    again:
+      file: off the main thread
+      source: |
+        // The call blocks the event loop while it runs. A long one belongs in a worker.
+        export function checksInWorker(data: ArrayBuffer): Promise<Uint32Array> {
+          return new Promise((resolve, reject) => {
+            const worker = new Worker(new URL("./checksum-worker.js", import.meta.url), {
+              workerData: data,
+              transferList: [data], // moved, not copied
+            });
+            worker.once("message", resolve);
+            worker.once("error", reject);
+          });
+        }
+    cost:
+      before: { text: "5,000,000 calls into the addon", value: 0.92 }
+      after: { text: "1 call into the addon", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'A call into an addon has to unpack its arguments through Node-API, function by function. Pass typed arrays, whose memory C can read directly, and pass many records at once.'
+      seenIn: 'Node-API addons. `napi_get_typedarray_info` hands the C side a pointer to the array memory.'
+
+  rust:
+    before:
+      file: checksum.rs
+      source: |
+        // checksum.rs: a check number for every payout record, computed by a C library
+        const RECORD: usize = 40;
+
+        extern "C" {
+            fn ps_check(record: *const u8) -> u32;
+        }
+
+        /// One check number for each record in `data`.
+        pub fn checks(data: &[u8]) -> Vec<u32> {
+            data.chunks_exact(RECORD)
+                // SAFETY: each chunk has the 40 bytes that ps_check reads.
+                .map(|r| unsafe { ps_check(r.as_ptr()) })
+                .collect()
+        }
+      roles: { caller: [9, 14], cfunc: [11, 12] }
+      change:
+        - { line: 12, replace: '        .map(|r| unsafe { ps_check(r.as_ptr()) }) // a real call each time, never inlined' }
+    after:
+      file: checksum.rs
+      source: |
+        // checksum.rs: a check number for every payout record, computed by a C library
+        const RECORD: usize = 40;
+
+        extern "C" {
+            fn ps_check_many(data: *const u8, count: usize, out: *mut u32);
+        }
+
+        /// One check number for each record in `data`.
+        pub fn checks(data: &[u8]) -> Vec<u32> {
+            let n = data.len() / RECORD;
+            let mut out = vec![0u32; n];
+            // SAFETY: data has n whole records, out has room for n numbers,
+            // and the C side keeps neither pointer after it returns.
+            unsafe { ps_check_many(data.as_ptr(), n, out.as_mut_ptr()) };
+            out
+        }
+      roles: { caller: [9, 15], batch: [11, 14], fill: [11, 11], crossing: [12, 14], cfunc: [12, 14], cross: [12, 14], work: [14, 14], back: [15, 15] }
+    again:
+      file: on every core
+      source: |
+        /// The pieces share nothing, so each core can take one.
+        pub fn checks_on_all_cores(data: &[u8], threads: usize) -> Vec<u32> {
+            let piece = (data.len() / RECORD).div_ceil(threads).max(1) * RECORD;
+            std::thread::scope(|s| {
+                let parts: Vec<_> = data.chunks(piece).map(|p| s.spawn(move || checks(p))).collect();
+                parts.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            })
+        }
+    cost:
+      before: { text: "5,000,000 plain calls, none of them inlined", value: 0.3 }
+      after: { text: "1 call, and C can loop on its own", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Barely
+      note: 'Rust has no runtime to inform and uses ordinary thread stacks, so calling C is an ordinary call. What you lose is inlining. The real work is the `unsafe` block, where you promise what the compiler cannot check.'
+      seenIn: '`extern "C"` blocks, `std::ffi`, and bindgen, which writes the declarations from a header.'
+
+# ---------------------------------------------------------------- one export, step by step
+walk:
+  - text: The records already lie in one block of memory. The caller adds a second block for the answers, so C has nothing to allocate.
+    nodes: [caller, batch]
+    edges: [caller>batch]
+    role: fill
+  - text:
+      go: Now the crossing. The runtime marks the thread as busy outside Go, and switches from the small goroutine stack to the thread's own large one.
+      python: Now the crossing. ctypes converts three arguments into C values and lets go of the GIL.
+      typescript: Now the crossing. The engine leaves JavaScript, and the addon asks Node-API for the two array pointers.
+      rust: Here is where other languages pay for a crossing. In Rust it is a normal call.
+    nodes: [caller, crossing]
+    edges: [caller>crossing]
+    role: cross
+  - text: C reads the records and writes the answers, all of them on this one trip. The crossing is paid once, however many records there are.
+    nodes: [cfunc, batch]
+    edges: [crossing>cfunc, cfunc>batch]
+    role: work
+  - text:
+      go: C returns. The thread switches back and needs a P again before it may run Go code. From here on, C must not touch the two blocks.
+      python: C returns. The thread takes the GIL back and turns the C array into a list.
+      typescript: C returns, and the event loop can go on. It stood still during the call.
+      rust: C returns, and both borrows end. From here on, C must not touch the two blocks.
+    nodes: [caller]
+    edges: []
+    role: back
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A C function is three times as fast as the Go version, and the Go version still wins. How can that be?
+    options:
+      - text: Each call does very little work, so most of the time goes into getting to C and back.
+        correct: true
+        why: Right. The price of the crossing is fixed. It disappears when each call does a lot of work, or handles many records.
+      - text: Go code runs C code in an interpreter.
+        why: The C code is compiled and runs at full speed. Only the way there and back costs extra.
+      - text: The garbage collector stops every C call.
+        why: C calls keep running during a collection. The runtime treats their thread as being outside Go.
+  engineer:
+    question: Your C library keeps the pointer that you passed and fills the buffer later, from its own thread. What has to change on the Go side?
+    options:
+      - text: The buffer must stay pinned with `runtime.Pinner` until C is done, or it must be memory that C allocated.
+        correct: true
+        why: Right. Without a pin, C may use a Go pointer only during the call. Afterwards the collector may free that memory for something else.
+      - text: Nothing, as long as a Go variable still points to the buffer.
+        why: It may work today. The rules still forbid it, and a buffer on a goroutine stack moves when the stack grows.
+      - text: Convert the pointer to `uintptr` before you pass it.
+        why: That makes it worse. A `uintptr` is a number, and the collector does not see it as a reference at all.
+  deep:
+    question: 500 goroutines each call a C function that waits 100 ms for a device. GOMAXPROCS is 8. What do you see?
+    options:
+      - text: Up to about 500 operating system threads, each held by one call.
+        correct: true
+        why: Right. A goroutine in C keeps its thread. The runtime gives the free P to another thread, and that one makes the next call. Limit such calls with a semaphore.
+      - text: 8 threads, with the other goroutines parked.
+        why: That is what happens with network reads, which go through the netpoller. The runtime cannot park a goroutine in the middle of a C function.
+      - text: One thread, because cgo calls run one after the other.
+        why: They run side by side. Nothing in the runtime puts them in line.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Crossing
+      example: { go: "runtime.cgocall", python: "a ctypes call", typescript: "a Node-API call", rust: "a plain call" }
+      job: Takes the thread from the language runtime into C and back. Costs the same for one record or a million.
+    - role: Block of records
+      example: { go: "&data[0]", python: "bytes", typescript: "Uint8Array", rust: "as_ptr()" }
+      job: Memory that both sides can read, so nothing has to be converted record by record.
+    - role: C function
+      example: { go: "C.ps_check_many", python: "lib.ps_check_many", typescript: "native.checkMany", rust: ps_check_many }
+      job: Loops over all records, and keeps no pointer when it returns.
+  useWhen:
+    - A mature C library does something you should not write yourself, such as a codec, a database engine or a device driver interface.
+    - Each call does microseconds of work or more, or you can hand over many items at once.
+  avoidWhen:
+    - A Go version exists and the calls are small.
+    - You build for several platforms and want one plain `go build`.
+    - The C code can crash. It takes the whole process with it, and `recover` does not help.
+  tradeoffs:
+    - Batching saves crossings and makes each call longer. A long call cannot be cancelled from Go.
+    - Memory allocated in C is safe for C to keep. You have to free it yourself, and Go's memory limit does not count it.
+  lookalikes:
+    - name: System call
+      how: Also leaves Go, and goes through the same scheduler steps. It enters the kernel, while a C function stays in your process.
+    - name: Round trips to a database
+      how: The same shape on a larger scale. A fixed price for each trip, and the cure is fewer trips.
+---
+
+## [concept] The price of the crossing
+
+**A call from Go into C pays a fixed price for the way there and back, tens of nanoseconds on current machines. If the C function does little work, you mostly pay for the way.**
+
+So the question is how much work each trip carries. One call that handles a thousand records costs one crossing. A thousand calls cost a thousand. The other thing to know is about memory: C may use a Go pointer during the call, and must forget it when the call ends.
+
+<Depth level={2}>
+<Term id="cgo">cgo</Term> is the tool that lets a Go file call C. You write the C header in a comment above `import "C"`, and `go build` generates the glue. The glue is easy to use, so the crossing is easy to miss. `C.ps_check(p)` looks like any other call.
+
+Every language with a runtime of its own has such a <Term id="foreign-function-interface">foreign function interface</Term>, and most have the same two rules. Cross rarely. Agree on who owns the memory.
+</Depth>
+
+<Depth level={3}>
+Why is it not a normal call? Goroutine stacks start at a few kilobytes and grow by being copied. C knows nothing about that and expects a large stack that stays put. So the runtime switches to the thread's system stack first. It also calls `entersyscall`, because it cannot know how long C will take, and `exitsyscall` afterwards. Those two switches and two calls are the <Term id="cgo-crossing">crossing</Term>.
+</Depth>
+
+## [problem] The library is faster
+
+Each night an export writes all payouts of the day into a file for the bank. Every record carries a check number, and the bank supplies a C library that computes it. A benchmark of the C function alone showed 5 ns for a record. The team's own Go version took 15.
+
+So the library went in, with one call for each record. With 2,000 records a night, nobody could have seen a difference.
+
+<Depth level={2}>
+The benchmark was honest and measured the wrong thing. It called the C function from C, in a loop. What the export pays is the call from Go, which includes the crossing.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">`unsafe.Pointer(&data[0])` turns a Go byte pointer into a C one without copying. That is allowed for the time of the call. `C.CBytes(data)` would copy into memory from `malloc`, which you then have to free.</Lang>
+<Lang only="python">Python pays twice here. The slice makes a new `bytes` object for each record, and then ctypes converts it to a pointer.</Lang>
+<Lang only="typescript">`subarray` does not copy the bytes, but it makes a new view object each time.</Lang>
+<Lang only="rust">The `unsafe` block is a promise about this one call. Keep it as small as this, and write down why it holds.</Lang>
+</Depth>
+
+## [pain] Faster code, slower export
+
+**What happened:** the export now has 5 million records. The version with the fast library takes longer than the Go version did before. A CPU profile shows little time in the library.
+
+The marked lines explain it. Each record makes a trip to C and back. The trip costs several times as much as the work at the other end.
+
+<Depth level={2}>
+<Lang only="go">In a profile you find the time under `runtime.cgocall`. More cores do not change the ratio. Each of them pays 40 ns or so to get 5 ns of work done.</Lang>
+<Lang only="python">A `ctypes` call costs more than a call to a Python function. The C work of 5 ns does not even show.</Lang>
+<Lang only="typescript">The JavaScript engine can inline a small JavaScript function. It cannot do that with an addon call, so the plain TypeScript version may well be the fastest one.</Lang>
+<Lang only="rust">Rust gets off lightly. The calls cost a nanosecond or two each. What is lost is the optimiser's view across the call, which could otherwise turn the loop into vector instructions.</Lang>
+</Depth>
+
+<Depth level={3}>
+There is a second effect if the C function is slow. A goroutine inside C keeps its thread, and the scheduler cannot stop it. After a short while, 20 µs at the least, <Term id="sysmon">sysmon</Term> takes the <Term id="go-p">P</Term> away and gives it to another thread. That is the same [handoff as for a blocking system call](/go-internals/blocking-and-handoff/). A few hundred goroutines that wait inside C mean a few hundred threads.
+</Depth>
+
+## [morph] One trip for all of them
+
+Drag the slider. What looked like a plain call turns out to have a crossing in the middle. The new code passes it once, with all records.
+
+The library has a second function that takes a block of records and fills a block of answers. The loop moved to the other side.
+
+<Depth level={2}>
+If the library has no such function, write one. A few lines of C in your own file are enough: a loop around the library's function. That small wrapper is usually the best optimisation there is for a slow binding.
+
+How large should a batch be? Large enough that the crossing no longer matters. If the work for a record takes 5 ns, a batch of 100 brings the crossing down to less than half a nanosecond per record. Beyond that, larger batches only make the calls longer.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">
+What may you pass? The rules are in the `cmd/cgo` documentation:
+
+| Rule | Why |
+|---|---|
+| Go memory you pass must not contain unpinned Go pointers | C would see addresses that the runtime manages |
+| C must not keep a Go pointer after the call, unless it is pinned with `runtime.Pinner` | The collector may reuse the memory |
+| To give C a reference to a Go value, pass a `cgo.Handle` | It is a number, and C can keep it as long as it likes |
+
+The runtime checks some of this at each call. `GOEXPERIMENT=cgocheck2` at build time checks more and costs more.
+
+If you know that a C function does not keep pointers and never calls back into Go, `#cgo noescape` and `#cgo nocallback` tell the compiler so. The first can keep a buffer on the stack. Without it, whatever you pass <Term id="escape-analysis">escapes</Term> to the heap.
+</Lang>
+<Lang only="python">Set `argtypes` and `restype` always. Without `restype`, ctypes assumes that the function returns a C `int`, and a 64-bit pointer or size loses its upper half.</Lang>
+<Lang only="typescript">C gets a pointer straight into the typed array. It may use it only during the call. For later use, the addon has to hold a reference, so that the engine keeps the array alive.</Lang>
+<Lang only="rust">The comment above the `unsafe` block names three facts. If one of them stops being true, this is where to look. The function around it is safe, because no caller can break them.</Lang>
+</Depth>
+
+## [walk] Follow one export
+
+One call with all records, from the block of memory to the answers. Step through it.
+
+<Depth level={3}>
+<Lang only="go">`unsafe.Pointer` is a real pointer, so the collector sees it. A `uintptr` is only a number. That is why `uintptr(unsafe.Pointer(p)) + 8` may not be stored in a variable and turned back into a pointer later. In between, the object may be freed, or its stack may move. Do the whole conversion in one expression, or use `unsafe.Add`.</Lang>
+<Lang only="python">`data` stays alive during the call because the caller still has a reference to it. If C kept the pointer, you would have to keep that reference alive yourself.</Lang>
+<Lang only="typescript">Both arrays stay alive because `checks` still refers to them.</Lang>
+<Lang only="rust">`as_ptr` ends the borrow checker's view. A pointer taken from a temporary value compiles and dangles. Here `data` and `out` both outlive the call.</Lang>
+</Depth>
+
+## [again] Five million records, again
+
+One call covers all records. The crossing no longer appears in the profile, and the faster C code finally pays off.
+
+<Lang only="go">The added code cuts the file into pieces. A running C call cannot be cancelled, so the loop looks at the context between two calls.</Lang><Lang only="python">The added code uses several threads. During the C call the GIL is free, so this is one of the cases where Python threads do run side by side.</Lang><Lang only="typescript">The added code moves the call to a worker, because a long one would hold up every request.</Lang><Lang only="rust">The added code gives each core a piece. The compiler checks that the threads end before `data` goes away.</Lang>
+
+<Depth level={2}>
+Before you batch, ask whether you need C at all. For a function of a few nanoseconds, a plain Go version is simpler, builds everywhere and shows up in the profiler, the race detector and stack traces. Keep C for the libraries that took somebody years.
+</Depth>
+
+<Depth level={3}>
+Crossing the other way costs more. When C calls a Go function, the runtime has to find a goroutine and a P for it. A sort in C that calls back into Go for every comparison is the worst case. Collect the keys first, and let C compare them on its own.
+
+`unsafe` without C has the same character. You promise something that the compiler cannot check. `unsafe.String` and `unsafe.Slice` turn bytes into a string and back without a copy, and the promise is that nobody changes those bytes afterwards.
+</Depth>
+
+## [play] Pay for the crossing
+
+One million records, a check in Go and a faster one in C. Predict which finishes first, then run it.
+
+Then put more records into each call, and find the point where C starts to win.
+
+## [lens] The same border elsewhere
+
+All four languages can call C. In three of them there is a runtime in between that has to let go first. In Rust there is none.
+
+<Depth level={2}>
+The shape is known from other places. A query for each row, a request for each item, a write for each line. Whenever each trip has a fixed price, count the trips first and optimise the work later.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="go-internals-cgo-and-unsafe" />
+
+### Who may keep what
+
+| You pass | C may use it |
+|---|---|
+| `&data[0]` | During the call |
+| `&data[0]`, pinned with `runtime.Pinner` | Until you unpin it |
+| `C.CBytes(data)`, `C.CString(s)` | Until somebody calls `C.free` |
+| `cgo.NewHandle(v)` | Until you call `Delete` on it. C cannot look inside |
+| `uintptr` of a Go pointer | Never as an address |
