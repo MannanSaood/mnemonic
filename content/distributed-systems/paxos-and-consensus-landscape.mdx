@@ -1,0 +1,709 @@
+---
+title: Paxos and the consensus family
+track: distributed-systems
+group: Consensus
+order: 19
+summary: Two majorities of the same servers always share a member. That member tells a later round what an earlier one may have decided. Paxos, Raft and Zab are different ways to use this one fact.
+intent: Understand what every consensus protocol has in common, so that you can choose a ready-made one and use it correctly.
+changeRequest: The failover tool runs on one machine, and that machine was down during the last outage. Run it on two.
+languages: [go, python, typescript, rust]
+glossary: [majority-quorum, ds-paxos, ds-proposer, ds-acceptor, ds-ballot, ds-multi-paxos, ds-zab, ds-flexible-quorum, raft-term, byzantine-fault]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/raft-log-replication]
+skills: [consensus]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-paxos-and-consensus-landscape
+  scenarios:
+    - try: "Predict. Let tool A ask servers 1 to 3 and propose db-1 to them. Then let tool B ask any three servers you like."
+      notice: "All ten groups of three contain a server that accepted db-1. Tool B hears of it, whichever three it asks, and must propose db-1."
+    - try: "Reset. Let A ask 1 to 3 but propose to server 1 only. Then let B ask 3 to 5 and propose."
+      notice: "db-1 was on one server and not decided. B's three servers know nothing of it, so B is free and db-2 is decided."
+    - try: "Reset and switch the rule off. Decide db-1 with A, then ask and propose with B."
+      notice: "Both tools have a majority behind them, one for each database. This is the failure that the rule prevents."
+    - try: "Reset. Let A ask, let B ask, let A propose, let A ask again, let B propose."
+      notice: "Each question from one tool blocks the other's proposal, and nothing is decided. Nothing wrong is decided either."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 104, w: 112, h: 56, title: Tool, sub: names a primary }
+      after:  { x: 8, y: 104, w: 112, h: 56, title: Tool 2, sub: asks in round 2 }
+    - id: context
+      kind: context
+      before: { x: 192, y: 14, w: 356, h: 244, title: Five servers, sub: keep the last write }
+      after:  { x: 200, y: 104, w: 146, h: 56, title: Majority, sub: servers 3 4 5 }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 14, w: 146, h: 52, title: "" }
+      after:  { x: 200, y: 14, w: 146, h: 52, title: Server 3, sub: is in both }
+    - id: old
+      kind: concrete
+      before: { x: 210, y: 78, w: 320, h: 44, title: servers 1 2 3, sub: primary is db-1 }
+      after:  { x: 430, y: 14, w: 120, h: 52, title: Round 1, sub: db-1 on 1 2 3 }
+    - id: value
+      kind: concrete
+      before: { x: 210, y: 138, w: 320, h: 44, title: 3 of 5 stored it, sub: so it is decided }
+      after:  { x: 430, y: 104, w: 120, h: 56, title: Proposal, sub: db-1 again }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 198, w: 320, h: 44, title: servers 3 4 5, sub: primary is db-2 }
+      after:  { x: 200, y: 202, w: 146, h: 52, title: etcd, sub: does this for you }
+  edges:
+    - { from: client, to: context, label: ask }
+    - { from: old, to: strategy }
+    - { from: strategy, to: context }
+    - { from: context, to: value, label: set }
+    - { from: change, to: context }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: failover.go
+      source: |
+        // failover.go: when the primary database fails, name the next one
+        var toolHosts = []string{"ops-1"}
+
+        // Decide stores the choice on a majority of five small servers.
+        func (t *Tool) Decide(ctx context.Context, db string) (string, error) {
+            stored := 0
+            for _, s := range t.servers {
+                if err := s.Write(ctx, "primary", db); err == nil {
+                    stored++
+                }
+            }
+            if stored <= len(t.servers)/2 {
+                return "", ErrNoMajority
+            }
+            return db, nil
+        }
+
+        // Write runs on each server and keeps the last value it was sent.
+        func (s *Server) Write(_ context.Context, key, value string) error {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.values[key] = value
+            return s.save()
+        }
+      roles: { client: [4, 15], context: [18, 23], old: [7, 10], value: [12, 15], change: [2, 2] }
+      change:
+        - { line: 2, replace: 'var toolHosts = []string{"ops-1", "ops-2"}' }
+    after:
+      file: paxos.go
+      source: |
+        // paxos.go: agree on one value. Round 0 means "nothing accepted yet".
+        type Proposal struct {
+            Round int
+            Value string
+        }
+
+        // Prepare is the question: a promise to ignore older rounds, and what was accepted here.
+        func (a *Acceptor) Prepare(_ context.Context, round int) (Proposal, error) {
+            a.mu.Lock()
+            defer a.mu.Unlock()
+            if round <= a.promised {
+                return Proposal{}, ErrOldRound
+            }
+            a.promised = round
+            return a.accepted, a.save() // on disk before the answer goes out
+        }
+
+        // Accept takes the proposal unless a newer round has asked in the meantime.
+        func (a *Acceptor) Accept(_ context.Context, p Proposal) error {
+            a.mu.Lock()
+            defer a.mu.Unlock()
+            if p.Round < a.promised {
+                return ErrOldRound
+            }
+            a.promised, a.accepted = p.Round, p
+            return a.save()
+        }
+
+        // Decide returns the decided value, which may be another tool's choice.
+        func (t *Tool) Decide(ctx context.Context, db string) (string, error) {
+            for attempt := 0; ctx.Err() == nil; attempt++ {
+                p := Proposal{Round: t.nextRound(), Value: db} // no other tool uses this number
+                promises, highest := 0, Proposal{}
+                for _, a := range t.acceptors {
+                    if prev, err := a.Prepare(ctx, p.Round); err == nil {
+                        promises++
+                        if prev.Round > highest.Round {
+                            highest = prev
+                        }
+                    }
+                }
+                if highest.Round > 0 {
+                    p.Value = highest.Value // it may be decided already, so carry it on
+                }
+                if t.majority(promises) && t.majority(t.propose(ctx, p)) {
+                    return p.Value, nil
+                }
+                sleepRandom(ctx, attempt) // let another tool finish
+            }
+            return "", ctx.Err()
+        }
+      roles: { client: [29, 32], context: [34, 41], strategy: [42, 44], old: [7, 15], value: [45, 47], ask: [29, 35], promise: [7, 15], adopt: [37, 43], accept: [18, 26], answer: [45, 47] }
+    again:
+      file: failover.go
+      source: |
+        // failover.go: the same decision, made by etcd
+        func Decide(ctx context.Context, cli *clientv3.Client, db string) (string, error) {
+            const key = "/orders/primary"
+            resp, err := cli.Txn(ctx).
+                If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)). // nobody has decided yet
+                Then(clientv3.OpPut(key, db)).
+                Else(clientv3.OpGet(key)).
+                Commit()
+            if err != nil {
+                return "", err // unknown: call Decide again, it returns what was decided
+            }
+            if resp.Succeeded {
+                return db, nil
+            }
+            return string(resp.Responses[0].GetResponseRange().Kvs[0].Value), nil
+        }
+    cost:
+      before: { text: two tools name two primaries, value: 0.95 }
+      after: { text: 1 primary · 2 round trips to decide, value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Go has the most ready-made building blocks. `go.etcd.io/etcd/client/v3` talks to an etcd cluster. If the decision has to live inside your own process, embed a tested Raft library and do not write the protocol.'
+      seenIn: '`clientv3.Txn` and the `concurrency` package of etcd. `go.etcd.io/raft` and `hashicorp/raft` as libraries.'
+
+  python:
+    before:
+      file: failover.py
+      source: |
+        # failover.py: when the primary database fails, name the next one
+        TOOL_HOSTS = ["ops-1"]
+
+
+        def decide(servers: list[Server], db: str) -> str:
+            """Stores the choice on a majority of five small servers."""
+            stored = 0
+            for s in servers:
+                with suppress(ConnectionError):
+                    s.write("primary", db)
+                    stored += 1
+            if stored <= len(servers) // 2:
+                raise NoMajority
+            return db
+
+
+        class Server:
+            def write(self, key: str, value: str) -> None:
+                """Keeps the last value it was sent."""
+                with self.lock:
+                    self.values[key] = value
+                    self.save()
+      roles: { client: [5, 14], context: [17, 22], old: [8, 11], value: [12, 14], change: [2, 2] }
+      change:
+        - { line: 2, replace: 'TOOL_HOSTS = ["ops-1", "ops-2"]' }
+    after:
+      file: paxos.py
+      source: |
+        # paxos.py: agree on one value. Round 0 means "nothing accepted yet".
+        class Proposal(NamedTuple):
+            round: int
+            value: str
+
+
+        class Acceptor:
+            def prepare(self, round: int) -> Proposal:
+                """The question: a promise to ignore older rounds, and what was accepted here."""
+                with self.lock:
+                    if round <= self.promised:
+                        raise OldRound
+                    self.promised = round
+                    self.save()  # on disk before the answer goes out
+                    return self.accepted
+
+            def accept(self, p: Proposal) -> None:
+                """Takes the proposal unless a newer round has asked in the meantime."""
+                with self.lock:
+                    if p.round < self.promised:
+                        raise OldRound
+                    self.promised, self.accepted = p.round, p
+                    self.save()
+
+
+        def decide(tool: Tool, db: str) -> str:
+            """Returns the decided value, which may be another tool's choice."""
+            for attempt in itertools.count():
+                round = tool.next_round()  # no other tool uses this number
+                promises: list[Proposal] = []
+                for a in tool.acceptors:
+                    with suppress(OldRound, ConnectionError):
+                        promises.append(a.prepare(round))
+                if tool.majority(len(promises)):
+                    highest = max(promises, key=lambda p: p.round)
+                    # A reported value may be decided already, so carry it on.
+                    value = highest.value if highest.round > 0 else db
+                    if tool.majority(tool.propose(Proposal(round, value))):
+                        return value
+                sleep_random(attempt)  # let another tool finish
+      roles: { client: [26, 29], context: [31, 33], strategy: [35, 37], old: [8, 15], value: [38, 39], ask: [26, 33], promise: [8, 15], adopt: [35, 37], accept: [17, 23], answer: [38, 39] }
+    again:
+      file: failover.py
+      source: |
+        # failover.py: the same decision, made by etcd
+        KEY = "/orders/primary"
+
+
+        def decide(client: etcd3.Etcd3Client, db: str) -> str:
+            # Writes only if the key has never been created. Safe to call again after an error.
+            if client.put_if_not_exists(KEY, db):
+                return db
+            value, _meta = client.get(KEY)
+            return value.decode()
+    cost:
+      before: { text: two tools name two primaries, value: 0.95 }
+      after: { text: 1 primary · 2 round trips to decide, value: 0.2 }
+    lens:
+      need: 1
+      needLabel: Very rare
+      note: 'Python programs are clients of a consensus service. With `etcd3`, `put_if_not_exists` is one transaction on the server. A `get` followed by a `put` would be two steps, and another tool could write between them.'
+      seenIn: '`kazoo`, a client for ZooKeeper with ready recipes for locks and elections. `put_if_not_exists` and `transaction` in `etcd3`.'
+
+  typescript:
+    before:
+      file: failover.ts
+      source: |
+        // failover.ts: when the primary database fails, name the next one
+        export const TOOL_HOSTS = ["ops-1"];
+
+        /** Stores the choice on a majority of five small servers. */
+        export async function decide(servers: Server[], db: string): Promise<string> {
+          const results = await Promise.allSettled(servers.map((s) => s.write("primary", db)));
+          const stored = results.filter((r) => r.status === "fulfilled").length;
+          if (stored <= servers.length / 2) throw new Error("no majority");
+          return db;
+        }
+
+        export class Server {
+          private values = new Map<string, string>();
+
+          /** Keeps the last value it was sent. */
+          async write(key: string, value: string): Promise<void> {
+            this.values.set(key, value);
+            await this.save();
+          }
+        }
+      roles: { client: [4, 9], context: [12, 18], old: [6, 6], value: [7, 9], change: [2, 2] }
+      change:
+        - { line: 2, replace: 'export const TOOL_HOSTS = ["ops-1", "ops-2"];' }
+    after:
+      file: paxos.ts
+      source: |
+        // paxos.ts: agree on one value. Round 0 means "nothing accepted yet".
+        export interface Proposal { round: number; value: string }
+
+        export class Acceptor {
+          private promised = 0;
+          private accepted: Proposal = { round: 0, value: "" };
+
+          /** The question: a promise to ignore older rounds, and what was accepted here. */
+          async prepare(round: number): Promise<Proposal> {
+            if (round <= this.promised) throw new OldRound();
+            this.promised = round;
+            const { accepted } = this;
+            await this.save(); // on disk before the answer goes out
+            return accepted;
+          }
+
+          /** Takes the proposal unless a newer round has asked in the meantime. */
+          async accept(p: Proposal): Promise<void> {
+            if (p.round < this.promised) throw new OldRound();
+            this.promised = p.round;
+            this.accepted = p;
+            await this.save();
+          }
+        }
+
+        /** Returns the decided value, which may be another tool's choice. */
+        export async function decide(tool: Tool, db: string, signal: AbortSignal): Promise<string> {
+          for (let attempt = 0; ; attempt++) {
+            signal.throwIfAborted();
+            const round = tool.nextRound(); // no other tool uses this number
+            const answers = await Promise.allSettled(tool.acceptors.map((a) => a.prepare(round)));
+            const promises = answers.filter((r) => r.status === "fulfilled").map((r) => r.value);
+            if (tool.majority(promises.length)) {
+              const highest = promises.reduce((x, y) => (y.round > x.round ? y : x));
+              // A reported value may be decided already, so carry it on.
+              const value = highest.round > 0 ? highest.value : db;
+              if (tool.majority(await tool.propose({ round, value }))) return value;
+            }
+            await sleepRandom(attempt, signal); // let another tool finish
+          }
+        }
+      roles: { client: [26, 30], context: [31, 32], strategy: [34, 36], old: [8, 14], value: [37, 37], ask: [26, 31], promise: [8, 14], adopt: [34, 36], accept: [17, 22], answer: [37, 37] }
+    again:
+      file: failover.ts
+      source: |
+        // failover.ts: the same decision, made by etcd
+        const KEY = "/orders/primary";
+
+        export async function decide(client: Etcd3, db: string): Promise<string | null> {
+          // Writes only if the key has never been created. Safe to call again after an error.
+          const result = await client
+            .if(KEY, "Create", "==", 0)
+            .then(client.put(KEY).value(db))
+            .commit();
+          return result.succeeded ? db : client.get(KEY).string();
+        }
+    cost:
+      before: { text: two tools name two primaries, value: 0.95 }
+      after: { text: 1 primary · 2 round trips to decide, value: 0.2 }
+    lens:
+      need: 1
+      needLabel: Very rare
+      note: 'Node.js programs are clients of a consensus service too. The `etcd3` package builds the transaction with `if`, `then` and `commit`. If the code needs a primary for longer than one decision, use its election or a lease, and check the lease before you act.'
+      seenIn: '`Etcd3.if` and `Election` in the `etcd3` package.'
+
+  rust:
+    before:
+      file: failover.rs
+      source: |
+        // failover.rs: when the primary database fails, name the next one
+        pub const TOOL_HOSTS: &[&str] = &["ops-1"];
+
+        /// Stores the choice on a majority of five small servers.
+        pub async fn decide<S: Server>(servers: &[S], db: &str) -> Result<String, NoMajority> {
+            let mut stored = 0;
+            for s in servers {
+                if s.write("primary", db).await.is_ok() {
+                    stored += 1;
+                }
+            }
+            if stored <= servers.len() / 2 {
+                return Err(NoMajority);
+            }
+            Ok(db.to_string())
+        }
+
+        impl Store {
+            /// Runs on each server and keeps the last value it was sent.
+            pub fn write(&self, key: &str, value: &str) -> io::Result<()> {
+                let mut values = self.values.lock().unwrap();
+                values.insert(key.to_string(), value.to_string());
+                self.save(&values)
+            }
+        }
+      roles: { client: [4, 15], context: [18, 23], old: [7, 10], value: [12, 15], change: [2, 2] }
+      change:
+        - { line: 2, replace: 'pub const TOOL_HOSTS: &[&str] = &["ops-1", "ops-2"];' }
+    after:
+      file: paxos.rs
+      source: |
+        // paxos.rs: agree on one value
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Proposal {
+            pub round: u64,
+            pub value: String,
+        }
+
+        #[derive(Default)]
+        pub struct Acceptor {
+            promised: u64,
+            accepted: Option<Proposal>,
+        }
+
+        impl Acceptor {
+            /// The question: a promise to ignore older rounds, and what was accepted here.
+            pub fn prepare(&mut self, round: u64) -> Result<Option<Proposal>, Refused> {
+                if round <= self.promised {
+                    return Err(Refused);
+                }
+                self.promised = round;
+                self.save()?; // on disk before the answer goes out
+                Ok(self.accepted.clone())
+            }
+
+            /// Takes the proposal unless a newer round has asked in the meantime.
+            pub fn accept(&mut self, p: Proposal) -> Result<(), Refused> {
+                if p.round < self.promised {
+                    return Err(Refused);
+                }
+                self.promised = p.round;
+                self.accepted = Some(p);
+                self.save()
+            }
+        }
+
+        impl<P: Peer> Tool<P> {
+            /// Returns the decided value, which may be another tool's choice.
+            pub async fn decide(&mut self, db: &str) -> String {
+                for attempt in 0.. {
+                    let round = self.next_round(); // no other tool uses this number
+                    let mut promises = Vec::new();
+                    for peer in &self.peers {
+                        if let Ok(accepted) = peer.prepare(round).await {
+                            promises.push(accepted);
+                        }
+                    }
+                    if self.majority(promises.len()) {
+                        let highest = promises.into_iter().flatten().max_by_key(|p| p.round);
+                        // A reported value may be decided already, so carry it on.
+                        let value = highest.map_or_else(|| db.to_string(), |p| p.value);
+                        let p = Proposal { round, value: value.clone() };
+                        if self.majority(self.propose(p).await) {
+                            return value;
+                        }
+                    }
+                    sleep_random(attempt).await; // let another tool finish
+                }
+                unreachable!()
+            }
+        }
+      roles: { client: [37, 40], context: [42, 46], strategy: [48, 50], old: [15, 22], value: [51, 53], ask: [37, 43], promise: [15, 22], adopt: [48, 50], accept: [25, 32], answer: [51, 53] }
+    again:
+      file: failover.rs
+      source: |
+        // failover.rs: the same decision, made by etcd
+        const KEY: &str = "/orders/primary";
+
+        pub async fn decide(client: &mut Client, db: &str) -> Result<String, Error> {
+            // Writes only if the key has never been created. Safe to call again after an error.
+            let txn = Txn::new()
+                .when([Compare::create_revision(KEY, CompareOp::Equal, 0)])
+                .and_then([TxnOp::put(KEY, db, None)]);
+            if client.txn(txn).await?.succeeded() {
+                return Ok(db.to_string());
+            }
+            let resp = client.get(KEY, None).await?;
+            let kv = resp.kvs().first().expect("the key is never deleted");
+            Ok(kv.value_str()?.to_string())
+        }
+    cost:
+      before: { text: two tools name two primaries, value: 0.95 }
+      after: { text: 1 primary · 2 round trips to decide, value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: '`Option<Proposal>` says "nothing accepted yet" without a magic round 0. `flatten` skips the servers that have nothing to report, and `max_by_key` finds the newest report. For real use, take `etcd-client` for a service or a Raft library such as `openraft`.'
+      seenIn: '`Txn` and `Compare` in `etcd-client`. `raft-rs`, the library that TiKV uses.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: In round 1, servers 1, 2 and 3 accepted db-1. The tool that proposed it died before it could tell anyone. Tool 2 knows nothing of this. It picks round 2 and asks a majority.
+    nodes: [client, context]
+    edges: [client>context]
+    role: ask
+  - text: Each server that is asked promises to ignore every round below 2, and reports what it has accepted. The promise shuts out late messages from round 1.
+    nodes: [context, strategy, old]
+    edges: [old>strategy, strategy>context]
+    role: promise
+  - text: Servers 4 and 5 have nothing to report. Server 3 was in the first majority, and it reports db-1 from round 1. Tool 2 wanted db-2. It must give that up, because db-1 may be decided.
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: adopt
+  - text: Tool 2 proposes db-1 in round 2. A server accepts it unless a higher round has asked in the meantime.
+    nodes: [context, value]
+    edges: [context>value]
+    role: accept
+  - text: Three servers accept, so db-1 is decided. It was decided before, in round 1. Tool 2 has only found out what was already true.
+    nodes: [context, value]
+    edges: []
+    role: answer
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: "Three of five servers accepted a value, and the program that proposed it died. Another program asks three servers. Why does it hear about the value?"
+    options:
+      - text: Two groups of three out of five always have a server in common, and that server reports it.
+        correct: true
+        why: Right. Three and three make six, and there are only five servers.
+      - text: The five servers copy the value to each other in the background.
+        why: Nothing here relies on that. The shared server is enough, even if the others never talk to each other.
+      - text: The first program left a message for the second one.
+        why: It died before it could tell anyone. The servers are the only memory.
+  engineer:
+    question: "Your service needs one agreed primary for a database. What should you do?"
+    options:
+      - text: Use etcd, ZooKeeper or Consul, and write the choice with a condition that fails if somebody else was first.
+        correct: true
+        why: Right. The service runs a tested consensus protocol, and the condition makes your write a single safe step.
+      - text: Write Paxos yourself. The core is about fifty lines.
+        why: The core is short. Disk writes, a growing log, changing members and tests for rare message orders are the real work.
+      - text: Write the choice to three Redis servers and take whatever most of them hold.
+        why: Without the round numbers and the question first, two writers can each find a majority, one after the other.
+  deep:
+    question: "In a round, one server reports value X from round 3 and another reports value Y from round 5. Which value must be proposed?"
+    options:
+      - text: Y, the value from the highest round.
+        correct: true
+        why: Right. If X had been decided in round 3, round 5 would have heard of it and proposed X. It proposed Y, so X was not decided.
+      - text: X, because it was accepted first.
+        why: An older value may have been accepted by too few servers. The proposer of round 5 asked a majority and could not have missed a decided X.
+      - text: Neither, because the servers disagree.
+        why: Differing reports are normal. They come from rounds that did not finish. The rule on the highest round settles them.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Proposer
+      example: the failover tool, or the leader in Multi-Paxos
+      job: Picks a round, asks a majority, and proposes the value that the answers allow.
+    - role: Acceptor
+      example: one of five servers
+      job: Remembers the highest round it promised and the last proposal it accepted. Both are on disk.
+    - role: Round
+      example: Paxos calls it a proposal number or ballot, Raft a term, Zab an epoch
+      job: Orders the attempts, so that old messages can be recognised and refused.
+    - role: Learner
+      example: the clients, or the state machine that applies commands
+      job: Finds out what was decided.
+  useWhen:
+    - Exactly one answer must hold for everyone, such as who is the primary, who holds a lock, or the order of writes.
+    - The answer must survive the loss of a minority of the servers.
+    - Through a ready-made service or database, in nearly every case.
+  avoidWhen:
+    - A single database already holds the fact. A unique constraint is simpler.
+    - Copies may differ for a while and can be merged later.
+    - The servers are far apart and every request would wait for a majority across that distance.
+  tradeoffs:
+    - A majority must be reachable. With three of five servers down, nothing is decided, and nothing wrong is decided.
+    - Every decision costs at least one round trip to a majority, and a write to disk on each of its servers.
+    - More servers tolerate more failures and make each decision a little slower.
+  lookalikes:
+    - name: Two-phase commit
+      how: Every participant must say yes, and a lost coordinator can block them all. Consensus needs a majority only, and lets anyone continue.
+    - name: Quorum reads and writes
+      how: The same overlap, used to find the newest copy. Without rounds and promises, two writers at the same time can still both succeed.
+    - name: Primary with a lease
+      how: Uses consensus once, to pick the holder, and then works without it until the lease ends.
+---
+
+## [concept] Paxos and the consensus family
+
+**Any two majorities of the same servers share at least one member. That member remembers what the earlier majority accepted, and tells the later one. Every protocol in this family is built on this.**
+
+<Term id="ds-paxos">Paxos</Term> uses it to agree on a single value. A <Term id="ds-proposer">proposer</Term> first asks a majority what they have accepted so far. If anyone reports a value, the proposer has to go on with that value. Only if nobody does may it propose its own.
+
+<Depth level={2}>
+Each attempt has a number, the <Term id="ds-ballot">round</Term>. A server that answers a question in round 7 also promises to refuse everything from lower rounds. Without the promise, a slow message from round 5 could still arrive and change what the server had just reported.
+
+You have seen the same fact in [Raft](/distributed-systems/raft-log-replication/). There, a vote is the question, and the <Term id="raft-term">term</Term> is the round. The difference is in what the shared server does. In Paxos it hands over the value. In Raft it refuses to vote for a candidate that does not have it.
+</Depth>
+
+<Depth level={3}>
+"Decided" is a fact that no server may know. It becomes true at the moment the third of five servers accepts, even if every answer is lost. A later round cannot tell "decided" from "nearly decided" by its answers: server 3 reports the same thing in both cases. So it treats a reported value as decided. That is always safe, and it finishes the job if it was not.
+
+A round can fail for bad timing alone, and it has been proved that no protocol can rule this out in a network without time limits. [Failure models and impossibility](/distributed-systems/failure-models-and-impossibility/) covers that. Paxos stays correct whatever the timing, and it makes progress when the timing is good.
+</Depth>
+
+## [problem] A tool that names the primary
+
+A company runs an order database with two standbys. When the primary fails, a small tool picks the next one and stores the choice on five servers. All applications look there. The tool counts the choice as made once three servers have stored it.
+
+<Depth level={2}>
+With one tool this works. If a server is down, the other four are enough. The rule "a majority has it" sounds like consensus, and it has the right number in it.
+</Depth>
+
+<Depth level={3}>
+Each server keeps the last value it was sent. It has no idea whether that value came from an old attempt or a new one, and it does not say what it had before. So the information that a second writer would need is there, and it is overwritten without a word.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the failover tool runs on one machine, and that machine was down during the last outage. Run it on two.
+
+The marked line adds the second machine. In the next failover both tools act. The first stores db-1 on servers 1, 2 and 3 and reports success. The second stores db-2 on servers 3, 4 and 5 and reports success as well. Both had a majority. Two databases now take writes as primary.
+
+<Depth level={2}>
+Server 3 was in both majorities. It had db-1 when db-2 arrived, and it was the only one who could have said so. Nobody asked, and it stored the new value.
+
+Refusing the second value is not enough either. If each server simply keeps the first value it gets, two tools at the same time can end with two servers each and one server down. Then nobody has a majority, and nobody can change their mind. The servers have to be able to change a value, and only when it is certain that no majority has accepted another one.
+</Depth>
+
+<Depth level={3}>
+The same tool has a quieter fault. It can store its value on two servers and then crash. No majority exists, but a reader that asks those two sees db-1. After the next attempt it sees db-2. A decision needs an answer to "is this final?", and a plain store does not give one.
+</Depth>
+
+## [morph] Ask first, then propose
+
+Drag the slider. The single write becomes two steps, and the server that is in both majorities gets a job: it reports what it has accepted.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Two round trips are the price of one decision. A system that makes many decisions avoids the first one. In <Term id="ds-multi-paxos">Multi-Paxos</Term> a proposer asks once, for all future decisions, and then acts as the leader. From then on each decision takes one round trip, as in Raft.
+
+Two tools can also keep each other from finishing, because each new question cancels the other's proposal. Waiting for a random time between attempts makes that rare, and a single leader avoids it.
+</Depth>
+
+<Depth level={3}>
+Why the value of the highest round, and not the most common one? Suppose X was decided in round 3. Every later round asked a majority, and each of those included a server that had accepted X in round 3 or a later proposal. By induction every later proposal is X. So the highest report is X if anything was decided.
+
+The proof uses the overlap in one place only: a majority that is asked must meet each majority that accepted. Flexible Paxos draws the conclusion that the two groups may have different sizes, as long as they always meet. With <Term id="ds-flexible-quorum">flexible quorums</Term>, ten servers could decide with 3 and need 8 to change the leader.
+</Depth>
+
+## [walk] Follow round 2
+
+Round 1 decided db-1, and its tool died without telling anyone. Follow the second tool, which prefers db-2. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The save before the answer is part of the protocol. A server that promises, crashes and comes back without the promise could accept an old proposal, and then the overlap proves nothing. The same goes for the round numbers of a tool. After a restart it must not use one again. One common scheme gives each tool its own share of the numbers, such as odd and even, and keeps the last one on disk.
+</Depth>
+
+## [again] The same decision, with etcd
+
+Both tools act again. Each sends etcd one transaction: if the key has never been created, set it. One of them succeeds. The other is told that the key exists, reads it, and uses the same primary. The five servers and the rounds are still there, inside etcd.
+
+<Depth level={2}>
+This is how you will use consensus in practice. The condition and the write have to be in one transaction. A read followed by a write brings the old problem back, now in front of a perfectly good consensus service.
+
+A call can also time out after etcd has carried it out. That is why the function may be called again: it then finds the key and returns the value that was decided.
+</Depth>
+
+<Depth level={3}>
+A primary changes over time, so a real tool goes further. For the next failover it replaces the value only if the key's `ModRevision` is still the one it read. And the old primary has to be stopped, because it may be cut off and unaware. [Leases and fencing tokens](/distributed-systems/leader-election-and-fencing/) cover that part. Consensus decides who it is. It does not make the others listen.
+</Depth>
+
+## [play] Two tools, five servers
+
+You carry the messages. Choose the servers that a tool can reach, let it ask, and let it propose. Try to make the two tools decide different databases.
+
+## [lens] How each language does it
+
+Your language decides how you talk to a consensus service, and hardly ever how you build one. The code on this page shows the core of the protocol. Look at it to understand the services, and use the version in the section before this one.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+What is missing here is most of the work: a log of many decisions, snapshots, adding and removing servers, reads that do not return old data, and tests that try millions of message orders. Each of these has cost experienced teams serious bugs.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-paxos-and-consensus-landscape" />
+
+### The family
+
+| Protocol | How the shared server is used | You meet it in |
+|---|---|---|
+| Paxos | It reports the value, and the proposer must adopt it. | Lightweight transactions in Cassandra |
+| Multi-Paxos | The same, asked once by a leader for all later decisions. | Spanner runs Paxos for each split of the data |
+| Raft | It refuses to elect a leader whose log is behind its own. | etcd |
+| <Term id="ds-zab">Zab</Term> | The new leader must have seen the newest entry among its followers, and brings them up to date before it starts. | ZooKeeper |
+| PBFT | Servers may lie, so groups must share enough members that one of them is honest. | Systems whose members do not trust each other |
+
+The first four assume that servers stop or are slow, and never send false answers. PBFT also handles a <Term id="byzantine-fault">Byzantine fault</Term>. To survive f lying servers it needs 3f + 1 in all, where the others need 2f + 1 to survive f that stop.
