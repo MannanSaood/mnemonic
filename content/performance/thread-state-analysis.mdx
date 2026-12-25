@@ -1,0 +1,695 @@
+---
+title: Thread state analysis
+track: performance
+group: Measuring
+order: 15
+summary: A thread always is in one state. It runs, it is ready and waits for a CPU, or it waits for something else. Add up the time per state, and the biggest part tells you where to look.
+intent: Split the time of a slow request by thread state before choosing a tool or a fix, because a fix can only shorten the state it touches.
+changeRequest: Billing night takes six hours, at 400 ms an invoice. Make the rendering faster.
+languages: [go, python, typescript, rust]
+glossary: [thread-state, runnable-thread, run-queue-latency, off-cpu-time, lock-contention, voluntary-context-switch, uninterruptible-sleep]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/counters-tracing-profiling, performance/cpu-run-queue]
+skills: [observability, concurrency]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-thread-state-analysis
+  scenarios:
+    - try: "Make your prediction, then press Render twice as fast for worker A."
+      notice: "Still 400 ms. Split the time by state: the 25 ms saved came back as waiting for the lock."
+    - try: "In worker A, press Fetch outside the lock."
+      notice: "400 ms drops to 135 ms, with the same CPUs and the same rendering code."
+    - try: "Compare the CPU in use for workers A and C, then split the time of both."
+      notice: "Both show 25%. One waits for a lock and one for the network. No CPU graph can tell them apart."
+    - try: "Press Twice the workers in each of the four."
+      notice: "A and B take twice as long per invoice and finish no more of them. C and D take as long as before and finish twice as many."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 116, h: 52, title: Worker, sub: one thread }
+      after:  { x: 12, y: 30, w: 116, h: 52, title: Worker, sub: one thread }
+    - id: context
+      kind: context
+      before: { x: 200, y: 18, w: 270, h: 236, title: One invoice, sub: 400 ms by the clock }
+      after:  { x: 12, y: 190, w: 116, h: 56, title: Log line, sub: a sum per state }
+    - id: lock
+      kind: concrete
+      before: { x: 220, y: 70, w: 230, h: 44, title: logo, sub: small }
+      after:  { x: 396, y: 142, w: 152, h: 46, title: Waits, sub: "lock: 265 ms" }
+    - id: run
+      kind: concrete
+      appears: change
+      before: { x: 220, y: 126, w: 230, h: 44, title: render, sub: "50 ms, now 25" }
+      after:  { x: 396, y: 14, w: 152, h: 46, title: Running, sub: "on a CPU: 50 ms" }
+    - id: net
+      kind: concrete
+      before: { x: 220, y: 182, w: 230, h: 44, title: upload, sub: 60 ms }
+      after:  { x: 396, y: 206, w: 152, h: 46, title: Waits, sub: "network: 85 ms" }
+    - id: ready
+      kind: concrete
+      appears: after
+      before: { x: 396, y: 78, w: 152, h: 46, title: "" }
+      after:  { x: 396, y: 78, w: 152, h: 46, title: Ready, sub: "no free CPU: 0 ms" }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 194, y: 104, w: 130, h: 56, title: "" }
+      after:  { x: 194, y: 104, w: 130, h: 56, title: State, sub: one at a time }
+  edges:
+    - { from: client, to: strategy }
+    - { from: strategy, to: run }
+    - { from: strategy, to: ready }
+    - { from: strategy, to: lock }
+    - { from: strategy, to: net }
+    - { from: strategy, to: context }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: worker.go
+      source: |
+        // worker.go: 16 of these run, one invoice each at a time
+        func (w *Worker) handle(ctx context.Context, inv Invoice) error {
+            start := time.Now()
+            logo, err := w.logos.Get(ctx, inv.Tenant)
+            if err != nil {
+                return err
+            }
+            pdf := render(inv, logo, flate.BestCompression) // 50 ms of CPU
+            if err := w.store.Put(ctx, inv.Key(), pdf); err != nil {
+                return err
+            }
+            slog.Info("invoice done", "took", time.Since(start))
+            return nil
+        }
+
+        func (l *Logos) Get(ctx context.Context, tenant string) ([]byte, error) {
+            l.mu.Lock()
+            defer l.mu.Unlock()
+            if logo, ok := l.byTenant[tenant]; ok {
+                return logo, nil
+            }
+            logo, err := l.store.Get(ctx, "logos/"+tenant)
+            if err == nil {
+                l.byTenant[tenant] = logo
+            }
+            return logo, err
+        }
+      roles: { client: [2, 14], context: [12, 12], lock: [16, 27], run: [8, 8], net: [9, 11] }
+      change:
+        - { line: 8, replace: "    pdf := render(inv, logo, flate.BestSpeed) // 25 ms of CPU" }
+    after:
+      file: worker.go
+      source: |
+        // worker.go
+        // threadTimes: how long this thread has run, and been ready with no CPU free.
+        func threadTimes() (run, ready time.Duration) {
+            b, _ := os.ReadFile("/proc/thread-self/schedstat")
+            fmt.Sscan(string(b), &run, &ready) // both in nanoseconds
+            return run, ready
+        }
+
+        // The worker calls runtime.LockOSThread first, so its goroutine stays on one thread.
+        func (w *Worker) handle(ctx context.Context, inv Invoice) error {
+            start := time.Now()
+            run0, ready0 := threadTimes()
+            if err := w.process(ctx, inv); err != nil { // logo, render, upload
+                return err
+            }
+            run1, ready1 := threadTimes()
+            took, run, ready := time.Since(start), run1-run0, ready1-ready0
+            slog.Info("invoice done", "took", took,
+                "running", run, "ready", ready, "waiting", took-run-ready)
+            return nil
+        }
+
+        func (l *Logos) Get(ctx context.Context, tenant string) ([]byte, error) {
+            l.mu.Lock()
+            logo, ok := l.byTenant[tenant]
+            l.mu.Unlock()
+            if ok {
+                return logo, nil
+            }
+            logo, err := l.store.Get(ctx, "logos/"+tenant) // no lock held here
+            if err != nil {
+                return nil, err
+            }
+            l.mu.Lock()
+            l.byTenant[tenant] = logo
+            l.mu.Unlock()
+            return logo, nil
+        }
+      roles: { client: [9, 21], context: [18, 19], strategy: [2, 7], lock: [23, 37], run: [13, 13], net: [30, 30], ready: [4, 5], begin: [11, 12], sum: [16, 19], hunt: [30, 30], fix: [24, 36] }
+    again:
+      file: logos_test.go
+      source: |
+        // logos_test.go: fetches for different tenants must overlap
+        type meetingStore struct{ started sync.WaitGroup }
+
+        func (s *meetingStore) Get(_ context.Context, key string) ([]byte, error) {
+            s.started.Done()
+            s.started.Wait() // go on only when all 16 fetches have started
+            return []byte(key), nil
+        }
+
+        func TestLogosDoNotQueue(t *testing.T) {
+            store := &meetingStore{}
+            store.started.Add(16)
+            logos := NewLogos(store)
+            var wg sync.WaitGroup
+            for i := range 16 {
+                wg.Go(func() {
+                    if _, err := logos.Get(t.Context(), fmt.Sprint("tenant-", i)); err != nil {
+                        t.Error(err)
+                    }
+                })
+            }
+            wg.Wait() // with the lock held during a fetch: all goroutines are asleep - deadlock!
+        }
+    cost:
+      before: { text: "400 ms an invoice, with faster code too", value: 0.9 }
+      after: { text: "135 ms an invoice, same rendering", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: Two schedulers
+      note: 'A goroutine has states of its own: running, runnable and waiting. A waiting goroutine normally frees its thread, so the thread''s numbers describe the program and not one request. Either tie the goroutine to a thread, as here, or read the goroutine states from an execution trace. The block and mutex profiles name the line that waits.'
+      seenIn: '`go tool trace`. The `block` and `mutex` profiles in `runtime/pprof`. The wait reason in a goroutine dump, such as `[sync.Mutex.Lock]`.'
+
+  python:
+    before:
+      file: worker.py
+      source: |
+        # worker.py: 16 threads run this, one invoice each at a time
+        def handle(inv: Invoice) -> None:
+            start = time.perf_counter()
+            logo = logos.get(inv.tenant)
+            pdf = render(inv, logo, level=9)  # 50 ms of CPU, outside the GIL
+            store.put(inv.key, pdf)
+            log.info("invoice done took=%.3f", time.perf_counter() - start)
+
+
+        class Logos:
+            def __init__(self, store: Store) -> None:
+                self._store = store
+                self._lock = threading.Lock()
+                self._by_tenant: dict[str, bytes] = {}
+
+            def get(self, tenant: str) -> bytes:
+                with self._lock:
+                    if tenant not in self._by_tenant:
+                        self._by_tenant[tenant] = self._store.get(f"logos/{tenant}")
+                    return self._by_tenant[tenant]
+      roles: { client: [2, 7], context: [7, 7], lock: [16, 20], run: [5, 5], net: [6, 6] }
+      change:
+        - { line: 5, replace: "    pdf = render(inv, logo, level=1)  # 25 ms of CPU" }
+    after:
+      file: worker.py
+      source: |
+        # worker.py
+        def thread_times() -> tuple[int, int]:
+            """Nanoseconds this thread has run, and been ready with no CPU free."""
+            stat = Path("/proc/thread-self/schedstat").read_text().split()
+            return int(stat[0]), int(stat[1])
+
+
+        def handle(inv: Invoice) -> None:
+            start = time.perf_counter_ns()
+            run0, ready0 = thread_times()
+            process(inv)  # logo, render, upload
+            run1, ready1 = thread_times()
+
+            took = time.perf_counter_ns() - start
+            run, ready = run1 - run0, ready1 - ready0
+            log.info(
+                "invoice done took=%d running=%d ready=%d waiting=%d",
+                *(ns // 1_000_000 for ns in (took, run, ready, took - run - ready)),
+            )
+
+
+        class Logos:
+            def __init__(self, store: Store) -> None:
+                self._store = store
+                self._lock = threading.Lock()
+                self._by_tenant: dict[str, bytes] = {}
+
+            def get(self, tenant: str) -> bytes:
+                with self._lock:
+                    logo = self._by_tenant.get(tenant)
+                if logo is None:
+                    logo = self._store.get(f"logos/{tenant}")  # no lock held here
+                    with self._lock:
+                        self._by_tenant[tenant] = logo
+                return logo
+      roles: { client: [8, 19], context: [16, 19], strategy: [2, 5], lock: [28, 35], run: [11, 11], net: [32, 32], ready: [4, 5], begin: [9, 10], sum: [12, 19], hunt: [32, 32], fix: [29, 35] }
+    again:
+      file: test_logos.py
+      source: |
+        # test_logos.py: fetches for different tenants must overlap
+        class MeetingStore:
+            def __init__(self) -> None:
+                self._all_started = threading.Barrier(16)
+
+            def get(self, key: str) -> bytes:
+                self._all_started.wait(timeout=10)  # go on only when all 16 fetches have started
+                return key.encode()
+
+
+        def test_logos_do_not_queue():
+            logos = Logos(MeetingStore())
+            tenants = [f"tenant-{i}" for i in range(16)]
+
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                # BrokenBarrierError if the lock is held during a fetch
+                assert len(list(pool.map(logos.get, tenants))) == 16
+    cost:
+      before: { text: "400 ms an invoice, with faster code too", value: 0.9 }
+      after: { text: "135 ms an invoice, same rendering", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: The GIL is a lock
+      note: 'A Python thread that waits for the GIL sleeps, so the kernel counts it as waiting and not as ready. Many threads with little running time and much waiting may all want the GIL. `py-spy dump --native` shows where each thread stands. Large waits with the GIL free point to your own locks or to I/O.'
+      seenIn: '`time.thread_time` for the running part. `py-spy dump`. `faulthandler.dump_traceback`, which prints every thread''s stack.'
+
+  typescript:
+    before:
+      file: worker.ts
+      source: |
+        // worker.ts: 16 of these loops run in one process, one invoice each at a time
+        export async function handle(inv: Invoice): Promise<void> {
+          const start = performance.now();
+          const logo = await logos.get(inv.tenant);
+          const pdf = await render(inv, logo, { level: 9 }); // 50 ms on the libuv pool
+          await store.put(inv.key, pdf);
+          log.info({ took: performance.now() - start }, "invoice done");
+        }
+
+        export class Logos {
+          private mutex = new Mutex(); // from async-mutex
+          private byTenant = new Map<string, Buffer>();
+          constructor(private store: Store) {}
+
+          get(tenant: string): Promise<Buffer> {
+            return this.mutex.runExclusive(async () => {
+              let logo = this.byTenant.get(tenant);
+              if (!logo) {
+                logo = await this.store.get(`logos/${tenant}`);
+                this.byTenant.set(tenant, logo);
+              }
+              return logo;
+            });
+          }
+        }
+      roles: { client: [2, 8], context: [7, 7], lock: [15, 24], run: [5, 5], net: [6, 6] }
+      change:
+        - { line: 5, replace: "  const pdf = await render(inv, logo, { level: 1 }); // 25 ms on the libuv pool" }
+    after:
+      file: worker.ts
+      source: |
+        // worker.ts
+        /** An invoice has no thread of its own here, so time each await instead. */
+        function stopwatch(): () => number {
+          let last = performance.now();
+          return () => {
+            const lap = performance.now() - last;
+            last += lap;
+            return Math.round(lap);
+          };
+        }
+
+        export async function handle(inv: Invoice): Promise<void> {
+          const lap = stopwatch();
+          const loop = performance.eventLoopUtilization();
+          const logo = await logos.get(inv.tenant);
+          const logoMs = lap();
+          const pdf = await render(inv, logo, { level: 9 });
+          const renderMs = lap();
+          await store.put(inv.key, pdf);
+          const uploadMs = lap();
+          // The main thread's own share: how much of this time was it running JavaScript?
+          const loopBusy = performance.eventLoopUtilization(loop).utilization;
+          log.info({ logoMs, renderMs, uploadMs, loopBusy }, "invoice done");
+        }
+
+        export class Logos {
+          private byTenant = new Map<string, Promise<Buffer>>();
+          constructor(private store: Store) {}
+
+          get(tenant: string): Promise<Buffer> {
+            let logo = this.byTenant.get(tenant);
+            if (!logo) {
+              logo = this.store.get(`logos/${tenant}`); // no lock: only this tenant waits
+              logo.catch(() => this.byTenant.delete(tenant));
+              this.byTenant.set(tenant, logo);
+            }
+            return logo;
+          }
+        }
+      roles: { client: [12, 24], context: [23, 23], strategy: [2, 10], lock: [26, 39], run: [17, 18], net: [19, 20], ready: [21, 22], begin: [13, 14], sum: [15, 23], hunt: [15, 16], fix: [30, 38] }
+    again:
+      file: logos.test.ts
+      source: |
+        // logos.test.ts: fetches for different tenants must overlap
+        test("logos do not queue", { timeout: 10_000 }, async () => {
+          let started = 0;
+          const all = Promise.withResolvers<void>();
+          const logos = new Logos({
+            get: async (key) => {
+              if (++started === 16) all.resolve();
+              await all.promise; // go on only when all 16 fetches have started
+              return Buffer.from(key);
+            },
+          });
+          const tenants = Array.from({ length: 16 }, (_, i) => `tenant-${i}`);
+
+          await Promise.all(tenants.map((t) => logos.get(t)));
+
+          assert.equal(started, 16);
+        });
+    cost:
+      before: { text: "400 ms an invoice, with faster code too", value: 0.9 }
+      after: { text: "135 ms an invoice, same rendering", value: 0.3 }
+    lens:
+      need: 2
+      needLabel: Time the awaits
+      note: 'Many invoices share one JavaScript thread, so thread states say nothing about a single invoice. The time between start and end of an `await` takes their place. Two waits hide in it: a promise that is done but cannot continue because the loop is busy, and a job queued for one of the libuv pool threads, four by default. Event loop utilization shows the first.'
+      seenIn: '`performance.eventLoopUtilization`. `monitorEventLoopDelay`. Spans in OpenTelemetry, which are timed awaits.'
+
+  rust:
+    before:
+      file: worker.rs
+      source: |
+        // worker.rs: 16 threads run this, one invoice each at a time
+        fn handle(&self, inv: &Invoice) -> io::Result<()> {
+            let start = Instant::now();
+            let logo = self.logos.get(&inv.tenant)?;
+            let pdf = render(inv, &logo, Compression::best()); // 50 ms of CPU
+            self.store.put(&inv.key(), &pdf)?;
+            info!(took = ?start.elapsed(), "invoice done");
+            Ok(())
+        }
+
+        impl Logos {
+            pub fn get(&self, tenant: &str) -> io::Result<Arc<[u8]>> {
+                let mut by_tenant = self.by_tenant.lock().unwrap();
+                if let Some(logo) = by_tenant.get(tenant) {
+                    return Ok(Arc::clone(logo));
+                }
+                let logo = self.store.get(&format!("logos/{tenant}"))?;
+                by_tenant.insert(tenant.to_owned(), Arc::clone(&logo));
+                Ok(logo)
+            }
+        }
+      roles: { client: [2, 9], context: [7, 7], lock: [12, 20], run: [5, 5], net: [6, 6] }
+      change:
+        - { line: 5, replace: "    let pdf = render(inv, &logo, Compression::fast()); // 25 ms of CPU" }
+    after:
+      file: worker.rs
+      source: |
+        // worker.rs
+        /// How long this thread has run, and been ready with no CPU free.
+        fn thread_times() -> io::Result<(Duration, Duration)> {
+            let stat = fs::read_to_string("/proc/thread-self/schedstat")?;
+            let mut ns = stat.split_whitespace().map(|f| f.parse().unwrap_or(0));
+            let mut next = || Duration::from_nanos(ns.next().unwrap_or(0));
+            Ok((next(), next()))
+        }
+
+        fn handle(&self, inv: &Invoice) -> io::Result<()> {
+            let start = Instant::now();
+            let (run0, ready0) = thread_times()?;
+            self.process(inv)?; // logo, render, upload
+            let (run1, ready1) = thread_times()?;
+
+            let took = start.elapsed();
+            let (run, ready) = (run1 - run0, ready1 - ready0);
+            let waiting = took.saturating_sub(run + ready);
+            info!(?took, ?run, ?ready, ?waiting, "invoice done");
+            Ok(())
+        }
+
+        impl Logos {
+            pub fn get(&self, tenant: &str) -> io::Result<Arc<[u8]>> {
+                let known = self.by_tenant.lock().unwrap().get(tenant).cloned();
+                if let Some(logo) = known {
+                    return Ok(logo);
+                }
+                let logo = self.store.get(&format!("logos/{tenant}"))?; // no lock held here
+                self.by_tenant.lock().unwrap().insert(tenant.to_owned(), Arc::clone(&logo));
+                Ok(logo)
+            }
+        }
+      roles: { client: [10, 21], context: [19, 19], strategy: [2, 8], lock: [24, 32], run: [13, 13], net: [29, 29], ready: [4, 7], begin: [11, 12], sum: [14, 19], hunt: [29, 29], fix: [25, 31] }
+    again:
+      file: worker.rs (tests)
+      source: |
+        // worker.rs, mod tests: fetches for different tenants must overlap
+        struct MeetingStore(Barrier);
+
+        impl Store for MeetingStore {
+            fn get(&self, key: &str) -> io::Result<Arc<[u8]>> {
+                self.0.wait(); // go on only when all 16 fetches have started
+                Ok(Arc::from(key.as_bytes()))
+            }
+        }
+
+        #[test]
+        fn logos_do_not_queue() {
+            let logos = Logos::new(MeetingStore(Barrier::new(16)));
+            thread::scope(|s| {
+                for i in 0..16 {
+                    let logos = &logos;
+                    s.spawn(move || logos.get(&format!("tenant-{i}")).unwrap());
+                }
+            }); // hangs here if the lock is held during a fetch
+        }
+    cost:
+      before: { text: "400 ms an invoice, with faster code too", value: 0.9 }
+      after: { text: "135 ms an invoice, same rendering", value: 0.3 }
+    lens:
+      need: 3
+      needLabel: Read them directly
+      note: 'A `std::thread` is a kernel thread, so the three numbers describe your code exactly. Under Tokio a task moves between threads and shares them with others. There, `tokio-metrics` splits a task''s time into being polled, being scheduled and being idle, which is the same idea one level up.'
+      seenIn: '`tokio-console`. `tokio_metrics::TaskMonitor`. `parking_lot`''s optional deadlock detector, which looks at waiting threads.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "An invoice starts. The code notes the clock and two totals that the kernel keeps for this thread: time spent running, and time spent ready with no CPU free."
+    nodes: [client, strategy]
+    edges: [client>strategy]
+    role: begin
+  - text: "The worker asks for a logo. Another thread holds the lock, so this one sleeps for about 265 ms. It uses no CPU and no profiler sample ever sees it."
+    nodes: [strategy, lock]
+    edges: [strategy>lock]
+    role: fix
+  - text: "It gets the lock and fetches the logo, which takes 25 ms of network time. The 15 threads behind it wait for all of that."
+    nodes: [strategy, lock, net]
+    edges: [strategy>net]
+    role: hunt
+  - text: "Rendering runs for 50 ms. Six of the eight CPUs are idle, so the thread is hardly ever ready without getting one."
+    nodes: [strategy, run, ready]
+    edges: [strategy>run, strategy>ready]
+    role: run
+  - text: "The invoice is done. Of 400 ms, 50 were spent running, about 0 ready and 350 waiting. The next question is what it waits for. Faster rendering could never have been the answer."
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: sum
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A request takes 400 ms. Its thread was running for 50 ms and waiting for the rest. Which change can help most?
+    options:
+      - text: One that shortens or removes the wait.
+        correct: true
+        why: Right. 350 of the 400 ms are waiting. Find out what the thread waits for and work on that.
+      - text: Faster code in the request.
+        why: Code runs for 50 ms. Even code that takes no time at all leaves 350 ms.
+      - text: More CPUs.
+        why: More CPUs help threads that are ready and find none free. This thread was not ready. It was waiting for something else.
+  engineer:
+    question: "`pidstat -w` shows many involuntary context switches for a service's threads. What does that suggest?"
+    options:
+      - text: The threads lose the CPU while they still want it, so look at the run queue and the CPU limit.
+        correct: true
+        why: Right. An involuntary switch means that the kernel took the CPU away from a thread that could go on. Many of them point to too little CPU for the threads that want it.
+      - text: The threads wait for the network a lot.
+        why: A thread that waits gives up the CPU itself. The kernel counts that as a voluntary switch.
+      - text: Several threads want the same lock.
+        why: A thread that waits for a lock goes to sleep, which is a voluntary switch.
+  deep:
+    question: A CPU flame graph of the service looks fine, and the service is slow. How do you find the code that waits?
+    options:
+      - text: Record the stack when a thread leaves the CPU, and add up the time until it comes back.
+        correct: true
+        why: Right. That is an off-CPU profile. The stack at the moment of leaving names the call that waits, and the time comes from the pair of scheduler events.
+      - text: Sample the CPU at a higher rate.
+        why: A CPU profiler samples threads that run. A waiting thread is not running at any rate.
+      - text: Read the state column in ps once.
+        why: It shows the state at one moment, with no time and no stack. A lock and a network wait both show as S.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Running
+      example: "schedstat, field 1"
+      job: The thread executes on a CPU, in your code or in the kernel. Next tool, a CPU profile.
+    - role: Ready
+      example: "schedstat, field 2"
+      job: The thread could run and no CPU is free, or its CPU quota is used up. Next, run-queue latency and cpu.stat.
+    - role: Waiting for a lock
+      example: { go: mutex and block profiles, python: py-spy dump, typescript: a timed await, rust: offcputime }
+      job: Another thread has to finish first. Next, who holds the lock and what it does.
+    - role: Waiting for I/O
+      example: "offcputime, strace -T"
+      job: Disk or network. Next, a trace of the call, or the disk's own latency.
+    - role: Idle
+      example: waiting for the next job
+      job: No work to do. Leave it out of the sum, or a quiet service looks like a slow one.
+  useWhen:
+    - A request is slow and you do not know yet if it is a matter of CPU.
+    - A CPU profile looks harmless and the latency is still bad.
+    - Somebody proposes more CPUs, more threads or faster code. The states tell which of them can work.
+  avoidWhen:
+    - One request moves through many threads or services. Distributed tracing follows the request, and a thread's states do not.
+    - You already know the state, for example from a full CPU and a long run queue. Go to the next tool.
+  tradeoffs:
+    - Two small reads from /proc per request are cheap, and they cannot tell a lock from a disk. Off-CPU profiling can, and it hooks every context switch.
+    - Averages per state hide the slow requests. Log the split per request, or keep a histogram for each state.
+    - Time that a thread waits for work also counts as waiting. Measure from the start of a job to its end.
+  lookalikes:
+    - name: CPU profiling
+      how: Shows which code runs during the running part. It says nothing about the other states.
+    - name: The USE method
+      how: Goes through the resources of a host and asks if they are full. Thread states start from the slow request and lead to a resource.
+    - name: Distributed tracing
+      how: Splits a request by operation. Thread states split it by reason. A slow span still needs the reason.
+---
+
+## [concept] Where the time went
+
+**A thread is in one <Term id="thread-state">state</Term> at any moment. It is running, or ready with no CPU free, or waiting for something. The time of a slow request is the sum of these, so you can split it and look at the biggest part.**
+
+A fix only shortens the state it touches. Faster code shortens running. More CPUs shorten the time spent ready. Neither does anything for a thread that waits for a lock or for another machine.
+
+<Depth level={2}>
+Do the split first, because each state has its own tool. Much running calls for a CPU profile. Much time <Term id="runnable-thread">ready</Term> means the CPUs or the CPU limit are full. Much waiting needs one more question: for a lock, for the disk or for the network?
+</Depth>
+
+<Depth level={3}>
+The kernel has fewer names than you would like. `R` covers both running and ready. `S` is sleeping, for a lock, for a socket and for want of work alike. `D` is <Term id="uninterruptible-sleep">uninterruptible sleep</Term>, often a disk. So the state letter alone does not settle it. You need the time per state, and the stack for the waits.
+</Depth>
+
+## [problem] A worker that logs how long it took
+
+On billing night, 16 worker threads turn orders into invoices. Each one gets the tenant's logo, renders a PDF, and uploads it. At the end it logs one number, the time the invoice took. It says 400 ms.
+
+The logos are cached. There is one invoice per tenant, so on this night nearly every logo is new.
+
+<Depth level={2}>
+The host has 8 CPUs and uses 2 of them. Rendering is the only part that looks like work, and everyone knows that compression is expensive. So it gets the blame.
+</Depth>
+
+<Depth level={3}>
+The lock around the cache is there for a good reason, because a map must not be changed by two threads at once. In a normal week every logo is already there and the lock is held for well under a microsecond. Nobody has ever seen it in a profile.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** billing night takes six hours, at 400 ms an invoice. Make the rendering faster.
+
+The marked line does that. A lighter compression level cuts rendering from 50 ms to 25 ms, and a benchmark confirms it. The next billing night takes six hours, at 400 ms an invoice.
+
+<Depth level={2}>
+The threads queue for the lock, and each holds it for the 25 ms that a fetch takes. With 16 of them, a thread gets its turn every 16 × 25 = 400 ms, whatever it does in between. The time saved while rendering is spent in the queue.
+</Depth>
+
+<Depth level={3}>
+The lock lets 40 invoices a second through, and that is the limit of the whole program. By [Little's law](/performance/queues-and-utilisation/), 16 invoices in progress at 40 a second take 0.4 s each. Twice as many threads would take 0.8 s each and finish no more.
+</Depth>
+
+## [morph] Split the 400 ms
+
+Drag the slider. The one number becomes four, one for each state a thread can be in.
+
+The worker now reads two totals before and after each invoice. The rest of the time was spent waiting. The log line changes from "took 400 ms" to "running 50, ready 0, waiting 350", and that rules out both faster code and more CPUs.
+
+<Depth level={2}>
+The code also contains the fix that follows from it. The logo is fetched with no lock held. Two threads may fetch the same logo at the same time, which costs one extra request and does no harm.
+
+<Lang only="typescript">In Node an invoice has no thread of its own, so the code times each await. The map holds promises, and callers for the same tenant share one.</Lang>
+</Depth>
+
+<Depth level={3}>
+The totals come from `schedstat`, which the kernel keeps for every thread. The running total is brought up to date when the scheduler looks at the thread, at the latest at the next timer tick, so a single short request can be off by a few milliseconds. Over many requests that evens out.
+</Depth>
+
+## [walk] One invoice, state by state
+
+One invoice in the slow version, measured the new way. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">After a wait, a goroutine also needs a free P before it goes on. That time shows up here as waiting, because the thread sleeps meanwhile. `/sched/latencies:seconds` in `runtime/metrics` has it separately.</Lang>
+<Lang only="python">`zlib` compresses without holding the GIL, so 16 threads can really render at once. Pure Python code would hold it, and the other threads would show up as waiting.</Lang>
+<Lang only="typescript">Rendering on the libuv pool uses kernel threads, and those have the states described here. `/proc/self/task` lists them all.</Lang>
+<Lang only="rust">A contended `std::sync::Mutex` spins for a short while and then sleeps in a futex wait on Linux. The spinning counts as running, the rest as waiting.</Lang>
+</Depth>
+
+## [again] The next billing night
+
+The logo is fetched outside the lock, and rendering is back at the good compression level. An invoice takes 25 + 50 + 60 = 135 ms. With 16 threads that is almost 120 a second, up from 40, and six hours become two.
+
+<Depth level={2}>
+The host now uses 6 of its 8 CPUs. If someone doubles the threads again, the time will move into the ready state. The log line will show that on the first evening.
+</Depth>
+
+<Depth level={3}>
+The test above holds the property that matters: fetches for different tenants run side by side. The lesson on [locking granularity](/concurrency/locking-granularity/) covers how much a lock should protect.
+</Depth>
+
+## [play] Four workers, 400 ms each
+
+Four teams report the same symptom. Try fixes and see which one works where, with or without looking at the threads first.
+
+## [lens] Threads, and things that only look like threads
+
+The kernel keeps states for threads. A goroutine, a coroutine or a task is something else, and its runtime has to tell you what it waits for.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+The question stays the same one level up: was this task running, ready to run, or waiting? Good runtimes answer it in those words.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-thread-state-analysis" />
+
+### On a Linux host
+
+| Question | Tool |
+|---|---|
+| Running and ready, per thread | `pidstat -t -u -p PID 1`, columns `%CPU` and `%wait` |
+| Did the threads stop by themselves, or were they stopped? | `pidstat -t -w -p PID 1`, columns `cswch/s` and `nvcswch/s` |
+| Which code waits, and how long in total? | `offcputime -p PID 10` from bcc |
+| What happened at every switch? | `perf sched record`, then `perf sched timehist` |
+
+A <Term id="voluntary-context-switch">voluntary switch</Term> is a thread that starts to wait. An involuntary one is a thread that would have liked to go on.
+
+`offcputime` records at every switch. A busy host can have more than a million scheduler events a second, so limit it to one process and a few seconds.
+
+Linux can also add up what tasks wait for: a CPU, block I/O, swapping, memory reclaim. That is delay accounting. It is off by default in current kernels, the sysctl `kernel.task_delayacct` turns it on, and it then covers tasks that start afterwards.
