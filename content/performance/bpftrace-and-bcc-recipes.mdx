@@ -1,0 +1,674 @@
+---
+title: "bpftrace recipes: ask in one line, time with two"
+track: performance
+group: Measuring
+order: 27
+summary: bpftrace turns one line into an eBPF program that answers a question about the whole host. Timing something takes two probes and a slot that joins them. Choose the wrong slot and you get a tidy histogram of wrong numbers.
+intent: Answer a question about a running host in a minute, and know when to believe the answer.
+changeRequest: The script shows that some commits wait 20 ms in fdatasync. Point it at the disk, so that we know whether the disk is the slow part.
+languages: [go, python, typescript, rust]
+glossary: [bpftrace, bpftrace-probe, start-key, latency-histogram, ebpf-map, ebpf-hook, run-queue-latency, in-kernel-aggregation]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/ebpf-hooks, performance/ebpf-maps-and-buffers]
+skills: [ebpf, debugging]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-bpftrace-and-bcc-recipes
+  scenarios:
+    - try: "Make your prediction, then switch from the system call to the disk request and keep tid."
+      notice: "The script prints 1 ms and 23 ms. The truth is 2, 22 and 22. Two answers are wrong, one is missing, and nothing warns you."
+    - try: "Store the start under the sector."
+      notice: "Three of three are right. Both disk events name the sector, whichever thread happens to be running."
+    - try: "Time the wait for a CPU, first with tid and then with the pid in the event."
+      notice: "At a wakeup, tid is the thread that wakes another one. The event calls the waiting thread pid, and later next_pid."
+    - try: "Go back to the system call and use one slot, then the fd."
+      notice: "One slot works until two calls overlap. The fd cannot work at all, because the exit event does not carry it."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 40, w: 118, h: 52, title: Start event, sub: stores time }
+      after:  { x: 12, y: 40, w: 118, h: 52, title: Start event, sub: stores time }
+    - id: end
+      kind: client
+      before: { x: 12, y: 178, w: 118, h: 52, title: End event, sub: subtracts }
+      after:  { x: 12, y: 178, w: 118, h: 52, title: End event, sub: subtracts }
+    - id: context
+      kind: context
+      before: { x: 170, y: 18, w: 230, h: 236, title: "@start", sub: a slot per thread }
+      after:  { x: 322, y: 109, w: 96, h: 52, title: "@start", sub: open pairs }
+    - id: strategy
+      kind: strategy
+      before: { x: 190, y: 74, w: 190, h: 40, title: "key: tid" }
+      after:  { x: 166, y: 109, w: 124, h: 52, title: Key, sub: both know it }
+    - id: bystander
+      kind: concrete
+      appears: change
+      before: { x: 190, y: 166, w: 190, h: 40, title: "wrong thread" }
+      after:  { x: 166, y: 204, w: 124, h: 48, title: tid, sub: a bystander }
+    - id: tool
+      kind: concrete
+      before: { x: 446, y: 109, w: 102, h: 52, title: "@ms", sub: histogram }
+      after:  { x: 446, y: 109, w: 102, h: 52, title: "@ms", sub: histogram }
+  edges:
+    - { from: client, to: strategy }
+    - { from: end, to: strategy }
+    - { from: strategy, to: context }
+    - { from: context, to: tool }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: latency.go
+      source: |
+        // latency.go: how long does something take? Linux, root, needs bpftrace.
+        const template = `
+        tracepoint:%s { @start[tid] = nsecs; }
+        tracepoint:%s /@start[tid]/ {
+          @ms = hist((nsecs - @start[tid]) / 1000000);
+          delete(@start, tid);
+        }
+        interval:s:10 { exit(); }
+        END { clear(@start); }`
+
+        var Commit = fmt.Sprintf(template, "syscalls:sys_enter_fdatasync", "syscalls:sys_exit_fdatasync")
+
+        type Bucket struct{ Min, Max, Count int64 }
+
+        // Run watches the host for ten seconds and returns the histogram.
+        func Run(ctx context.Context, script string) ([]Bucket, error) {
+            out, err := exec.CommandContext(ctx, "bpftrace", "-f", "json", "-e", script).Output()
+            if err != nil {
+                return nil, fmt.Errorf("bpftrace: %w", err)
+            }
+            for line := range bytes.Lines(out) { // one JSON object per line
+                var msg struct {
+                    Type string
+                    Data json.RawMessage
+                }
+                if json.Unmarshal(line, &msg) != nil || msg.Type != "hist" {
+                    continue
+                }
+                var maps map[string][]Bucket
+                err := json.Unmarshal(msg.Data, &maps)
+                return maps["@ms"], err
+            }
+            return nil, nil // the end event never fired
+        }
+      roles: { client: [3, 3], end: [4, 4], context: [3, 6], strategy: [3, 6], tool: [5, 5] }
+      change:
+        - { line: 11, replace: "var Commit = fmt.Sprintf(template, \"block:block_rq_issue\", \"block:block_rq_complete\")" }
+    after:
+      file: latency.go
+      source: |
+        // latency.go: how long does something take? Linux, root, needs bpftrace.
+
+        // A Recipe names two events, and what each of them calls the thing being timed.
+        type Recipe struct{ Start, StartKey, End, EndKey string }
+
+        const request = "(args.dev, args.sector)"
+
+        var (
+            Commit   = Recipe{"syscalls:sys_enter_fdatasync", "tid", "syscalls:sys_exit_fdatasync", "tid"}
+            Disk     = Recipe{"block:block_rq_issue", request, "block:block_rq_complete", request}
+            RunQueue = Recipe{"sched:sched_wakeup", "args.pid", "sched:sched_switch", "args.next_pid"}
+        )
+
+        func (r Recipe) Script() string {
+            return fmt.Sprintf(`
+        tracepoint:%s { @start[%s] = nsecs; }
+        tracepoint:%s /@start[%[4]s]/ {
+          @ms = hist((nsecs - @start[%[4]s]) / 1000000);
+          delete(@start, %[4]s);
+        }
+        interval:s:10 { exit(); }
+        END { clear(@start); }`, r.Start, r.StartKey, r.End, r.EndKey)
+        }
+
+        type Bucket struct{ Min, Max, Count int64 }
+
+        // Run watches the host for ten seconds and returns the histogram.
+        func Run(ctx context.Context, r Recipe) ([]Bucket, error) {
+            out, err := exec.CommandContext(ctx, "bpftrace", "-f", "json", "-e", r.Script()).Output()
+            if err != nil {
+                return nil, fmt.Errorf("bpftrace: %w", err)
+            }
+            for line := range bytes.Lines(out) { // one JSON object per line
+                var msg struct {
+                    Type string
+                    Data json.RawMessage
+                }
+                if json.Unmarshal(line, &msg) != nil || msg.Type != "hist" {
+                    continue
+                }
+                var maps map[string][]Bucket
+                err := json.Unmarshal(msg.Data, &maps)
+                return maps["@ms"], err
+            }
+            return nil, nil // the end event never fired
+        }
+      roles: { client: [16, 16], end: [17, 17], context: [16, 19], strategy: [3, 12], tool: [18, 18], store: [16, 16], find: [17, 17], add: [18, 19] }
+    again:
+      file: cmd/slow/main.go
+      source: |
+        // cmd/slow/main.go: which part of a slow commit is slow?
+        func main() {
+            for name, recipe := range map[string]Recipe{"commit": Commit, "disk": Disk, "cpu wait": RunQueue} {
+                buckets, err := Run(context.Background(), recipe)
+                if err != nil {
+                    log.Fatal(err)
+                }
+                for _, b := range buckets {
+                    if b.Min >= 8 && b.Count > 0 {
+                        fmt.Printf("%-8s %d-%d ms: %d\n", name, b.Min, b.Max, b.Count)
+                    }
+                }
+            }
+        }
+    cost:
+      before: { text: "disk times: 0 of 3 right", value: 1 }
+      after: { text: "disk times: 3 of 3 right", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Start here
+      note: 'Go calls bpftrace here as a separate program, which suits a debugging tool. Note `%[4]s` in the format string. It uses the end key several times. When the question has to be answered all day, write the two probes in C and load them with `cilium/ebpf`. The choice of key stays the same.'
+      seenIn: '`bpftrace -f json`, and `cilium/ebpf` with `link.Tracepoint` for the version that ships.'
+
+  python:
+    before:
+      file: latency.py
+      source: |
+        # latency.py: how long does something take? Linux, root, needs bpftrace.
+        TEMPLATE = """
+        tracepoint:%s { @start[tid] = nsecs; }
+        tracepoint:%s /@start[tid]/ {
+          @ms = hist((nsecs - @start[tid]) / 1000000);
+          delete(@start, tid);
+        }
+        interval:s:10 { exit(); }
+        END { clear(@start); }"""
+
+        COMMIT = TEMPLATE % ("syscalls:sys_enter_fdatasync", "syscalls:sys_exit_fdatasync")
+
+        def run(script: str) -> list[dict[str, int]]:
+            """Watches the host for ten seconds and returns the histogram."""
+            out = subprocess.run(["bpftrace", "-f", "json", "-e", script], check=True, stdout=subprocess.PIPE, text=True).stdout
+            for line in out.splitlines():  # one JSON object per line
+                message = json.loads(line) if line.strip() else {}
+                if message.get("type") == "hist":
+                    return message["data"]["@ms"]
+            return []  # the end event never fired
+      roles: { client: [3, 3], end: [4, 4], context: [3, 6], strategy: [3, 6], tool: [5, 5] }
+      change:
+        - { line: 11, replace: "COMMIT = TEMPLATE % (\"block:block_rq_issue\", \"block:block_rq_complete\")" }
+    after:
+      file: latency.py
+      source: |
+        # latency.py: how long does something take? Linux, root, needs bpftrace.
+        class Recipe(NamedTuple):
+            """Two events, and what each of them calls the thing being timed."""
+            start: str
+            start_key: str
+            end: str
+            end_key: str
+
+            def script(self) -> str:
+                return f"""
+        tracepoint:{self.start} {{ @start[{self.start_key}] = nsecs; }}
+        tracepoint:{self.end} /@start[{self.end_key}]/ {{
+          @ms = hist((nsecs - @start[{self.end_key}]) / 1000000);
+          delete(@start, {self.end_key});
+        }}
+        interval:s:10 {{ exit(); }}
+        END {{ clear(@start); }}"""
+
+        REQUEST = "(args.dev, args.sector)"
+        COMMIT = Recipe("syscalls:sys_enter_fdatasync", "tid", "syscalls:sys_exit_fdatasync", "tid")
+        DISK = Recipe("block:block_rq_issue", REQUEST, "block:block_rq_complete", REQUEST)
+        RUN_QUEUE = Recipe("sched:sched_wakeup", "args.pid", "sched:sched_switch", "args.next_pid")
+
+        def run(recipe: Recipe) -> list[dict[str, int]]:
+            """Watches the host for ten seconds and returns the histogram."""
+            command = ["bpftrace", "-f", "json", "-e", recipe.script()]
+            out = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+            for line in out.splitlines():  # one JSON object per line
+                message = json.loads(line) if line.strip() else {}
+                if message.get("type") == "hist":
+                    return message["data"]["@ms"]
+            return []  # the end event never fired
+      roles: { client: [11, 11], end: [12, 12], context: [11, 14], strategy: [2, 7], tool: [13, 13], store: [11, 11], find: [12, 12], add: [13, 14] }
+    again:
+      file: slow.py
+      source: |
+        # slow.py: which part of a slow commit is slow?
+        for name, recipe in {"commit": COMMIT, "disk": DISK, "cpu wait": RUN_QUEUE}.items():
+            for bucket in run(recipe):
+                if bucket.get("min", 0) >= 8 and bucket["count"]:
+                    print(f"{name:8} {bucket['min']}-{bucket['max']} ms: {bucket['count']}")
+    cost:
+      before: { text: "disk times: 0 of 3 right", value: 1 }
+      after: { text: "disk times: 3 of 3 right", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Tools exist
+      note: 'The older `bcc` tools are Python programs with the kernel half in a C string, so `opensnoop`, `runqlat` and `biolatency` can be read as examples. On Debian and Ubuntu their names end in `-bpfcc`. For a new question, a bpftrace script called from Python is shorter.'
+      seenIn: '`bcc/tools/runqlat.py`, which keys by the pid in the event, and `bcc/tools/biolatency.py`.'
+
+  typescript:
+    before:
+      file: latency.ts
+      source: |
+        // latency.ts: how long does something take? Linux, root, needs bpftrace.
+        const script = (start: string, end: string) => `
+        tracepoint:${start} { @start[tid] = nsecs; }
+        tracepoint:${end} /@start[tid]/ {
+          @ms = hist((nsecs - @start[tid]) / 1000000);
+          delete(@start, tid);
+        }
+        interval:s:10 { exit(); }
+        END { clear(@start); }`;
+
+        export const commit = script("syscalls:sys_enter_fdatasync", "syscalls:sys_exit_fdatasync");
+
+        export interface Bucket { min: number; max: number; count: number }
+
+        /** Watches the host for ten seconds and returns the histogram. */
+        export async function run(script: string): Promise<Bucket[]> {
+          const { stdout } = await promisify(execFile)("bpftrace", ["-f", "json", "-e", script]);
+          for (const line of stdout.split("\n").filter(Boolean)) { // one JSON object per line
+            const message = JSON.parse(line) as { type: string; data: Record<string, Bucket[]> };
+            if (message.type === "hist") return message.data["@ms"] ?? [];
+          }
+          return []; // the end event never fired
+        }
+      roles: { client: [3, 3], end: [4, 4], context: [3, 6], strategy: [3, 6], tool: [5, 5] }
+      change:
+        - { line: 11, replace: "export const commit = script(\"block:block_rq_issue\", \"block:block_rq_complete\");" }
+    after:
+      file: latency.ts
+      source: |
+        // latency.ts: how long does something take? Linux, root, needs bpftrace.
+
+        /** Two events, and what each of them calls the thing being timed. */
+        export interface Recipe { start: string; startKey: string; end: string; endKey: string }
+
+        const request = "(args.dev, args.sector)";
+        export const commit: Recipe = { start: "syscalls:sys_enter_fdatasync", startKey: "tid", end: "syscalls:sys_exit_fdatasync", endKey: "tid" };
+        export const disk: Recipe = { start: "block:block_rq_issue", startKey: request, end: "block:block_rq_complete", endKey: request };
+        export const runQueue: Recipe = { start: "sched:sched_wakeup", startKey: "args.pid", end: "sched:sched_switch", endKey: "args.next_pid" };
+
+        const script = (r: Recipe) => `
+        tracepoint:${r.start} { @start[${r.startKey}] = nsecs; }
+        tracepoint:${r.end} /@start[${r.endKey}]/ {
+          @ms = hist((nsecs - @start[${r.endKey}]) / 1000000);
+          delete(@start, ${r.endKey});
+        }
+        interval:s:10 { exit(); }
+        END { clear(@start); }`;
+
+        export interface Bucket { min: number; max: number; count: number }
+
+        /** Watches the host for ten seconds and returns the histogram. */
+        export async function run(recipe: Recipe): Promise<Bucket[]> {
+          const { stdout } = await promisify(execFile)("bpftrace", ["-f", "json", "-e", script(recipe)]);
+          for (const line of stdout.split("\n").filter(Boolean)) { // one JSON object per line
+            const message = JSON.parse(line) as { type: string; data: Record<string, Bucket[]> };
+            if (message.type === "hist") return message.data["@ms"] ?? [];
+          }
+          return []; // the end event never fired
+        }
+      roles: { client: [12, 12], end: [13, 13], context: [12, 15], strategy: [3, 9], tool: [14, 14], store: [12, 12], find: [13, 13], add: [14, 15] }
+    again:
+      file: slow.ts
+      source: |
+        // slow.ts: which part of a slow commit is slow?
+        for (const [name, recipe] of Object.entries({ commit, disk, runQueue })) {
+          for (const { min, max, count } of await run(recipe)) {
+            if (min >= 8 && count > 0) console.log(`${name.padEnd(8)} ${min}-${max} ms: ${count}`);
+          }
+        }
+    cost:
+      before: { text: "disk times: 0 of 3 right", value: 1 }
+      after: { text: "disk times: 3 of 3 right", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Call a tool
+      note: 'Node.js has no usual library for eBPF, so calling `bpftrace` is the practical way in. Pass the script as an argument with `execFile` and build it only from your own constants. It runs as root, so text from a request must never reach it.'
+      seenIn: '`child_process.execFile` with `bpftrace -f json`.'
+
+  rust:
+    before:
+      file: latency.rs
+      source: |
+        // latency.rs: how long does something take? Linux, root, needs bpftrace.
+        fn script(start: &str, end: &str) -> String {
+            format!(
+                "tracepoint:{start} {{ @start[tid] = nsecs; }}
+        tracepoint:{end} /@start[tid]/ {{
+          @ms = hist((nsecs - @start[tid]) / 1000000);
+          delete(@start, tid);
+        }}
+        interval:s:10 {{ exit(); }}
+        END {{ clear(@start); }}"
+            )
+        }
+
+        pub fn commit() -> String {
+            script("syscalls:sys_enter_fdatasync", "syscalls:sys_exit_fdatasync")
+        }
+
+        #[derive(Deserialize)]
+        pub struct Bucket { pub min: i64, pub max: i64, pub count: u64 }
+
+        /// Watches the host for ten seconds and returns the histogram.
+        pub fn run(script: &str) -> anyhow::Result<Vec<Bucket>> {
+            let out = Command::new("bpftrace").args(["-f", "json", "-e", script]).output()?;
+            anyhow::ensure!(out.status.success(), "bpftrace: {}", String::from_utf8_lossy(&out.stderr));
+            for line in out.stdout.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let mut message: serde_json::Value = serde_json::from_slice(line)?;
+                if message["type"] == "hist" {
+                    return Ok(serde_json::from_value(message["data"]["@ms"].take())?);
+                }
+            }
+            Ok(Vec::new()) // the end event never fired
+        }
+      roles: { client: [4, 4], end: [5, 5], context: [4, 7], strategy: [4, 7], tool: [6, 6] }
+      change:
+        - { line: 15, replace: "    script(\"block:block_rq_issue\", \"block:block_rq_complete\")" }
+    after:
+      file: latency.rs
+      source: |
+        // latency.rs: how long does something take? Linux, root, needs bpftrace.
+
+        /// Two events, and what each of them calls the thing being timed.
+        pub struct Recipe { start: &'static str, start_key: &'static str, end: &'static str, end_key: &'static str }
+
+        const REQUEST: &str = "(args.dev, args.sector)";
+        pub const COMMIT: Recipe = Recipe { start: "syscalls:sys_enter_fdatasync", start_key: "tid", end: "syscalls:sys_exit_fdatasync", end_key: "tid" };
+        pub const DISK: Recipe = Recipe { start: "block:block_rq_issue", start_key: REQUEST, end: "block:block_rq_complete", end_key: REQUEST };
+        pub const RUN_QUEUE: Recipe = Recipe { start: "sched:sched_wakeup", start_key: "args.pid", end: "sched:sched_switch", end_key: "args.next_pid" };
+
+        impl Recipe {
+            fn script(&self) -> String {
+                let Recipe { start, start_key, end, end_key } = self;
+                format!(
+                    "tracepoint:{start} {{ @start[{start_key}] = nsecs; }}
+        tracepoint:{end} /@start[{end_key}]/ {{
+          @ms = hist((nsecs - @start[{end_key}]) / 1000000);
+          delete(@start, {end_key});
+        }}
+        interval:s:10 {{ exit(); }}
+        END {{ clear(@start); }}"
+                )
+            }
+        }
+
+        #[derive(Deserialize)]
+        pub struct Bucket { pub min: i64, pub max: i64, pub count: u64 }
+
+        /// Watches the host for ten seconds and returns the histogram.
+        pub fn run(recipe: &Recipe) -> anyhow::Result<Vec<Bucket>> {
+            let out = Command::new("bpftrace").args(["-f", "json", "-e", &recipe.script()]).output()?;
+            anyhow::ensure!(out.status.success(), "bpftrace: {}", String::from_utf8_lossy(&out.stderr));
+            for line in out.stdout.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let mut message: serde_json::Value = serde_json::from_slice(line)?;
+                if message["type"] == "hist" {
+                    return Ok(serde_json::from_value(message["data"]["@ms"].take())?);
+                }
+            }
+            Ok(Vec::new()) // the end event never fired
+        }
+      roles: { client: [15, 15], end: [16, 16], context: [15, 18], strategy: [3, 9], tool: [17, 17], store: [15, 15], find: [16, 16], add: [17, 18] }
+    again:
+      file: src/bin/slow.rs
+      source: |
+        // src/bin/slow.rs: which part of a slow commit is slow?
+        fn main() -> anyhow::Result<()> {
+            for (name, recipe) in [("commit", COMMIT), ("disk", DISK), ("cpu wait", RUN_QUEUE)] {
+                for b in run(&recipe)?.iter().filter(|b| b.min >= 8 && b.count > 0) {
+                    println!("{name:8} {}-{} ms: {}", b.min, b.max, b.count);
+                }
+            }
+            Ok(())
+        }
+    cost:
+      before: { text: "disk times: 0 of 3 right", value: 1 }
+      after: { text: "disk times: 3 of 3 right", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Start here
+      note: 'The two keys are plain text here, so the compiler cannot tell a good one from a bad one. bpftrace refuses a field that an event does not have. It accepts `tid` everywhere, because there is always some thread on the CPU. For a tool that stays, `aya` lets you write both probes in Rust, and the same choice returns as the key type of a `HashMap`.'
+      seenIn: '`std::process::Command` for the quick version, `aya` for the permanent one.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "Thread 71 sends a disk request for sector 800 at 0 ms. The start probe runs and stores the time under the disk and the sector."
+    nodes: [client, strategy, context]
+    edges: [client>strategy, strategy>context]
+    role: store
+  - text: "Thread 71 sends another request at 2 ms, for sector 512. It gets a slot of its own. With tid as the key it would have replaced the first one."
+    nodes: [client, strategy, context]
+    edges: [client>strategy, strategy>context]
+    role: store
+  - text: "At 22 ms the disk reports that sector 800 is done. The CPU was idle at that moment. The end probe reads the sector from the event and finds the 0."
+    nodes: [end, strategy, context]
+    edges: [end>strategy, strategy>context]
+    role: find
+  - text: "22 ms go into the bucket from 16 to 31. The slot is deleted, so that a later request for the same sector starts clean."
+    nodes: [context, tool]
+    edges: [context>tool]
+    role: add
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: What happens when you run a bpftrace one-liner?
+    options:
+      - text: It is compiled into an eBPF program, checked by the kernel, and runs each time its event fires until you stop it.
+        correct: true
+        why: Right. One line names the event, an optional filter, and what to do. bpftrace does the compiling, loading and attaching.
+      - text: It searches a log of past kernel events.
+        why: There is no such log. The probe sees only what happens while it is attached.
+      - text: It restarts the program you want to watch with extra logging.
+        why: Applications keep running unchanged. The probes sit in the kernel, or in the running program.
+  engineer:
+    question: You time disk requests with block_rq_issue and block_rq_complete, storing the start under tid. What do you get?
+    options:
+      - text: Some pairs are lost and others are matched with the wrong start, without an error.
+        correct: true
+        why: Right. The completion usually arrives in an interrupt, on whatever thread was running. Its tid belongs to a bystander.
+      - text: Correct times, because each request belongs to one thread.
+        why: One thread may have sent it. The probe at the end runs in the context of whoever was on the CPU, and tid names that thread.
+      - text: bpftrace refuses the script, because tid is not a field of the event.
+        why: tid is built in and always has a value. That is what makes the mistake silent.
+  deep:
+    question: runqlat stores a timestamp at sched_wakeup and reads it at sched_switch. Which thread id goes with each event?
+    options:
+      - text: args.pid at the wakeup and args.next_pid at the switch.
+        correct: true
+        why: Right. Both name the thread that waits. The built-in tid would be the thread that did the waking, and later the thread leaving the CPU.
+      - text: tid at both, since the scheduler runs on behalf of that thread.
+        why: At a wakeup the current thread is the waker, or an interrupted one. The one being woken is only named in the event.
+      - text: args.prev_pid at the switch, because that thread has just finished waiting.
+        why: prev_pid is the thread that stops running. The wait that ends belongs to next_pid.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Start probe
+      example: { go: "Recipe.Start", python: "Recipe.start", typescript: "recipe.start", rust: "Recipe::start" }
+      job: Runs when the thing begins, and stores the time.
+    - role: Key
+      example: { go: "Recipe.StartKey, EndKey", python: "start_key, end_key", typescript: "startKey, endKey", rust: "start_key, end_key" }
+      job: Names one operation in a way that both events can work out.
+    - role: Start map
+      example: { go: "@start", python: "@start", typescript: "@start", rust: "@start" }
+      job: Holds one entry per operation that has begun and not ended.
+    - role: End probe
+      example: { go: "Recipe.End", python: "Recipe.end", typescript: "recipe.end", rust: "Recipe::end" }
+      job: Finds the start, adds the difference to the histogram, and deletes the entry.
+  useWhen:
+    - You are investigating now, and the question is about system calls, files, disks, the network or the scheduler on one host.
+    - An average looks fine and users disagree. A histogram shows a second group of slow cases.
+    - You want to try an idea before you write a permanent tool for it.
+  avoidWhen:
+    - One of the ready tools answers it already. They have handled the odd cases, so look there first.
+    - It has to run on every host all the time. Use an agent with compiled programs.
+    - The event fires millions of times a second. Measure the cost of the probe first.
+  tradeoffs:
+    - bpftrace compiles when it starts, which takes a moment and some memory. In return it needs no build.
+    - "`printf` per event gives details and costs much more than `count()` or `hist()`, which stay in the kernel."
+    - A kprobe can reach almost any kernel function, and a new kernel may rename it. A tracepoint has fewer places and lasts longer.
+  lookalikes:
+    - name: perf
+      how: Samples stacks at a fixed rate and shows where CPU time goes. It answers "what is running", and a pair of probes answers "how long did this wait".
+    - name: strace
+      how: Shows each system call of one program with its time. It needs no key, and it slows that program down a lot.
+    - name: iostat
+      how: Prints the average time per disk request from counters that exist anyway. Start there, and use biolatency when you need the spread.
+---
+
+## [concept] A question in one line
+
+**<Term id="bpftrace">bpftrace</Term> turns a short script into an eBPF program: at this event, if this is true, do that. To time something you need two events, and a slot that lets the second find the first.**
+
+`tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }` counts the system calls of every process on the host. It names an event, and says to add 1 to a counter per process name. Stop it with Ctrl-C and it prints the counters.
+
+Durations take one more step. The start event stores the time in a map, and the end event looks it up and subtracts. Many operations are under way together, so the script has to choose <Term id="start-key">what to store each start under</Term>.
+
+<Depth level={2}>
+A clause has three parts. The <Term id="bpftrace-probe">probe</Term> says where, a filter between slashes says when, and the action in braces says what to do. Names that begin with `@` are <Term id="ebpf-map">maps</Term>. `count()`, `sum()` and `hist()` add up inside the kernel, and bpftrace prints all maps when it exits.
+</Depth>
+
+<Depth level={3}>
+Recent versions of the tools use a dot for the fields of an event, as in `args.sector`. Scripts written for older versions use `args->sector`. `bpftrace -lv 'tracepoint:block:block_rq_complete'` prints the fields that an event has on your kernel, so you do not have to trust an article, this one included.
+</Depth>
+
+## [problem] A script that times fdatasync
+
+A database sometimes takes 20 ms to commit. A commit writes its log and calls `fdatasync`, so a script times that call. The start probe stores the time under `tid`, the id of the thread that is running. The end probe finds it there.
+
+It works, also with forty connections at once. The histogram has two groups, one below 1 ms and one from 16 to 31 ms.
+
+<Depth level={2}>
+Two groups in a <Term id="latency-histogram">histogram</Term> mean that two different things happen, such as a fast path and a slow one. The average falls between the groups, at a time that hardly any commit takes.
+</Depth>
+
+<Depth level={3}>
+The filter `/@start[tid]/` skips an end without a start. That covers calls that had already begun when the script was attached. Without the filter the missing entry reads as 0, and the script would report the time since the host started.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** some commits wait 20 ms in `fdatasync`. Point the script at the disk, so that we know whether the disk is the slow part.
+
+The marked line is the whole change. Two other probes, and the rest stays as it is. The script runs and prints a histogram. In the short stream of the playground below it reports 1 ms and 23 ms, where the truth is 2, 22 and 22.
+
+<Depth level={2}>
+Nothing in the output looks odd, and that is the danger. A disk does answer in 1 ms, and it does sometimes take 23. Someone could go on to replace a disk, or to acquit it, on the strength of this picture.
+</Depth>
+
+<Depth level={3}>
+When a disk finishes a request, it interrupts a CPU. The kernel handles the completion there and then, on top of whichever thread was running, or in the idle task, whose id is 0. The built-in `tid` still has a value, and it is that thread's.
+</Depth>
+
+## [morph] Store the start under something both events know
+
+Drag the slider. Each recipe now says what the start event and the end event call the thing being timed. For a disk request both know the device and the sector. For a system call, the thread is still right.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Ask one question before you write the second probe. At the end event, what do I know that I also knew at the start? Then ask whether two operations can share that value while both are open. If they can, the value alone is not enough.
+</Depth>
+
+<Depth level={3}>
+Kernel functions often receive a pointer to the object they work on, such as a `struct request` or a `struct sock`. With kprobes that pointer, `arg0`, makes a good key, because it stays the same while the object exists. A request that only tells the disk to flush its cache carries no sector, so several of them can share a key. Leave them out with a filter on `args.nr_sector`, or key by the pointer.
+</Depth>
+
+## [walk] One disk request, timed
+
+Follow two requests from the same thread. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The delete matters as much as the lookup. Without it, an entry stays for each operation, the map fills up, and new starts no longer fit. By default a bpftrace map holds 4,096 keys.
+</Depth>
+
+<Depth level={3}>
+`block_rq_issue` fires when the request is handed to the device driver, so time spent waiting in the kernel's own queue is left out. `biolatency.bt` in the bpftrace tools starts earlier, at `block_bio_queue`, and includes that wait. Two tools with similar names can both be right and print different numbers. Look at which events they use.
+</Depth>
+
+## [again] The same question again
+
+Three questions now, one after the other: the commit, the disk, and the wait for a CPU. Each is one line that names two events and two keys. If the slow group shows up in the commit and in the disk, the disk explains it. If the disk is fast and the threads wait for a CPU, look there.
+
+<Depth level={2}>
+The third recipe is a small `runqlat`. It covers <Term id="run-queue-latency">the wait for a CPU</Term> after a wakeup. The real tool also starts the clock when a running thread is pushed off the CPU, because that thread is waiting too.
+</Depth>
+
+<Depth level={3}>
+Test a timing script against something whose duration you know. Run `sleep 1` in eight shells and time the `clock_nanosleep` system call. Eight results of about one second mean that your pairs are right. A single process in a test never overlaps with itself, so it cannot find this mistake.
+</Depth>
+
+## [play] What do you store the start under?
+
+Three things to time, and three keys to choose from. Every event shows which thread was on the CPU and what the event itself says, so you can see why a pair fits or fails.
+
+## [lens] How each language does it
+
+The script is the same everywhere. The language around it starts bpftrace and reads its JSON lines.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Move from a script to a program of your own when the answer is needed every day. The probes and keys carry over, and you gain a fast start, a small footprint and a proper way to export the numbers.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-bpftrace-and-bcc-recipes" />
+
+### The ready-made tools
+
+Both the bcc and the bpftrace projects ship these. In bpftrace the names end in `.bt`.
+
+| Tool | Answers | What joins start and end |
+|---|---|---|
+| `execsnoop` | Which new processes start? | one event is enough |
+| `opensnoop` | Who opens which file, and does it fail? | `tid`, to keep the file name until the result is known |
+| `biolatency` | How long do disk requests take? | the sector or the request |
+| `runqlat` | How long do threads wait for a CPU? | the pid named in the event |
+| `tcpretrans` | Which connections send data again? | one event is enough |
+
+### Lines to keep
+
+```text
+# list probes, and the fields of one
+bpftrace -l 'tracepoint:block:*'
+bpftrace -lv 'tracepoint:block:block_rq_complete'
+
+# system calls per process
+bpftrace -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+
+# read sizes of one process, as a histogram
+bpftrace -e 'tracepoint:syscalls:sys_exit_read /comm == "postgres" && args.ret > 0/ { @bytes = hist(args.ret); }'
+
+# failed opens, by process and error number
+bpftrace -e 'tracepoint:syscalls:sys_exit_openat /args.ret < 0/ { @[comm, -args.ret] = count(); }'
+```
+
+All of them need root. For why adding up in the kernel is cheap, see [eBPF: ask the kernel itself](/performance/ebpf-what-and-why/). For what the disk numbers mean, see [Disk and file system latency](/performance/disk-io-latency/).
