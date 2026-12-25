@@ -10,20 +10,41 @@ Live at https://mannansaood.github.io/mnemonic/
 
 ## What is in it
 
-144 lessons across all 23 tracks, each with its own hands-on playground:
+597 lessons across 23 complete tracks, each with its own hands-on playground:
 
 | Track | Lessons |
 |---|---|
-| Software design and design patterns (7 principles, all 23 patterns) | 30 |
-| Go internals | 12 |
-| Distributed systems | 10 |
-| Linux, Networking | 7 each |
-| Concurrency, Performance, Reliability, Python, TypeScript, Rust | 5 each |
-| Operating systems, System design, Kubernetes, Testing, Code craft, Security, Algorithms, Math for CS, Compilers, Databases, Software architecture, Computer architecture | 4 each |
+| Software design and design patterns | 34 |
+| Go internals | 28 |
+| Linux | 28 |
+| Networking | 32 |
+| Distributed systems | 28 |
+| Concurrency | 30 |
+| Operating systems | 27 |
+| Databases | 26 |
+| System design | 21 |
+| Software architecture | 14 |
+| Kubernetes and cloud | 24 |
+| Performance and observability | 31 |
+| Reliability and SRE | 25 |
+| Testing | 17 |
+| Code craft | 20 |
+| Security | 24 |
+| Algorithms and data structures | 33 |
+| Math for computer science | 28 |
+| Computer architecture | 25 |
+| Compilers | 26 |
+| Python in depth | 24 |
+| TypeScript in depth | 25 |
+| Rust in depth | 27 |
 
-Every track page also lists its full planned outline (coming soon), and `/roadmaps` turns a
-goal (for example "Go backend engineer") into an ordered path through written and planned
-lessons.
+Eight more tracks are being written, with 162 lessons planned: web platform and accessibility, API
+design, AI engineering, Git, continuous delivery and cloud, data engineering, React, and machine
+learning. Lessons that are not written yet show as coming soon.
+
+`/roadmaps` has ten paths for a role (for example "Go backend engineer"). Each is a clickable map:
+stages with something to build, and for every lesson why it is there, what to learn first and what
+it opens.
 
 ## Run it
 
