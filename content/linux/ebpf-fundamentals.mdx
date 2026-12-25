@@ -1,0 +1,627 @@
+---
+title: "eBPF fundamentals"
+track: linux
+group: Observability
+order: 27
+summary: /proc shows what is there now. What happened a moment ago, or failed, leaves no trace in it. With eBPF you attach a small checked program to a place in the kernel. It sees each event as it passes and leaves a sum in a map.
+intent: Answer a question about something that leaves no trace, in four decisions. Where to look, what to check, what to keep, and how to read it.
+changeRequest: Something asks for a file that does not exist, 3,000 times a second. Which program is it?
+languages: [go, python, typescript, rust]
+glossary: [ebpf, ebpf-hook, ebpf-verifier, ebpf-map, bpf-tracepoint, errno-value, procfs]
+
+prerequisites: [linux/syscall-path]
+skills: [linux, observability, security, ebpf]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-ebpf-fundamentals
+  scenarios:
+    - try: "Predict, then attach the program where openat begins."
+      notice: "It counts every open, also those that work. Whether a file exists is known only at the end of the call."
+    - try: "Move it to the end of openat and leave the pointer unchecked."
+      notice: "The kernel refuses to load it. The lookup may find nothing, and then the pointer leads nowhere."
+    - try: "Add the check, then compare a line for each event with a map."
+      notice: "Both name the program. The map gives you two numbers, and the lines are 4,300 a second for you to read and count."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: "Programs", sub: "openat()" }
+      after:  { x: 12, y: 30, w: 104, h: 52, title: "Programs", sub: "openat()" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "/proc", sub: "what is there now" }
+      after:  { x: 164, y: 30, w: 112, h: 52, title: "Kernel", sub: "end of openat" }
+    - id: scan
+      kind: concrete
+      before: { x: 170, y: 68, w: 220, h: 44, title: "Open files", sub: "of each process" }
+      after:  { x: 12, y: 200, w: 104, h: 48, title: "/proc", sub: "not needed" }
+    - id: often
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 128, w: 220, h: 44, title: "Look more often", sub: "one CPU, no result" }
+      after:  { x: 164, y: 200, w: 112, h: 48, title: "No polling", sub: "events come in" }
+    - id: hook
+      kind: strategy
+      before: { x: 170, y: 188, w: 220, h: 44, title: "Failed calls", sub: "leave no trace" }
+      after:  { x: 324, y: 30, w: 104, h: 52, title: "Program", sub: "result < 0?" }
+    - id: map
+      kind: concrete
+      appears: after
+      before: { x: 324, y: 115, w: 104, h: 52, title: "" }
+      after:  { x: 324, y: 115, w: 104, h: 52, title: "Map", sub: "name, error" }
+    - id: report
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "You", sub: "still guessing" }
+      after:  { x: 460, y: 115, w: 88, h: 52, title: "You", sub: "cron-sync" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: hook }
+    - { from: hook, to: map }
+    - { from: map, to: report }
+
+code:
+  go:
+    before:
+      file: whoopens.go
+      source: |
+        // whoopens.go: which processes have this file open? Needs root to see all of them.
+        func WhoHas(path string) ([]string, error) {
+            links, err := filepath.Glob("/proc/[0-9]*/fd/*")
+            if err != nil {
+                return nil, err
+            }
+            var out []string
+            for _, link := range links {
+                if target, err := os.Readlink(link); err == nil && target == path {
+                    out = append(out, strings.Split(link, "/")[2]) // the process number
+                }
+            }
+            return out, nil
+        }
+
+        func Watch(path string) {
+            for {
+                if pids, err := WhoHas(path); err == nil && len(pids) > 0 {
+                    fmt.Println(pids)
+                }
+                time.Sleep(time.Second)
+            }
+        }
+      roles: { context: [2, 14], client: [2, 14], scan: [2, 14], hook: [16, 23], report: [16, 23] }
+      change:
+        - { line: 21, replace: "        time.Sleep(time.Millisecond) // surely we will catch it now" }
+    after:
+      file: whoopens.go
+      source: |
+        // whoopens.go: which programs ask for files and get an error? Needs root.
+        //go:generate go tool bpf2go -tags linux bpf whoopens.bpf.c
+
+        // Failed attaches the program, waits, and returns the counts by program and error.
+        func Failed(ctx context.Context, d time.Duration) (map[string]uint64, error) {
+            var objs bpfObjects
+            if err := loadBpfObjects(&objs, nil); err != nil { // the verifier checks it here
+                return nil, fmt.Errorf("load: %w", err)
+            }
+            defer objs.Close()
+
+            hook, err := link.Tracepoint("syscalls", "sys_exit_openat", objs.OnOpen, nil)
+            if err != nil {
+                return nil, fmt.Errorf("attach: %w", err)
+            }
+            defer hook.Close() // when this is closed, nothing stays behind
+
+            select {
+            case <-time.After(d):
+            case <-ctx.Done():
+            }
+            return read(objs.Failed)
+        }
+
+        func read(m *ebpf.Map) (map[string]uint64, error) {
+            var key struct {
+                Program [16]byte
+                Errno   int32
+            }
+            var n uint64
+            out := map[string]uint64{}
+            it := m.Iterate()
+            for it.Next(&key, &n) {
+                name := unix.ByteSliceToString(key.Program[:])
+                out[fmt.Sprintf("%s: %v", name, syscall.Errno(key.Errno))] = n
+            }
+            return out, it.Err()
+        }
+      roles: { context: [5, 23], client: [5, 23], hook: [12, 16], map: [25, 38], report: [25, 38] }
+    again:
+      file: whoopens_test.go
+      source: |
+        // whoopens_test.go: needs root on Linux
+        func TestSeesAFileThatDoesNotExist(t *testing.T) {
+            ctx, stop := context.WithCancel(t.Context())
+            go func() {
+                time.Sleep(time.Second) // time to attach
+                exec.Command("cat", "/no/such/file").Run()
+                stop()
+            }()
+
+            failed, err := Failed(ctx, 10*time.Second)
+            if err != nil {
+                t.Fatal(err)
+            }
+            if failed["cat: no such file or directory"] == 0 {
+                t.Fatalf("cat is missing in %v", failed)
+            }
+        }
+    cost:
+      before: { text: "one CPU busy · nothing found", value: 0.85 }
+      after: { text: "2 lines · program named", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: One binary
+      note: 'The kernel half is C. `bpf2go` compiles it and puts it into your Go program, which then loads it, attaches it and reads the map. `Close` on the link and the objects takes everything out of the kernel again.'
+      seenIn: '`cilium/ebpf`: `link.Tracepoint`, `Map.Iterate`.'
+
+  python:
+    before:
+      file: whoopens.py
+      source: |
+        # whoopens.py: which processes have this file open? Needs root to see all of them.
+        def who_has(path: str) -> list[int]:
+            out = []
+            for link in Path("/proc").glob("[0-9]*/fd/*"):
+                with suppress(OSError):  # closed in the meantime
+                    if os.readlink(link) == path:
+                        out.append(int(link.parts[2]))
+            return out
+
+        def watch(path: str) -> None:
+            while True:
+                if pids := who_has(path):
+                    print(pids)
+                time.sleep(1)
+      roles: { context: [2, 8], client: [2, 8], scan: [2, 8], hook: [10, 14], report: [10, 14] }
+      change:
+        - { line: 14, replace: "        time.sleep(0.001)  # surely we will catch it now" }
+    after:
+      file: whoopens.py
+      source: |
+        # whoopens.py: which programs ask for files and get an error? Needs root and BCC.
+        PROGRAM = r"""
+        struct key { char program[16]; int error; };
+        BPF_HASH(failed, struct key, u64, 1024);
+
+        TRACEPOINT_PROBE(syscalls, sys_exit_openat) {
+            struct key k = {};
+            if (args->ret >= 0) return 0;  // it worked
+            bpf_get_current_comm(&k.program, sizeof(k.program));
+            k.error = -args->ret;
+            failed.increment(k);  // BCC writes the lookup and the check for you
+            return 0;
+        }
+        """
+
+        def failed(seconds: float) -> dict[str, int]:
+            """Attaches the program, waits, and returns the counts by program and error."""
+            bpf = BPF(text=PROGRAM)  # compiles, loads, attaches
+            try:
+                time.sleep(seconds)
+                return {f"{k.program.decode()}: {os.strerror(k.error)}": n.value
+                        for k, n in bpf["failed"].items()}
+            finally:
+                bpf.cleanup()  # nothing stays behind in the kernel
+      roles: { hook: [6, 13], context: [6, 13], client: [6, 13], map: [21, 22], report: [21, 22] }
+    again:
+      file: test_whoopens.py
+      source: |
+        # test_whoopens.py: needs root on Linux
+        def test_sees_a_file_that_does_not_exist():
+            threading.Timer(3, lambda: subprocess.run(["cat", "/no/such/file"])).start()
+
+            assert failed(5).get("cat: No such file or directory", 0) >= 1
+    cost:
+      before: { text: "one CPU busy · nothing found", value: 0.85 }
+      after: { text: "2 lines · program named", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Least to write
+      note: 'With BCC the C part is a text in your script, and it is compiled when the script starts. That takes some seconds and a compiler on the host. For an evening of searching this is a good trade.'
+      seenIn: '`bcc`: `TRACEPOINT_PROBE`, `BPF_HASH`. The ready tool for this question is `opensnoop -x`.'
+
+  typescript:
+    before:
+      file: whoopens.ts
+      source: |
+        // whoopens.ts: which processes have this file open? Needs root to see all of them.
+        export function whoHas(path: string): number[] {
+          const out: number[] = [];
+          for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+            try {
+              for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+                if (readlinkSync(`/proc/${pid}/fd/${fd}`) === path) out.push(Number(pid));
+              }
+            } catch {} // the process has ended, or closed the file
+          }
+          return out;
+        }
+
+        export async function watch(path: string): Promise<never> {
+          for (;;) {
+            const pids = whoHas(path);
+            if (pids.length) console.log(pids);
+            await setTimeout(1000);
+          }
+        }
+      roles: { context: [2, 12], client: [2, 12], scan: [2, 12], hook: [14, 20], report: [14, 20] }
+      change:
+        - { line: 18, replace: "    await setTimeout(1); // surely we will catch it now" }
+    after:
+      file: whoopens.ts
+      source: |
+        // whoopens.ts: which programs ask for files and get an error? Needs root and bpftrace.
+        const PROGRAM = (seconds: number): string => `
+          tracepoint:syscalls:sys_exit_openat /args.ret < 0/ { @failed[comm, -args.ret] = count(); }
+          interval:s:${Math.trunc(seconds)} { exit(); }`; // on exit bpftrace prints the map
+
+        /** Attaches the program, waits, and returns the counts by program and error number. */
+        export async function failed(seconds: number): Promise<Map<string, number>> {
+          const { stdout } = await promisify(execFile)("bpftrace", ["-q", "-f", "json", "-e", PROGRAM(seconds)]);
+          const out = new Map<string, number>();
+          for (const line of stdout.split("\n").filter(Boolean)) {
+            const message = JSON.parse(line);
+            if (message.type !== "map") continue;
+            // { "@failed": { "cat,2": 1, ... } }
+            for (const [key, n] of Object.entries<number>(message.data["@failed"] ?? {})) out.set(key, n);
+          }
+          return out;
+        }
+      roles: { hook: [2, 4], context: [7, 17], client: [7, 17], map: [9, 16], report: [9, 16] }
+    again:
+      file: whoopens.test.ts
+      source: |
+        // whoopens.test.ts: needs root on Linux and bpftrace
+        test("sees a file that does not exist", async () => {
+          const counts = failed(5);
+          await setTimeout(3000); // time to attach
+          spawnSync("cat", ["/no/such/file"]);
+
+          assert.ok(((await counts).get(`cat,${constants.errno.ENOENT}`) ?? 0) >= 1);
+        });
+    cost:
+      before: { text: "one CPU busy · nothing found", value: 0.85 }
+      after: { text: "2 lines · program named", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Let bpftrace do it
+      note: 'Node reads the result and leaves the kernel part to `bpftrace`. If you build its script from a value, make sure that it is a number, as here. Otherwise somebody could slip in a program that runs as root.'
+      seenIn: '`bpftrace -f json`. `os.constants.errno` turns names into numbers.'
+
+  rust:
+    before:
+      file: whoopens.rs
+      source: |
+        // whoopens.rs: which processes have this file open? Needs root to see all of them.
+        pub fn who_has(path: &Path) -> io::Result<Vec<String>> {
+            let mut out = Vec::new();
+            for process in fs::read_dir("/proc")?.flatten() {
+                // Other files in /proc have no fd directory and are left out.
+                for fd in fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten() {
+                    if fs::read_link(fd.path()).is_ok_and(|target| target == path) {
+                        out.push(process.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        pub fn watch(path: &Path) -> io::Result<()> {
+            loop {
+                let pids = who_has(path)?;
+                if !pids.is_empty() {
+                    println!("{pids:?}");
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+      roles: { context: [2, 13], client: [2, 13], scan: [2, 13], hook: [15, 23], report: [15, 23] }
+      change:
+        - { line: 21, replace: "        thread::sleep(Duration::from_millis(1)); // surely we will catch it now" }
+    after:
+      file: whoopens.rs
+      source: |
+        // whoopens.rs, kernel half (aya-ebpf): which programs ask for files and get an error?
+        #[map]
+        static FAILED: HashMap<Key, u64> = HashMap::with_max_entries(1024, 0);
+
+        #[tracepoint]
+        pub fn on_open(ctx: TracePointContext) -> u32 {
+            let Ok(ret) = (unsafe { ctx.read_at::<i64>(16) }) else { return 0 };
+            let Ok(program) = bpf_get_current_comm() else { return 0 };
+            if ret >= 0 {
+                return 0; // it worked
+            }
+            let key = Key { program, error: -ret as i32 };
+            match FAILED.get_ptr_mut(&key) {
+                Some(n) => unsafe { *n += 1 }, // enough here. On many CPUs use a per-CPU map
+                None => {
+                    let _ = FAILED.insert(&key, &1, 0);
+                }
+            }
+            0
+        }
+
+        // user half (aya). Needs root.
+        pub fn failed(wait: Duration) -> anyhow::Result<BTreeMap<String, u64>> {
+            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(env!("OUT_DIR"), "/whoopens")))?;
+            let program: &mut TracePoint = ebpf.program_mut("on_open").context("no program")?.try_into()?;
+            program.load()?; // the verifier checks it here
+            program.attach("syscalls", "sys_exit_openat")?;
+            thread::sleep(wait);
+
+            let counts = maps::HashMap::<_, Key, u64>::try_from(ebpf.map("FAILED").context("no map")?)?;
+            let mut out = BTreeMap::new();
+            for entry in counts.iter() {
+                let (key, n) = entry?;
+                let name = String::from_utf8_lossy(&key.program).trim_end_matches('\0').to_owned();
+                out.insert(format!("{name}: {}", io::Error::from_raw_os_error(key.error)), n);
+            }
+            Ok(out) // dropping `ebpf` takes everything out of the kernel
+        }
+      roles: { hook: [5, 20], context: [5, 20], client: [5, 20], map: [23, 38], report: [23, 38] }
+    again:
+      file: whoopens_test.rs
+      source: |
+        // whoopens_test.rs: needs root on Linux
+        #[test]
+        fn sees_a_file_that_does_not_exist() -> anyhow::Result<()> {
+            let cat = thread::spawn(|| {
+                thread::sleep(Duration::from_secs(1)); // time to attach
+                Command::new("cat").arg("/no/such/file").status()
+            });
+
+            let failed = failed(Duration::from_secs(3))?;
+            cat.join().unwrap()?;
+
+            assert!(failed.keys().any(|k| k.starts_with("cat: No such file")), "{failed:?}");
+            Ok(())
+        }
+    cost:
+      before: { text: "one CPU busy · nothing found", value: 0.85 }
+      after: { text: "2 lines · program named", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Both halves
+      note: 'With aya the program in the kernel is Rust as well. `get_ptr_mut` returns an `Option`, so the check that the verifier wants is one you cannot forget. The type `Key` is shared by both halves. It has `repr(C)`, and the user half marks it with `unsafe impl aya::Pod for Key {}`.'
+      seenIn: '`aya`, `aya-ebpf`: `#[tracepoint]`, `#[map]`.'
+
+walk:
+  - text: "A program asks for a file. The kernel looks for it and does not find it. At the end of the call the result is known: minus 2, no such file."
+    nodes: [client, context]
+    edges: [client>context]
+    role: client
+  - text: "The eBPF program is attached to exactly this place. It runs for a moment, on the same CPU, and looks at the result. For calls that worked it ends at once."
+    nodes: [context, hook]
+    edges: [context>hook]
+    role: hook
+  - text: "It adds one to a counter in a map. The key is the name of the program and the error. The map lives in the kernel and stays when the program has ended."
+    nodes: [hook, map]
+    edges: [hook>map]
+    role: map
+  - text: "After ten seconds you read the map from your own process. Two lines, and the first one names the culprit."
+    nodes: [map, report]
+    edges: [map>report]
+    role: report
+
+checks:
+  overview:
+    question: What can eBPF show you that /proc cannot?
+    options:
+      - text: Things that happen and are over at once, such as a call that failed.
+        correct: true
+        why: Right. /proc shows a state. A program at a hook sees each event as it happens.
+      - text: Which processes are running.
+        why: /proc is good at that, and it is much simpler.
+      - text: The source code of a program.
+        why: Neither shows that. eBPF sees events, arguments and results.
+  engineer:
+    question: You want to count failed opens. Where do you attach the program?
+    options:
+      - text: Where the system call ends, at sys_exit_openat. Only there is the result known.
+        correct: true
+        why: Right. At the start you know who asks for which file. At the end you know how it went.
+      - text: Where it begins, at sys_enter_openat, since that is when the file is asked for.
+        why: There you count all opens. If you need the file name as well, note it at the start and look at the result at the end.
+      - text: At the disk, since that is where files are.
+        why: A search for a missing file often never gets to the disk. The kernel remembers that the name does not exist.
+  deep:
+    question: "Your program looks up a key in a map and adds one to what it finds. The kernel refuses to load it. Why?"
+    options:
+      - text: The lookup returns no pointer if the key is missing. The verifier wants to see that you check for this.
+        correct: true
+        why: Right. In the kernel a wrong pointer could take down the machine, so it is checked before the first run.
+      - text: Maps may only be read by programs in the kernel.
+        why: Both sides may read and write. That is what makes them useful.
+      - text: Adding is not allowed in eBPF.
+        why: It is. If several CPUs use the same counter, use an atomic addition or one counter per CPU.
+
+reference:
+  roles:
+    - role: Hook
+      example: { go: "link.Tracepoint", python: "TRACEPOINT_PROBE", typescript: "tracepoint:...", rust: "#[tracepoint]" }
+      job: The place in the kernel where the program runs, each time something passes.
+    - role: Map
+      example: { go: "objs.Failed", python: "failed", typescript: "@failed", rust: "FAILED" }
+      job: Memory that the program and you can both reach.
+    - role: Reader
+      example: { go: "read", python: "failed()", typescript: "failed()", rust: "failed()" }
+      job: An ordinary process that loads the program, waits, and shows the result.
+  useWhen:
+    - Something short or failed is to be found, on the whole host, without changing a program.
+    - You need the sum of very many events.
+    - Log files do not say what you need, and a restart is not possible.
+  avoidWhen:
+    - /proc, ss, vmstat or the logs already answer the question.
+    - The host has an old kernel or you have no root there.
+  tradeoffs:
+    - Loading a program needs root or the capabilities CAP_BPF and CAP_PERFMON.
+    - Each event gets a little slower. At a place that is passed millions of times a second you will notice it.
+    - Tracepoints rarely change between kernel versions. Internal functions do, and tools attached to them can break.
+  lookalikes:
+    - name: strace
+      how: Shows each system call of one process, with arguments and result. It slows this process down a lot and sees no others.
+    - name: Audit
+      how: Rules of the kernel that write selected events into a log, made for records and not for quick questions.
+    - name: Kernel module
+      how: Can do anything, and a mistake in it takes the machine down. An eBPF program is checked and can do less.
+---
+
+## [concept] A small program where it happens
+
+**Choose a place in the kernel, attach a small program, and let it leave the answer in a map.**
+
+Many things in Linux are over as soon as they have happened. A file that is not found, a process that lives for ten milliseconds, a connection that is refused. `/proc` shows only what is there now.
+
+With <Term id="ebpf">eBPF</Term> you put a small program at a <Term id="ebpf-hook">hook</Term>, a place in the kernel that you choose. It runs whenever something passes there.
+
+<Depth level={2}>
+Before it runs, the <Term id="ebpf-verifier">verifier</Term> checks it. It must come to an end and may touch only memory that it is allowed to touch. If something is unclear, the kernel refuses to load it. That is why this is used on production hosts.
+</Depth>
+
+<Depth level={3}>
+After the check the program is translated into machine code. At this hook it runs in the context of the process that called `openat`. For this reason `bpf_get_current_comm` returns the right name without any search. At other hooks, such as those for packets, the current process can be any process.
+</Depth>
+
+## [problem] Who has this file open?
+
+A small tool walks through `/proc` and prints which processes have a certain file open. It looks once a second. For log files and databases, which stay open for hours, it works well.
+
+<Depth level={2}>
+Each open file of a process appears as a link in `/proc/<pid>/fd`. `lsof` works in the same way.
+</Depth>
+
+<Depth level={3}>
+The walk itself makes several system calls for each open file. On a host with 200,000 open files it takes a while, and it is never a picture of a single moment.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** something asks for a file that does not exist, 3,000 times a second. Which program is it?
+
+The marked line looks a thousand times a second instead of once. Now the tool uses a whole CPU, and it finds nothing. It never will. A file that does not exist is never open.
+
+<Depth level={2}>
+This is a different kind of question. The tool asks for a state, and the answer lies in an event. No polling, however fast, turns one into the other.
+</Depth>
+
+<Depth level={3}>
+The failed call does leave something behind: an <Term id="errno-value">error number</Term>, for the program that made the call. If that program does not write it to its log, nobody else learns about it.
+</Depth>
+
+## [morph] Be there when it happens
+
+Drag the slider. The search through `/proc` goes away. A program sits at the end of `openat`, looks at each result, and counts the failures by program and error.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Four decisions are behind it. Where: at the end of the call, since the result is known there. What to check: only results below zero. What to keep: a sum for each name and error. How to read it: once, at the end.
+</Depth>
+
+<Depth level={3}>
+The hook here is a <Term id="bpf-tracepoint">tracepoint</Term>, a place that the kernel developers have marked and try to keep stable. `ls /sys/kernel/tracing/events/syscalls` lists those for system calls, and the file `format` in each directory names the fields.
+</Depth>
+
+## [walk] One failed open
+
+Follow the numbered buttons.
+
+<Depth level={2}>
+Your process does not have to keep up with the events. If it reads the <Term id="ebpf-map">map</Term> late, the sums are larger and nothing is lost. With a line for each event this is different, and [Maps, ring buffers and lost events](/performance/ebpf-maps-and-buffers/) shows what happens then.
+</Depth>
+
+<Depth level={3}>
+When your process ends, its link to the hook is closed, and the program disappears from the kernel. If it should stay, you have to pin it. [From source to a running eBPF program](/performance/ebpf-program-lifecycle/) follows the whole life of a program.
+</Depth>
+
+## [again] The next question
+
+The culprit was a nightly job with a wrong path. A week later the question is which programs are refused access. The same program answers it. You look at the lines with error 13, permission denied.
+
+<Depth level={2}>
+For most questions of this kind there is a finished tool. `opensnoop -x` shows failed opens, `execsnoop` new processes, `tcpconnect` outgoing connections. Learn these before you write your own.
+</Depth>
+
+<Depth level={3}>
+Some programs open files with `openat2` or through `io_uring`. They pass other places, and a program at `sys_exit_openat` does not see them. Always ask which ways lead past your hook.
+</Depth>
+
+## [play] Build the program
+
+A host with three programs that open files. Make your decisions and see what you find out.
+
+## [lens] How each language does it
+
+The part in the kernel is written in C, in Rust or in the language of bpftrace. The part that loads it and reads the map can be anything.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-ebpf-fundamentals" />
+
+### The program in the kernel, in C
+
+`whoopens.bpf.c`, for the Go version.
+
+```c
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+
+struct key { char program[16]; __s32 error; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct key);
+    __type(value, __u64);
+} failed SEC(".maps");
+
+SEC("tracepoint/syscalls/sys_exit_openat")
+int on_open(struct trace_event_raw_sys_exit *ctx) {
+    struct key k = {};
+    __u64 one = 1, *n;
+
+    if (ctx->ret >= 0)
+        return 0; // it worked
+    bpf_get_current_comm(k.program, sizeof(k.program));
+    k.error = -ctx->ret;
+
+    n = bpf_map_lookup_elem(&failed, &k);
+    if (n) // without this check the verifier refuses the program
+        __sync_fetch_and_add(n, 1);
+    else
+        bpf_map_update_elem(&failed, &k, &one, BPF_ANY);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+### Where to go from here
+
+| You want to | Lesson |
+|---|---|
+| write a question in one line | [bpftrace and BCC recipes](/performance/bpftrace-and-bcc-recipes/) |
+| choose another hook | [Hooks](/performance/ebpf-hooks/) |
+| understand why a program is refused | [The verifier](/performance/ebpf-verifier/) |
+| build a tool for many kernel versions | [CO-RE and BTF](/performance/ebpf-co-re-btf/) |
+| refuse something instead of watching it | [eBPF for security](/performance/ebpf-security/) |
