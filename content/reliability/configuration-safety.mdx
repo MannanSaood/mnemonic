@@ -1,0 +1,599 @@
+---
+title: Configuration as a source of outages
+track: reliability
+group: Releases
+order: 13
+summary: A configuration change reaches every server in seconds and skips most of what a code change goes through. Checks stop the mistakes you can see in the file or in old traffic. A rollout in steps limits the others, if each wait is longer than the damage takes to show.
+intent: Know which mistakes your checks stop, and make sure that the rest reach one region and no more.
+changeRequest: Someone set the payment limit to 500 a minute and meant 500 a second. 70% of payments were refused in all six regions. Make sure a bad limit cannot do that again.
+languages: [go, python, typescript, rust]
+glossary: [config-semantic-check, config-replay-check, staged-rollout, bake-time, blast-radius, hermetic-build]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [reliability/release-engineering-and-canarying]
+skills: [release-engineering, reliability]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: reliability-configuration-safety
+  scenarios:
+    - try: "Predict, then press Push the change."
+      notice: "The strict schema passes the wrong unit, because 500 is a valid number. Three regions get it before the alarm rings, and 4,200 payments fail."
+    - try: "Set the wait to 5 min, then choose the mistake Used on the hour."
+      notice: "The wrong unit now stops at one region. The other one still hits five, because every wait was over before the settlement job read the value."
+    - try: "Turn on Replay yesterday's traffic and go through all four mistakes."
+      notice: "The schema and the replay stop one mistake each. Nothing in the file or in old traffic shows the other two, so only the rollout limits them."
+    - try: "Choose No alarm. Then find guards that complete the last challenge."
+      notice: "Without an alarm the steps make the outage longer and no smaller. One region first, 30 minutes of watching, then the rest together keeps all four mistakes small."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 104, w: 112, h: 56, title: Change, sub: limits.json }
+      after:  { x: 12, y: 104, w: 112, h: 56, title: Change, sub: limits.json }
+    - id: context
+      kind: context
+      before: { x: 178, y: 92, w: 148, h: 80, title: Pipeline, sub: is it JSON? }
+      after:  { x: 196, y: 104, w: 124, h: 56, title: Pipeline, sub: waves and watch }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 186, y: 12, w: 144, h: 52, title: "" }
+      after:  { x: 186, y: 12, w: 144, h: 52, title: Checks, sub: schema and replay }
+    - id: first
+      kind: concrete
+      before: { x: 412, y: 30, w: 136, h: 54, title: Dublin, sub: 500 a minute }
+      after:  { x: 412, y: 30, w: 136, h: 54, title: Dublin, sub: gets it first }
+    - id: rest
+      kind: concrete
+      before: { x: 412, y: 168, w: 136, h: 54, title: 5 other regions, sub: same minute }
+      after:  { x: 412, y: 168, w: 136, h: 54, title: 5 other regions, sub: 30 min later }
+    - id: unit
+      kind: concrete
+      appears: change
+      before: { x: 12, y: 204, w: 112, h: 48, title: Wrong unit, sub: "500" }
+      after:  { x: 12, y: 204, w: 112, h: 48, title: Wrong unit, sub: "500" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: strategy }
+    - { from: context, to: first }
+    - { from: context, to: rest }
+    - { from: unit, to: client }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: push.go
+      source: |
+        // push.go, run when a change to limits.json is merged
+        func Push(ctx context.Context, fleet []Region, file []byte) error {
+            var limits Limits
+            if err := json.Unmarshal(file, &limits); err != nil {
+                return err // not JSON, or a value of the wrong type
+            }
+            for _, region := range fleet {
+                if err := region.Apply(ctx, limits); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+      roles: { client: [1, 1], context: [2, 12], first: [7, 10] }
+      change:
+        - { after: 6, add: ["    if limits.PerMinute < 1000 {", "        return fmt.Errorf(\"per_minute %d is too low\", limits.PerMinute)", "    }"] }
+    after:
+      file: push.go
+      source: |
+        // push.go, run when a change to limits.json is merged
+        const watch = 30 * time.Minute // longer than a fault takes to show and be noticed
+
+        func (p *Pipeline) Push(ctx context.Context, file []byte) error {
+            limits, err := Check(file, p.Yesterday)
+            if err != nil {
+                return err // no region has seen it
+            }
+            for i, wave := range p.Waves { // one region, then the others
+                err := applyAll(ctx, wave, limits)
+                if err == nil {
+                    err = staysHealthy(ctx, wave, watch)
+                }
+                if err != nil {
+                    undone := undo(context.WithoutCancel(ctx), p.Waves[:i+1], p.Current)
+                    return errors.Join(err, undone)
+                }
+            }
+            return nil
+        }
+
+        // Check refuses what can be seen before any customer is involved.
+        func Check(file []byte, yesterday Traffic) (Limits, error) {
+            var l Limits
+            dec := json.NewDecoder(bytes.NewReader(file))
+            dec.DisallowUnknownFields()
+            if err := dec.Decode(&l); err != nil {
+                return l, err
+            }
+            if l.PerMinute <= 0 {
+                return l, errors.New("per_minute is missing or not positive")
+            }
+            if share := yesterday.Refused(l); share > 0.01 {
+                return l, fmt.Errorf("would refuse %.0f%% of yesterday's payments", share*100)
+            }
+            return l, nil
+        }
+      roles: { client: [1, 1], context: [4, 19], strategy: [22, 36], schema: [24, 31], replay: [33, 34], first: [9, 10], watch: [11, 12], undo: [15, 16], rest: [9, 9], unit: [33, 33] }
+    again:
+      file: push_test.go
+      source: |
+        // push_test.go: Tuesday's change, against Monday's traffic
+        func TestWrongUnitNeverLeavesThePipeline(t *testing.T) {
+            region := &fakeRegion{}
+            p := &Pipeline{
+                Waves:     [][]Region{{region}},
+                Yesterday: loadTraffic(t, "testdata/monday.json"),
+            }
+
+            err := p.Push(t.Context(), []byte(`{"per_minute": 500}`))
+
+            if err == nil {
+                t.Fatal("the change was accepted")
+            }
+            if region.applied != 0 {
+                t.Fatalf("%d regions got the change", region.applied)
+            }
+        }
+    cost:
+      before: { text: "70% refused · 6 regions", value: 1.0 }
+      after: { text: "refused at review · 0 regions", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: "Essential"
+      note: "`json.Unmarshal` ignores keys it does not know, and a missing number becomes 0. So one misspelt key silently turns a limit into zero. `DisallowUnknownFields` closes the first half. For the second half check for zero, or use a pointer field when zero is a legal value."
+      seenIn: "`json.Decoder.DisallowUnknownFields`. `nginx -t` and `promtool check config` do the same job for their own files, before a reload."
+  python:
+    before:
+      file: push.py
+      source: |
+        # push.py, run when a change to limits.json is merged
+        def push(fleet: list[Region], file: bytes) -> None:
+            raw = json.loads(file)  # raises if it is not JSON
+            limits = Limits(per_minute=raw.get("per_minute", 0))
+            for region in fleet:
+                region.apply(limits)
+      roles: { client: [1, 1], context: [2, 6], first: [5, 6] }
+      change:
+        - { after: 4, add: ["    if limits.per_minute < 1000:", "        raise ValueError(f\"per_minute {limits.per_minute} is too low\")"] }
+    after:
+      file: push.py
+      source: |
+        # push.py, run when a change to limits.json is merged
+        WATCH = timedelta(minutes=30)  # longer than a fault takes to show and be noticed
+
+
+        class Limits(BaseModel):
+            model_config = ConfigDict(extra="forbid", frozen=True)
+            per_minute: PositiveInt  # no default, so a misspelt key cannot pass
+
+
+        @dataclass
+        class Pipeline:
+            waves: list[list[Region]]  # one region, then the others
+            current: Limits
+            yesterday: Traffic
+
+            def push(self, file: bytes) -> None:
+                limits = check(file, self.yesterday)  # raises before any region has seen it
+                for i, wave in enumerate(self.waves):
+                    try:
+                        for region in wave:
+                            region.apply(limits)
+                        stays_healthy(wave, WATCH)
+                    except Exception:
+                        undo(self.waves[: i + 1], self.current)
+                        raise
+
+
+        def check(file: bytes, yesterday: Traffic) -> Limits:
+            """Refuses what can be seen before any customer is involved."""
+            limits = Limits.model_validate_json(file)
+            share = yesterday.refused(limits)
+            if share > 0.01:
+                raise ValueError(f"would refuse {share:.0%} of yesterday's payments")
+            return limits
+      roles: { client: [1, 1], context: [16, 25], strategy: [28, 34], schema: [5, 7], replay: [31, 33], first: [18, 21], watch: [22, 22], undo: [23, 25], rest: [18, 18], unit: [31, 31] }
+    again:
+      file: test_push.py
+      source: |
+        # test_push.py: Tuesday's change, against Monday's traffic
+        def test_wrong_unit_never_leaves_the_pipeline(monday: Traffic):
+            region = FakeRegion()
+            pipeline = Pipeline(
+                waves=[[region]], current=Limits(per_minute=20_000), yesterday=monday
+            )
+
+            with pytest.raises(ValueError, match="would refuse 70%"):
+                pipeline.push(b'{"per_minute": 500}')
+
+            assert region.applied == []
+    cost:
+      before: { text: "70% refused · 6 regions", value: 1.0 }
+      after: { text: "refused at review · 0 regions", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: "Essential"
+      note: "`dict.get` with a default is the usual way a typo becomes a silent zero. Read `raw[\"per_minute\"]`, or give the job to a model that has no default and forbids extra keys. Pydantic ignores extra keys unless you set `extra=\"forbid\"`."
+      seenIn: "Pydantic's `ConfigDict(extra=\"forbid\")` and `pydantic-settings`. `jsonschema` with `additionalProperties: false`."
+  typescript:
+    before:
+      file: push.ts
+      source: |
+        // push.ts, run when a change to limits.json is merged
+        export async function push(fleet: Region[], file: string) {
+          const limits = JSON.parse(file) as Limits; // throws if it is not JSON
+          for (const region of fleet) {
+            await region.apply(limits);
+          }
+        }
+      roles: { client: [1, 1], context: [2, 5], first: [4, 5] }
+      change:
+        - { after: 3, add: ["  if (limits.perMinute < 1000) throw new Error(`perMinute ${limits.perMinute} is too low`);"] }
+    after:
+      file: push.ts
+      source: |
+        // push.ts, run when a change to limits.json is merged
+        const watchMinutes = 30; // longer than a fault takes to show and be noticed
+
+        const Limits = z.strictObject({ perMinute: z.number().int().positive() });
+        export type Limits = z.infer<typeof Limits>;
+
+        interface Pipeline {
+          waves: Region[][]; // one region, then the others
+          current: Limits;
+          yesterday: Traffic;
+        }
+
+        export async function push({ waves, current, yesterday }: Pipeline, file: string) {
+          const limits = check(file, yesterday); // throws before any region has seen it
+          for (const [i, wave] of waves.entries()) {
+            try {
+              await Promise.all(wave.map((region) => region.apply(limits)));
+              await staysHealthy(wave, watchMinutes);
+            } catch (cause) {
+              await undo(waves.slice(0, i + 1), current);
+              throw cause;
+            }
+          }
+        }
+
+        /** Refuses what can be seen before any customer is involved. */
+        export function check(file: string, yesterday: Traffic): Limits {
+          const limits = Limits.parse(JSON.parse(file));
+          const share = yesterday.refused(limits);
+          if (share > 0.01) {
+            throw new Error(`would refuse ${Math.round(share * 100)}% of yesterday's payments`);
+          }
+          return limits;
+        }
+      roles: { client: [1, 1], context: [13, 21], strategy: [26, 33], schema: [4, 4], replay: [29, 31], first: [15, 17], watch: [18, 18], undo: [19, 21], rest: [15, 15], unit: [29, 29] }
+    again:
+      file: push.test.ts
+      source: |
+        // push.test.ts: Tuesday's change, against Monday's traffic
+        test("a wrong unit never leaves the pipeline", async () => {
+          const applied: Limits[] = [];
+          const region: Region = { apply: async (l) => void applied.push(l) };
+          const pipeline = { waves: [[region]], current: { perMinute: 20_000 }, yesterday: monday };
+
+          await assert.rejects(push(pipeline, '{"perMinute": 500}'), /would refuse 70%/);
+
+          assert.deepEqual(applied, []);
+        });
+    cost:
+      before: { text: "70% refused · 6 regions", value: 1.0 }
+      after: { text: "refused at review · 0 regions", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: "Essential"
+      note: "`as Limits` checks nothing at run time. A misspelt key gives `undefined`, and `count > undefined` is always false, so the limit is silently off instead of zero. The same typo has the opposite effect in Go. A plain `z.object` drops unknown keys without a word; `z.strictObject` refuses them."
+      seenIn: "Zod's `z.strictObject`. JSON Schema with `additionalProperties: false`, which editors also use to underline the typo while you write it."
+  rust:
+    before:
+      file: push.rs
+      source: |
+        // push.rs, run when a change to limits.json is merged
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)] // a field that is missing becomes 0
+        pub struct Limits {
+            pub per_minute: u32,
+        }
+
+        pub fn push(fleet: &[Box<dyn Region>], file: &[u8]) -> Result<(), PushError> {
+            let limits: Limits = serde_json::from_slice(file)?;
+            for region in fleet {
+                region.apply(&limits)?;
+            }
+            Ok(())
+        }
+      roles: { client: [1, 1], context: [8, 13], first: [10, 11] }
+      change:
+        - { after: 9, add: ["    if limits.per_minute < 1000 {", "        return Err(PushError::TooLow(limits.per_minute));", "    }"] }
+    after:
+      file: push.rs
+      source: |
+        // push.rs, run when a change to limits.json is merged
+        const WATCH: Duration = Duration::from_secs(30 * 60); // longer than a fault takes to show
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Limits {
+            pub per_minute: NonZeroU32, // required, and 0 does not parse
+        }
+
+        impl Pipeline {
+            pub fn push(&self, file: &[u8]) -> Result<(), PushError> {
+                let limits = check(file, &self.yesterday)?; // no region has seen it
+                for (i, wave) in self.waves.iter().enumerate() { // one region, then the others
+                    let result = apply_all(wave, &limits)
+                        .and_then(|()| stays_healthy(wave, WATCH));
+                    if let Err(cause) = result {
+                        undo(&self.waves[..=i], &self.current)?;
+                        return Err(cause);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        /// Refuses what can be seen before any customer is involved.
+        pub fn check(file: &[u8], yesterday: &Traffic) -> Result<Limits, PushError> {
+            let limits: Limits = serde_json::from_slice(file)?;
+            let share = yesterday.refused(&limits);
+            if share > 0.01 {
+                return Err(PushError::WouldRefuse(share));
+            }
+            Ok(limits)
+        }
+      roles: { client: [1, 1], context: [11, 21], strategy: [25, 32], schema: [5, 7], replay: [28, 30], first: [13, 14], watch: [15, 15], undo: [16, 18], rest: [13, 13], unit: [28, 28] }
+    again:
+      file: tests/push.rs
+      source: |
+        // Tuesday's change, against Monday's traffic
+        #[test]
+        fn a_wrong_unit_never_leaves_the_pipeline() {
+            let region = FakeRegion::default();
+            let applied = region.applied.clone();
+            let pipeline = Pipeline {
+                waves: vec![vec![Box::new(region) as Box<dyn Region>]],
+                current: Limits { per_minute: NonZeroU32::new(20_000).unwrap() },
+                yesterday: monday(),
+            };
+
+            let result = pipeline.push(br#"{"per_minute": 500}"#);
+
+            assert!(matches!(result, Err(PushError::WouldRefuse(_))));
+            assert_eq!(applied.load(Ordering::Relaxed), 0);
+        }
+    cost:
+      before: { text: "70% refused · 6 regions", value: 1.0 }
+      after: { text: "refused at review · 0 regions", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: "Essential"
+      note: "Serde refuses a missing field unless you write `#[serde(default)]`, so that attribute deserves a second look in any configuration struct. Unknown keys are ignored until you add `deny_unknown_fields`. Types such as `NonZeroU32` put a rule into the type, and then nobody can forget to check it."
+      seenIn: "Serde's `deny_unknown_fields` container attribute."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: A merged change starts the pipeline. The schema check reads the file and refuses keys it does not know, missing values and values of the wrong type.
+    nodes: [client, context, strategy]
+    edges: [client>context, context>strategy]
+    role: schema
+  - text: 500 is a valid number, so the schema passes it. The replay asks what this limit would have done to yesterday's payments. It would have refused 70% of them, and the change stops here.
+    nodes: [strategy, unit]
+    edges: [context>strategy]
+    role: replay
+  - text: A change that passes both goes to one region first. If it holds a mistake that no check can see, that region is the only one that can be hurt.
+    nodes: [context, first]
+    edges: [context>first]
+    role: first
+  - text: The pipeline watches that region for 30 minutes before it goes on. The wait has to cover the first real use of the value and the time the alarm needs.
+    nodes: [context, first, rest]
+    edges: [context>first]
+    role: watch
+  - text: If payments start to fail, the pipeline puts the old values back in every region it has touched. Nobody has to find out first what was wrong.
+    nodes: [context, first, rest]
+    edges: [context>first, context>rest]
+    role: undo
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A strict schema passes a changed limit, and one minute later most payments are refused. How can that be?
+    options:
+      - text: The value was well formed and wrong. A schema knows keys and types, and it does not know what the number will do to real traffic.
+        correct: true
+        why: Right. 500 is as valid as 30,000. Only running it against real payments shows the difference.
+      - text: The schema check must have a bug, because a valid file cannot cause an outage.
+        why: Valid only means that the program can read the file. Most dangerous values are perfectly readable.
+      - text: Configuration is read by people, so a second reviewer would have been the only possible protection.
+        why: A reviewer helps, but would have to notice the unit. A replay of old traffic shows the effect without relying on that.
+  engineer:
+    question: Your alarm needs 6 minutes to notice a failure. A pipeline sends each change to ten regions, one every 2 minutes. What do the steps give you?
+    options:
+      - text: Little. Three regions have the change by the time the alarm rings. The wait should be longer than the time to notice.
+        correct: true
+        why: Right. Regions get it at minutes 0, 2 and 4, and the next step at minute 6 is the first one that the alarm can stop.
+      - text: Full protection, since only one region changes at a time.
+        why: One at a time does not help if the next one starts before you know how the last one did.
+      - text: Nothing at all, so they should push everywhere at once.
+        why: Seven regions are still spared. The steps are too fast, and that is easy to repair.
+  deep:
+    question: A configuration file is a template. It fetches the list of banks from an internal service while it is rendered. A change is rolled back to the previous commit, and the result is not the same as before. Why?
+    options:
+      - text: The output depends on something outside the commit, and that has changed since. Render once, store the result, and roll back to the stored result.
+        correct: true
+        why: Right. This is what hermetic means here. The same commit has to give the same output every time, or a rollback is a new, untested change.
+      - text: Rolling back a commit never restores configuration, so a fix has to go forward.
+        why: It does restore it when the output depends only on the commit. The outside call is what breaks this.
+      - text: The template language is not strict enough about types.
+        why: The types may be perfect. The list of banks was fetched twice, with two different answers.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Schema check
+      example: strict decoding of limits.json
+      job: Refuses unknown keys, missing values, wrong types and values that are never legal.
+    - role: Replay
+      example: the new limit against yesterday's payments
+      job: Shows what a legal value would do before it does it.
+    - role: First region
+      example: Dublin
+      job: Takes the risk for the others. Choose one that is small and still like them.
+    - role: Watch
+      example: 30 minutes
+      job: Gives the damage time to happen and the alarm time to notice.
+    - role: Undo
+      example: put the current values back
+      job: Ends the damage without a diagnosis.
+  useWhen:
+    - A file, flag or table can change what running servers do without a new build.
+    - One change reaches more than one region, cell or customer.
+    - People change the values under time pressure, for example during an incident.
+  avoidWhen:
+    - A setting is needed at once to end an incident. Have a separate, small set of tested switches for that, and keep the schema check even there.
+    - The value belongs in code because it changes only when the code does. Then it needs no configuration at all.
+  tradeoffs:
+    - Each wait delays good changes too. With one region first and the rest together you pay for it once.
+    - A replay needs recorded traffic, and it only covers effects that you can calculate from it.
+    - A strict schema makes a rollout order necessary. Servers must know a new key before the file may use it.
+    - Every knob you add is one more value that can be wrong. A good default that nobody changes is the cheapest safeguard.
+  lookalikes:
+    - name: Canary release
+      how: The same idea for a new version of the program. A canary usually takes a share of the traffic in one place, and compares it with the old version there.
+    - name: Feature flag
+      how: A configuration value that picks a code path. Turning a flag on for everyone is a push to every region at once, so it needs the same steps.
+    - name: Rolling restart
+      how: Protects capacity while servers restart. It does not ask whether the new value is any good.
+---
+
+## [concept] Configuration as a source of outages
+
+**A configuration change alters what running servers do without a new build. It often reaches all of them within seconds. So a mistake in it needs two defences: checks before the change goes out, and a rollout that limits how far it gets.**
+
+Code passes tests, review and a <Term id="staged-rollout">staged rollout</Term>. A setting is often one edited line, and it can do as much harm. A limit of 0 stops a payment service just as well as a broken build.
+
+<Depth level={2}>
+Ask two questions about each mistake. Could it be seen before the push? Then a check should refuse it. If not, how many regions have it by the time somebody knows? That number is the <Term id="blast-radius">blast radius</Term>, and the rollout decides it.
+</Depth>
+
+<Depth level={3}>
+Treat the setting as part of the release. Keep it in version control and review it as a diff of the final values, not only of the template. The final values should depend on the commit alone, just as a <Term id="hermetic-build">hermetic build</Term> does. Then a rollback gives you exactly what ran before.
+</Depth>
+
+## [problem] A limit in a file
+
+The payment API reads the limit per customer from `limits.json`. When someone merges a change to that file, this job sends it to six regions. It has worked for two years, and people like how fast it is.
+
+<Depth level={2}>
+The code does have a check: the file must be readable. A key with a typo passes in all four versions here. In three of them the limit becomes 0. In TypeScript it becomes `undefined`, and the limit is off.
+</Depth>
+
+<Depth level={3}>
+The loop looks like a rollout, since it goes region by region. It has no wait and it looks at nothing in between, so it finishes within seconds. If `Apply` succeeds, the region has taken the value. That says nothing about the payments.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** someone set the limit to 500 a minute and meant 500 a second. 70% of payments were refused in all six regions. Make sure a bad limit cannot do that again.
+
+The marked lines add a lower bound. It stops last week's mistake. It also refuses a real limit of 600 for a small test customer, and it knows nothing about the next mistake: a timeout that is too short, or a batch size that is too large.
+
+<Depth level={2}>
+Bounds are useful where a value is never legal, such as a negative limit. As a guard against outages they grow into a list of old accidents. The question that covers many of them at once is what the new value would do to yesterday's traffic. That is a <Term id="config-semantic-check">check of the meaning</Term>, and not only of the form.
+</Depth>
+
+<Depth level={3}>
+A better name would have helped before any check. `per_minute` was in the file, and the author still thought in seconds. Write the unit into the key, or accept `"500/s"` and parse it. Fewer knobs help as well: a limit that is calculated from the customer's contract cannot be typed in the wrong unit.
+</Depth>
+
+## [morph] Check first, then go in steps
+
+Drag the slider. The pipeline refuses what it can see. What is left goes to one region, waits, and then goes to the others.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The wait is often called <Term id="bake-time">bake time</Term>. Put the longest one after the first region. The AWS article on safe deployments gives the same advice: early waves wait longer, and later waves go to many regions in parallel. A good change then arrives everywhere after one long wait instead of five.
+</Depth>
+
+<Depth level={3}>
+How long is enough? Add up three times: until the value is first used, until the damage shows in a metric, and until the alarm rings. The first one is easy to forget. A value read by an hourly job, a cache lifetime or a code path for one kind of customer can sleep for hours. If you can, trigger the use yourself in the first region, so that you need not wait for it.
+</Depth>
+
+## [walk] Follow the wrong unit through the pipeline
+
+A change with `500` in it is merged. Step through it with the numbered buttons.
+
+<Depth level={3}>
+The servers need a defence of their own, for the day the pipeline is bypassed. When a server gets a new file that it cannot accept, it should keep the values it has and report an error. A server that exits on a bad file seems strict, but it turns one bad file into a fleet that cannot start. The hard case is a restart, when there are no old values in memory. Keep the last accepted file on disk for that.
+</Depth>
+
+## [again] The same change again
+
+The same line is merged again. The <Term id="config-replay-check">replay</Term> says that this limit would refuse 70% of yesterday's payments, and the pipeline stops before the first region. The author reads that sentence, sees the unit, and writes 30,000.
+
+<Depth level={2}>
+Show the result of the replay in the review even when it passes. "Refuses 0.1% today, 0.4% with this change" tells a reviewer much more than one changed number does.
+</Depth>
+
+<Depth level={3}>
+Some correct changes will trip the replay, for example a limit that is lowered on purpose during an attack. Give people a way to accept the shown effect for one change, and record who did. If the only way past the check is to switch it off, it will be off when you need it.
+</Depth>
+
+## [play] Push four mistakes past your guards
+
+Four real kinds of mistake wait in the file. Choose your guards and see how many regions each one reaches, and how long a good change has to wait for them.
+
+## [lens] How each language does it
+
+Each language here has a way to refuse unknown keys, and none does it by default. What a misspelt key turns into differs by language.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Check the file twice with the same code: in the pipeline before the push, and in the server when it loads. If the two use different code, they will disagree one day about what is valid.
+</Depth>
+
+<Depth level={3}>
+Strict decoding has an order. If you add a key, servers that do not know it will refuse the whole file. So ship the program that knows the key first, and use the key afterwards. To remove one, go the other way round.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="reliability-configuration-safety" />
+
+### Which guard stops which mistake
+
+| Mistake | Schema | Replay | Rollout in steps |
+|---|---|---|---|
+| Misspelt key, missing value, text instead of a number | stops it | | limits it |
+| Legal number in the wrong unit | | stops it | limits it |
+| Value that is wrong for a partner or one region | | | limits it, if the first region has the problem or the others follow one by one |
+| Value that is first used later | | | limits it, if the wait covers the first use |
+
+An empty cell means that this guard cannot see the mistake.
+
+[Release engineering and canarying](/reliability/release-engineering-and-canarying/) shows how much traffic a first step needs. [ConfigMaps and Secrets](/kubernetes/config-and-secrets/) shows when a running pod sees a new value.
