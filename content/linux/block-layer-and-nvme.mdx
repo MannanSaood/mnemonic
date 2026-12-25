@@ -1,0 +1,557 @@
+---
+title: The block layer, I/O schedulers and NVMe
+track: linux
+group: Files and memory
+order: 17
+summary: Between the file system and the disk, requests are joined, sometimes sorted, and handed out through queues. A hard disk gains a lot from a good order. An NVMe disk has many queues and no arm, so sorting costs more than it saves when many cores ask.
+intent: Know what happens to a request before it reaches the disk, and choose an I/O scheduler that fits the disk.
+changeRequest: "The archive moves to hosts with NVMe disks. Set them up like the old ones."
+languages: [go, python, typescript, rust]
+glossary: [block-layer, bio-request, io-request-merging, io-scheduler, blk-mq, hardware-dispatch-queue, disk-queue-depth, dma-transfer]
+
+prerequisites: [linux/the-page-cache-and-readahead]
+skills: [linux, storage, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-block-layer-and-nvme
+  scenarios:
+    - try: "Predict. Then read the six requests in an order that keeps the arm's way short."
+      notice: "On the hard disk your order saves many milliseconds. On NVMe every order takes 0.08 ms."
+    - try: "Compare the first two rows of the table."
+      notice: "Joining neighbours alone cuts the hard disk from 127 ms to 85 ms. Four moves of the arm are gone."
+    - try: "In the lower part, stay on NVMe with 16 cores and compare the three schedulers."
+      notice: "With none, the disk is the limit. With bfq, all cores wait for one lock and a quarter of the reads get through."
+    - try: "Switch to the hard disk."
+      notice: "Now both schedulers win, and the lock does not show at all. The arm takes ten thousand times as long."
+
+# before: one queue in front of every disk. after: merge, then a scheduler or a queue per core.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: reads
+      kind: client
+      before: { x: 8, y: 110, w: 92, h: 50, title: Reads, sub: file pages }
+      after:  { x: 8, y: 110, w: 92, h: 50, title: Reads, sub: file pages }
+    - id: merge
+      kind: context
+      before: { x: 176, y: 92, w: 164, h: 86, title: One queue, sub: for every disk }
+      after:  { x: 132, y: 110, w: 118, h: 50, title: Merge, sub: join neighbours }
+    - id: sched
+      kind: strategy
+      appears: after
+      before: { x: 288, y: 32, w: 122, h: 50, title: Scheduler, sub: "sorts, one lock" }
+      after:  { x: 288, y: 32, w: 122, h: 50, title: Scheduler, sub: "sorts, one lock" }
+    - id: queues
+      kind: strategy
+      appears: after
+      before: { x: 288, y: 188, w: 122, h: 50, title: Queues, sub: one per core }
+      after:  { x: 288, y: 188, w: 122, h: 50, title: Queues, sub: one per core }
+    - id: hdd
+      kind: concrete
+      before: { x: 416, y: 60, w: 134, h: 50, title: Hard disk, sub: any order will do }
+      after:  { x: 448, y: 32, w: 104, h: 50, title: Hard disk, sub: "1 queue, 1 arm" }
+    - id: nvme
+      kind: concrete
+      before: { x: 416, y: 160, w: 134, h: 50, title: NVMe, sub: "the same, faster" }
+      after:  { x: 448, y: 188, w: 104, h: 50, title: NVMe, sub: many queues }
+  edges:
+    - { from: reads, to: merge }
+    - { from: merge, to: sched }
+    - { from: merge, to: queues }
+    - { from: sched, to: hdd }
+    - { from: queues, to: nvme }
+
+code:
+  go:
+    before:
+      file: tune.go
+      source: |
+        // tune.go: runs at boot on every archive host
+        var disks = []string{"sda", "sdb", "sdc"}
+
+        func tune() error {
+        	for _, disk := range disks {
+        		// Several jobs share each disk, and bfq gives each its turn.
+        		path := filepath.Join("/sys/block", disk, "queue/scheduler")
+        		if err := os.WriteFile(path, []byte("bfq"), 0o644); err != nil {
+        			return fmt.Errorf("tune %s: %w", disk, err)
+        		}
+        	}
+        	return nil
+        }
+      roles: { reads: [1, 2], merge: [7, 8], sched: [7, 8], hdd: [2, 2], nvme: [2, 2] }
+      change:
+        - { line: 2, replace: 'var disks = []string{"nvme0n1", "nvme1n1"}' }
+    after:
+      file: tune.go
+      source: |
+        // tune.go: runs at boot on every archive host, and asks each disk what it is
+        func tune(disks []string) error {
+        	for _, disk := range disks {
+        		dir := filepath.Join("/sys/block", disk)
+        		rotational, err := os.ReadFile(filepath.Join(dir, "queue/rotational"))
+        		if err != nil {
+        			return err
+        		}
+        		queues, err := os.ReadDir(filepath.Join(dir, "mq")) // one entry per hardware queue
+        		if err != nil {
+        			return err
+        		}
+        		name := schedulerFor(strings.TrimSpace(string(rotational)) == "1", len(queues))
+        		if err := os.WriteFile(filepath.Join(dir, "queue/scheduler"), []byte(name), 0o644); err != nil {
+        			return fmt.Errorf("tune %s: %w", disk, err)
+        		}
+        	}
+        	return nil
+        }
+
+        func schedulerFor(rotational bool, queues int) string {
+        	switch {
+        	case queues > 1:
+        		return "none" // the cores need not share a queue
+        	case rotational:
+        		return "bfq" // one arm, shared by several jobs
+        	default:
+        		return "mq-deadline" // the kernel's own choice for one queue
+        	}
+        }
+      roles: { reads: [2, 3], merge: [13, 13], sched: [25, 28], hdd: [25, 26], queues: [23, 24], nvme: [23, 24], ask: [5, 12], many: [23, 24], sort: [25, 26], set: [14, 16] }
+    again:
+      file: tune_test.go
+      source: |
+        // tune_test.go: old and new hosts run the same program
+        func TestSchedulerFor(t *testing.T) {
+        	tests := []struct {
+        		disk       string
+        		rotational bool
+        		queues     int
+        		want       string
+        	}{
+        		{"hard disk", true, 1, "bfq"},
+        		{"SATA SSD", false, 1, "mq-deadline"},
+        		{"NVMe", false, 32, "none"},
+        	}
+        	for _, tt := range tests {
+        		if got := schedulerFor(tt.rotational, tt.queues); got != tt.want {
+        			t.Errorf("%s: got %s, want %s", tt.disk, got, tt.want)
+        		}
+        	}
+        }
+    cost:
+      before: { text: "32 cores share one lock · a quarter of the reads", value: 0.75 }
+      after: { text: "a queue per core · the disk is the limit", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: For databases
+      note: '`ReadAt` on a file blocks a thread in the kernel until the block layer reports the request as done. To have many requests in the queues at once, run many goroutines. The runtime adds threads for those that block.'
+      seenIn: '`os.File.ReadAt` in an `errgroup` with `SetLimit`. The limit is your queue depth at the disk.'
+
+  python:
+    before:
+      file: tune.py
+      source: |
+        # tune.py: runs at boot on every archive host
+        from pathlib import Path
+
+        DISKS = ["sda", "sdb", "sdc"]
+
+
+        def tune() -> None:
+            for disk in DISKS:
+                # Several jobs share each disk, and bfq gives each its turn.
+                Path("/sys/block", disk, "queue/scheduler").write_text("bfq")
+      roles: { reads: [1, 4], merge: [10, 10], sched: [10, 10], hdd: [4, 4], nvme: [4, 4] }
+      change:
+        - { line: 4, replace: 'DISKS = ["nvme0n1", "nvme1n1"]' }
+    after:
+      file: tune.py
+      source: |
+        # tune.py: runs at boot on every archive host, and asks each disk what it is
+        from pathlib import Path
+
+
+        def tune(disks: list[str]) -> None:
+            for disk in disks:
+                device = Path("/sys/block", disk)
+                rotational = (device / "queue/rotational").read_text().strip() == "1"
+                queues = len(list((device / "mq").iterdir()))  # one entry per hardware queue
+                (device / "queue/scheduler").write_text(scheduler_for(rotational, queues))
+
+
+        def scheduler_for(rotational: bool, queues: int) -> str:
+            if queues > 1:
+                return "none"  # the cores need not share a queue
+            if rotational:
+                return "bfq"  # one arm, shared by several jobs
+            return "mq-deadline"  # the kernel's own choice for one queue
+      roles: { reads: [5, 6], merge: [10, 10], sched: [16, 18], hdd: [16, 17], queues: [14, 15], nvme: [14, 15], ask: [8, 9], many: [14, 15], sort: [16, 17], set: [10, 10] }
+    again:
+      file: test_tune.py
+      source: |
+        # test_tune.py: old and new hosts run the same program
+        import pytest
+
+        from tune import scheduler_for
+
+
+        @pytest.mark.parametrize("disk, rotational, queues, want", [
+            ("hard disk", True, 1, "bfq"),
+            ("SATA SSD", False, 1, "mq-deadline"),
+            ("NVMe", False, 32, "none"),
+        ])
+        def test_scheduler_for(disk: str, rotational: bool, queues: int, want: str) -> None:
+            assert scheduler_for(rotational, queues) == want
+    cost:
+      before: { text: "32 cores share one lock · a quarter of the reads", value: 0.75 }
+      after: { text: "a queue per core · the disk is the limit", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: For databases
+      note: '`os.pread` blocks its thread until the block layer reports the request as done. The interpreter lets other threads run meanwhile, so a pool of threads keeps many requests in the queues. One thread keeps one there, and an NVMe disk is then almost idle.'
+      seenIn: '`concurrent.futures.ThreadPoolExecutor` around `os.pread`. The number of workers is your queue depth at the disk.'
+
+  typescript:
+    before:
+      file: tune.ts
+      source: |
+        // tune.ts: runs at boot on every archive host
+        import { writeFile } from "node:fs/promises";
+
+        const disks = ["sda", "sdb", "sdc"];
+
+        export async function tune(): Promise<void> {
+          for (const disk of disks) {
+            // Several jobs share each disk, and bfq gives each its turn.
+            await writeFile(`/sys/block/${disk}/queue/scheduler`, "bfq");
+          }
+        }
+      roles: { reads: [1, 4], merge: [9, 9], sched: [9, 9], hdd: [4, 4], nvme: [4, 4] }
+      change:
+        - { line: 4, replace: 'const disks = ["nvme0n1", "nvme1n1"];' }
+    after:
+      file: tune.ts
+      source: |
+        // tune.ts: runs at boot on every archive host, and asks each disk what it is
+        import { readdir, readFile, writeFile } from "node:fs/promises";
+
+        export async function tune(disks: string[]): Promise<void> {
+          for (const disk of disks) {
+            const dir = `/sys/block/${disk}`;
+            const rotational = (await readFile(`${dir}/queue/rotational`, "utf8")).trim() === "1";
+            const queues = (await readdir(`${dir}/mq`)).length; // one entry per hardware queue
+            await writeFile(`${dir}/queue/scheduler`, schedulerFor(rotational, queues));
+          }
+        }
+
+        export function schedulerFor(rotational: boolean, queues: number): string {
+          if (queues > 1) return "none"; // the cores need not share a queue
+          if (rotational) return "bfq"; // one arm, shared by several jobs
+          return "mq-deadline"; // the kernel's own choice for one queue
+        }
+      roles: { reads: [4, 5], merge: [9, 9], sched: [15, 16], hdd: [15, 15], queues: [14, 14], nvme: [14, 14], ask: [7, 8], many: [14, 14], sort: [15, 15], set: [9, 9] }
+    again:
+      file: tune.test.ts
+      source: |
+        // tune.test.ts: old and new hosts run the same program
+        import assert from "node:assert/strict";
+        import { test } from "node:test";
+        import { schedulerFor } from "./tune.ts";
+
+        test("each kind of disk gets its scheduler", () => {
+          assert.equal(schedulerFor(true, 1), "bfq"); // hard disk
+          assert.equal(schedulerFor(false, 1), "mq-deadline"); // SATA SSD
+          assert.equal(schedulerFor(false, 32), "none"); // NVMe
+        });
+    cost:
+      before: { text: "32 cores share one lock · a quarter of the reads", value: 0.75 }
+      after: { text: "a queue per core · the disk is the limit", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: For databases
+      note: 'File reads run on the threads of libuv, 4 by default. So a Node.js process has at most 4 file reads at the disk at once, however many promises you start. A hard disk is busy with that, and an NVMe disk could take far more.'
+      seenIn: 'The variable `UV_THREADPOOL_SIZE`, set before the process starts. It is your queue depth at the disk.'
+
+  rust:
+    before:
+      file: tune.rs
+      source: |
+        // tune.rs: runs at boot on every archive host
+        use std::{fs, io, path::Path};
+
+        const DISKS: &[&str] = &["sda", "sdb", "sdc"];
+
+        pub fn tune() -> io::Result<()> {
+            for disk in DISKS {
+                // Several jobs share each disk, and bfq gives each its turn.
+                let dir = Path::new("/sys/block").join(disk);
+                fs::write(dir.join("queue/scheduler"), "bfq")?;
+            }
+            Ok(())
+        }
+      roles: { reads: [1, 4], merge: [10, 10], sched: [10, 10], hdd: [4, 4], nvme: [4, 4] }
+      change:
+        - { line: 4, replace: 'const DISKS: &[&str] = &["nvme0n1", "nvme1n1"];' }
+    after:
+      file: tune.rs
+      source: |
+        // tune.rs: runs at boot on every archive host, and asks each disk what it is
+        use std::{fs, io, path::Path};
+
+        pub fn tune(disks: &[&str]) -> io::Result<()> {
+            for disk in disks {
+                let dir = Path::new("/sys/block").join(disk);
+                let rotational = fs::read_to_string(dir.join("queue/rotational"))?.trim() == "1";
+                let queues = fs::read_dir(dir.join("mq"))?.count(); // one entry per hardware queue
+                fs::write(dir.join("queue/scheduler"), scheduler_for(rotational, queues))?;
+            }
+            Ok(())
+        }
+
+        fn scheduler_for(rotational: bool, queues: usize) -> &'static str {
+            match (rotational, queues) {
+                (_, 2..) => "none",         // the cores need not share a queue
+                (true, _) => "bfq",         // one arm, shared by several jobs
+                (false, _) => "mq-deadline", // the kernel's own choice for one queue
+            }
+        }
+      roles: { reads: [4, 5], merge: [9, 9], sched: [17, 18], hdd: [17, 17], queues: [16, 16], nvme: [16, 16], ask: [7, 8], many: [16, 16], sort: [17, 17], set: [9, 9] }
+    again:
+      file: tune.rs
+      source: |
+        // tune.rs: old and new hosts run the same program
+        #[cfg(test)]
+        mod tests {
+            use super::scheduler_for;
+
+            #[test]
+            fn each_kind_of_disk_gets_its_scheduler() {
+                assert_eq!(scheduler_for(true, 1), "bfq"); // hard disk
+                assert_eq!(scheduler_for(false, 1), "mq-deadline"); // SATA SSD
+                assert_eq!(scheduler_for(false, 32), "none"); // NVMe
+            }
+        }
+    cost:
+      before: { text: "32 cores share one lock · a quarter of the reads", value: 0.75 }
+      after: { text: "a queue per core · the disk is the limit", value: 0.08 }
+    lens:
+      need: 2
+      needLabel: For databases
+      note: '`read_exact_at` blocks its thread until the block layer reports the request as done. In async code, `tokio::fs` runs file calls on a pool of blocking threads. The number of calls that run at once is what the disk sees.'
+      seenIn: '`std::os::unix::fs::FileExt` with a pool of threads. Storage engines also use a ring, see [io_uring](/linux/io-uring-and-async-io/).'
+
+walk:
+  - text: "Ten pages are missing from the page cache. The file system says where on the disk they are, and passes a description of each read down. The block layer first looks for neighbours among the requests that are waiting, and joins them. Ten pages become six requests."
+    nodes: [reads, merge]
+    edges: [reads>merge]
+    role: ask
+  - text: "The hard disk has one queue, so the requests go through a scheduler. It keeps them for a moment in a sorted list and hands them out along the arm's way. If one waits for too long, it goes first."
+    nodes: [merge, sched, hdd]
+    edges: [merge>sched, sched>hdd]
+    role: sort
+  - text: "An NVMe disk has many queues. Each core puts its requests into a queue of its own and needs no lock that another core wants. The disk takes requests from all queues and works on them side by side."
+    nodes: [merge, queues, nvme]
+    edges: [merge>queues, queues>nvme]
+    role: many
+  - text: "The disk copies the data into the waiting pages by itself. Then it raises an interrupt. The kernel marks the request as done, and the threads that wait for these pages wake up."
+    nodes: [hdd, nvme]
+    edges: []
+    role: set
+
+checks:
+  overview:
+    question: "Why does a scheduler help a hard disk much more than an NVMe disk?"
+    options:
+      - text: "A hard disk has to move an arm, so the order of the requests decides how long they take."
+        correct: true
+        why: "Right. Sorting saves milliseconds of travel. An NVMe disk has nothing that travels, and it works on many requests at once."
+      - text: "An NVMe disk is too fast for the kernel to put requests in its queue."
+        why: "It has plenty of queues, and all requests go through them. They just gain nothing from being sorted."
+      - text: "A hard disk has no queue of its own, so the kernel must keep one."
+        why: "Hard disks keep a short queue too, and sort it themselves. The kernel's list is longer and lets it do more."
+  engineer:
+    question: "A database host has a fast NVMe disk with the scheduler bfq. Under full load, all cores are busy, the disk could do more, and more threads do not bring more reads. What do you try first?"
+    options:
+      - text: "Set the scheduler to none and measure again."
+        correct: true
+        why: "Right. Each request passes a list behind one lock. When many cores ask, that lock is the limit, and more threads only wait for it."
+      - text: "Raise nr_requests so that more requests fit in the queue."
+        why: "The queue is not too short. The time goes into the lock in front of it, and a longer list does not make it shorter."
+      - text: "Buy a faster disk."
+        why: "This one is not fully used. A faster disk behind the same lock delivers the same number of reads."
+  deep:
+    question: "With the scheduler none on a disk with 32 hardware queues, two programs on two cores ask for neighbouring blocks at the same moment. What does the disk get?"
+    options:
+      - text: "Usually two commands, because each core looks for neighbours only in its own queue."
+        correct: true
+        why: "Right. Looking into the other core's queue would need its lock, and that is what the design avoids. Two short commands cost an NVMe disk little."
+      - text: "One command, because the block layer always joins neighbours."
+        why: "It joins what waits in the same place. A scheduler has one list for all, and none does not."
+      - text: "One command, because the disk joins them in its queues."
+        why: "The disk gets two commands and answers each. What it does inside does not change what was sent."
+
+reference:
+  roles:
+    - role: bio
+      example: "16 KiB from sector 8,192 into these four pages"
+      job: Describes one piece of I/O. The file system builds it.
+    - role: Request
+      example: "one or more bios for neighbouring sectors"
+      job: What the driver gets. Merging adds a bio to a request that is still waiting.
+    - role: Scheduler
+      example: mq-deadline, bfq, kyber, or none
+      job: Decides which waiting request goes next.
+    - role: Software queue
+      example: one per core
+      job: Takes requests from its core without a lock that others want.
+    - role: Hardware queue
+      example: "/sys/block/nvme0n1/mq/0"
+      job: Leads to a queue of the device. One on a SATA disk, many on NVMe.
+  useWhen:
+    - "A hard disk is shared by jobs that read in different places. Keep mq-deadline, or try bfq if one job drowns the others."
+    - "Many cores read from NVMe and the disk is not the limit. Check that the scheduler is none."
+    - "You set up hosts with different kinds of disks from one recipe."
+  avoidWhen:
+    - "Reads come from the page cache. The block layer never sees them."
+    - "The disk is slow because it has too much to do. A new order does not make less work."
+    - "You have no measurement. The kernel's default looks at the number of queues, and it is a good one."
+  tradeoffs:
+    - "Sorting needs a list that all cores share, so it costs a lock."
+    - "A scheduler can protect one job from another. With none, the disk serves whoever asks most."
+    - "Waiting for neighbours or for a better order delays the first request a little."
+  lookalikes:
+    - name: Readahead
+      how: Makes requests longer before they reach the block layer. Merging joins what is already there.
+    - name: The disk's own queue
+      how: Hard disks sort the commands they hold as well, but they see only a few dozen of them.
+    - name: The CPU scheduler
+      how: Gives time to threads. An I/O scheduler gives turns at a disk to requests.
+---
+
+## [concept] Join, sort, hand out
+
+**A read that misses the page cache becomes a request to a disk. On its way through the <Term id="block-layer">block layer</Term> it can be joined with its neighbours and sorted, and then it goes into a queue of the device.**
+
+What helps depends on the disk. A hard disk has one arm, and a good order saves it long moves. An NVMe disk has no arm and many queues, so each core can hand over its requests without waiting for the others.
+
+<Depth level={2}>
+<Term id="io-request-merging">Merging</Term> helps everywhere, because one long command is cheaper than eight short ones. Sorting is the work of an <Term id="io-scheduler">I/O scheduler</Term>. It pays in saved travel and costs a list that all cores share. On a hard disk the travel is thousands of times more expensive than the list. On NVMe there is no travel, and only the price is left.
+</Depth>
+
+<Depth level={3}>
+For many years Linux had one queue per disk with one lock. That was fine for disks that did a few hundred requests a second. At hundreds of thousands, the cores spent their time on that lock. The <Term id="blk-mq">multi-queue block layer</Term> replaced it. Requests first go to a software queue of their core and then to a <Term id="hardware-dispatch-queue">hardware queue</Term>. The old path is gone since Linux 5.0.
+</Depth>
+
+## [problem] One recipe for all disks
+
+An archive keeps scanned invoices on hosts with hard disks. Backups, restores and customer downloads share each disk. In the beginning a running backup made every download crawl.
+
+Someone switched the disks to the scheduler `bfq`, which gives each program a fair share, and the problem was gone. Since then a small program sets it at every start.
+
+<Depth level={2}>
+This was a good decision. The scheduler sees requests from three jobs in three regions of the disk, and it serves each region for a while before it moves on. Without it, the arm would travel between them for every request.
+</Depth>
+
+<Depth level={3}>
+You can see and change the setting while the disk is in use. `cat /sys/block/sda/queue/scheduler` lists what is available, with the active one in brackets. Writing a name into the file switches to it, and the kernel loads the module if it has to. The setting is gone after a restart, so people put it into a start script or a udev rule.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the archive moves to hosts with NVMe disks. Set them up like the old ones.
+
+The marked line has the names of the new disks. The program runs and reports no error. A load test then reaches a quarter of the reads that the disk's data sheet promises, with every core busy.
+
+<Depth level={2}>
+Adding threads makes it no better. Every request of every core has to go through one list, and only one core can touch the list at a time. The kernel's documentation puts the work of `bfq` at 1.9 µs for each request on one older laptop CPU. A lock that is held for 1.9 µs can be passed at most 526,000 times a second.
+</Depth>
+
+<Depth level={3}>
+A [study from 2024](https://doi.org/10.1145/3629526.3645053) measured this with ten cores and eight NVMe disks. With `none` they reached 3.42 million small reads a second, with `kyber` 2.67, with `mq-deadline` 1.90 and with `bfq` 1.26 million. The authors traced the gap for the last two to waiting for locks. Later kernels may differ, so measure on yours.
+</Depth>
+
+## [morph] Two ways to a disk
+
+Drag the slider. The one queue opens up. Requests for the hard disk still go through a scheduler. Requests for the NVMe disk go into a queue of the core that made them.
+
+The program now asks each disk what it is. The file `rotational` says if something spins, and the directory `mq` has one entry for each hardware queue.
+
+<Depth level={2}>
+The kernel makes nearly the same choice by itself. A disk with one hardware queue starts with `mq-deadline`, and one with several starts with `none`. So the new hosts would have been fine with no program at all. The program is still needed for the old ones, because `bfq` is never the kernel's own choice. Your distribution may set other values with a udev rule.
+</Depth>
+
+<Depth level={3}>
+Look at the number of queues first, and only then at `rotational`. The driver for virtual disks, `virtio_blk`, reports them as rotational, whatever the host uses below. A guest cannot know the real order of blocks there, so sorting helps it little.
+
+Devices that are stacked on others, such as many LVM volumes, may have no `mq` directory. Set the scheduler on the disks below them.
+</Depth>
+
+## [walk] Ten pages on their way to a disk
+
+Follow the pages of one busy moment. Use the numbered buttons.
+
+<Depth level={2}>
+Merging needs requests that wait at the same time. A thread that sends several reads in one go keeps them on a small list of its own first, and joins neighbours there. This is called plugging. The list is passed on when it is full, when the thread is done, or when it goes to sleep. `iostat -x` shows how much was joined in the columns `rrqm/s` and `wrqm/s`.
+</Depth>
+
+<Depth level={3}>
+The file system describes each piece of I/O in a <Term id="bio-request">bio</Term>. The block layer puts one or more of them into a request, gives it a number, and hands it to the driver. The NVMe driver writes a command into a ring in memory and tells the device that the ring has a new entry. The device fetches the command, moves the data by <Term id="dma-transfer">DMA</Term>, and writes the number of the finished request into a second ring. Requests can finish in any order. A file system that needs an order has to wait for one before it sends the next.
+
+Linux makes room for 1,024 commands in each NVMe queue by default. A device that offers fewer queues than there are cores lets some cores share.
+</Depth>
+
+## [again] The same move, asked properly
+
+The new hosts run the same program as the old ones. It finds many queues and sets `none`, and the load test reaches the speed of the disk. The test holds one case for each kind of disk, so the next recipe can be checked before it runs on a host.
+
+<Depth level={2}>
+Something was lost, though. Nothing gives the backup and the downloads their turns any more. An NVMe disk has a lot of room, but a backup can still fill it. Limit the backup itself. The file `io.max` in its [cgroup](/linux/cgroups-v2/) sets a maximum of bytes or requests per second for a disk, and it works without a scheduler.
+</Depth>
+
+<Depth level={3}>
+Shares are harder than limits. The weight in `io.weight` has an effect only if something enforces it. That is either `bfq` or the kernel's cost controller, which an administrator must enable in `io.cost.qos`. `ionice` is similar. The kernel's documentation names `bfq` and `mq-deadline` as the schedulers that respect it, so with `none` do not count on it.
+
+The study above also found the other side. When several loads fight for one disk, `kyber` and `bfq` can keep the slowest reads far shorter than `none` does. If fairness matters more to you than the last read per second, a scheduler can be right on NVMe too.
+</Depth>
+
+## [play] You are the scheduler
+
+Ten pages are missing and the arm waits for your orders. Then hand the same list to an NVMe disk, and let sixteen cores ask at once.
+
+## [lens] How many requests you send
+
+The queues are the same for all languages. What differs is how many requests your program has at the disk at any time. An NVMe disk that gets one request at a time is as fast as its slowest part, and most of it is idle.
+
+Switch the language at the top of the page to see the code and the notes.
+
+<Depth level={2}>
+This number is the <Term id="disk-queue-depth">queue depth</Term>, and you choose it with the size of a pool. More depth brings more reads per second until the disk is full. After that it only makes each request wait longer. [Is the disk slow, or only busy?](/performance/disk-io-latency/) shows how to see that point.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-block-layer-and-nvme" />
+
+### The four schedulers
+
+| Name | What it does | Fits |
+|---|---|---|
+| `none` | Passes requests on, joins neighbours in the same queue | NVMe and other fast disks with many queues |
+| `mq-deadline` | Sorts by place, prefers reads, and serves a request that has waited too long | Hard disks, SATA SSDs. The kernel's default for one queue |
+| `bfq` | Gives each program or cgroup a share of the disk | Hard disks used by several jobs, desktops |
+| `kyber` | Limits how many requests are at the device, to meet a target time | Fast disks where the slowest reads matter |
+
+`mq-deadline` starts with a limit of 500 ms for reads and 5 seconds for writes. These are aims, not promises.
+
+### Where to look
+
+- `/sys/block/<disk>/queue/scheduler` shows the choice, `queue/rotational` the kind of disk, and `mq/<n>/cpu_list` which cores use a hardware queue.
+- `iostat -x 1` shows merged requests and the time per request.
+- `biolatency -Q` includes the time a request waits in the kernel. Without `-Q` it starts when the request goes to the device. A large gap between the two means the wait is above the disk.
