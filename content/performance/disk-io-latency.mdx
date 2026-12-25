@@ -1,0 +1,609 @@
+---
+title: Is the disk slow, or only busy?
+track: performance
+group: Measuring
+order: 19
+summary: Busy means that at least one request was in flight. It does not say how long requests take, or how many were waiting. Look at the time per request and the queue, then check that somebody was waiting for that I/O.
+intent: Tell a disk that hurts customers from a disk that is only in use, with three numbers Linux already keeps.
+changeRequest: Checkout was slow for an hour while the orders disk was 40% busy, and no alert fired. Make the alert catch it.
+languages: [go, python, typescript, rust]
+glossary: [disk-util, disk-await, disk-queue-depth, littles-law, page-cache, writeback, fsync, pressure-stall-information]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [linux/the-page-cache-and-readahead, performance/use-method]
+skills: [os, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-disk-io-latency
+  scenarios:
+    - try: "Predict how long an Orders write takes, then press Orders."
+      notice: "The disk is 40% busy and a write takes about 100 ms. Forty writes arrive together and queue, and the idle time in between hides it."
+    - try: "Press Search, then Logs, and make your calls."
+      notice: "Search is 100% busy and every read takes 2 ms. Logs has the longest queue of all, and nobody waits for it. Neither deserves a page."
+    - try: "Press Reports."
+      notice: "98% busy, 125 ms per read, and customers wait. The busy number is right this time, once in four."
+    - try: "Build your own disk. Keep the load and switch from Evenly to In 4 bursts."
+      notice: "The busy number stays at 40%. The time per request goes from 5 ms to 53 ms."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 100, h: 52, title: Host, sub: every 10 s }
+      after:  { x: 12, y: 109, w: 100, h: 52, title: Host, sub: every 10 s }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: Disk alert, sub: one number }
+      after:  { x: 180, y: 105, w: 124, h: 60, title: Disk alert, sub: 2 questions }
+    - id: await
+      kind: concrete
+      before: { x: 210, y: 64, w: 230, h: 40, title: "busy > 80%" }
+      after:  { x: 392, y: 14, w: 156, h: 52, title: Time per I/O, sub: await }
+    - id: busy
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 118, w: 230, h: 40, title: "busy > 35%" }
+      after:  { x: 180, y: 214, w: 124, h: 42, title: "busy %", sub: not used }
+    - id: queue
+      kind: concrete
+      before: { x: 210, y: 172, w: 230, h: 40, title: "queue: ?" }
+      after:  { x: 392, y: 109, w: 156, h: 52, title: Queue, sub: in flight }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 392, y: 204, w: 156, h: 52, title: "" }
+      after:  { x: 392, y: 204, w: 156, h: 52, title: Who waited?, sub: io.pressure }
+  edges:
+    - { from: client, to: context, label: read }
+    - { from: context, to: await }
+    - { from: context, to: queue }
+    - { from: context, to: strategy }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: diskalert.go
+      source: |
+        // diskalert.go: runs every 10 seconds on each host
+        type Sample struct {
+            At     time.Time
+            BusyMs uint64
+        }
+
+        // Parse reads one line of /proc/diskstats.
+        func Parse(line string, at time.Time) (Sample, error) {
+            f := strings.Fields(line)
+            if len(f) < 14 {
+                return Sample{}, fmt.Errorf("diskstats: %d fields", len(f))
+            }
+            busy, err := strconv.ParseUint(f[12], 10, 64) // ms with a request in flight
+            return Sample{At: at, BusyMs: busy}, err
+        }
+
+        func ShouldPage(prev, cur Sample) bool {
+            elapsed := float64(cur.At.Sub(prev.At).Milliseconds())
+            busy := float64(cur.BusyMs-prev.BusyMs) / elapsed
+            return busy > 0.80
+        }
+      roles: { client: [7, 15], context: [17, 21], await: [19, 20], queue: [2, 5] }
+      change:
+        - { line: 20, replace: "    return busy > 0.35 // orders hurt at 40%" }
+    after:
+      file: diskalert.go
+      source: |
+        // diskalert.go: runs every 10 seconds, once per service and its disk
+        type Sample struct {
+            At                    time.Time
+            IOs, IOMs, InFlightMs uint64 // from /proc/diskstats
+            StallUs               uint64 // the service's own io.pressure
+        }
+
+        // Parse reads one line of /proc/diskstats.
+        func Parse(line string, at time.Time, stallUs uint64) (Sample, error) {
+            f := strings.Fields(line)
+            if len(f) < 14 {
+                return Sample{}, fmt.Errorf("diskstats: %d fields", len(f))
+            }
+            var n [5]uint64
+            for i, col := range []int{3, 7, 6, 10, 13} { // reads, writes, ms of both, weighted ms
+                v, err := strconv.ParseUint(f[col], 10, 64)
+                if err != nil {
+                    return Sample{}, err
+                }
+                n[i] = v
+            }
+            return Sample{at, n[0] + n[1], n[2] + n[3], n[4], stallUs}, nil
+        }
+
+        type Verdict struct {
+            AwaitMs, Depth, Stalled float64
+            Page                    bool
+        }
+
+        func Judge(prev, cur Sample, normalMs float64) Verdict {
+            elapsed := float64(cur.At.Sub(prev.At).Milliseconds())
+            ios := max(cur.IOs-prev.IOs, 1)
+            v := Verdict{
+                AwaitMs: float64(cur.IOMs-prev.IOMs) / float64(ios),       // time per request
+                Depth:   float64(cur.InFlightMs-prev.InFlightMs) / elapsed, // mean number in flight
+                Stalled: float64(cur.StallUs-prev.StallUs) / 1000 / elapsed, // share of time the service waited
+            }
+            v.Page = v.AwaitMs > 4*normalMs && v.Stalled > 0.10
+            return v
+        }
+      roles: { client: [8, 23], context: [30, 40], await: [34, 34], queue: [35, 35], strategy: [36, 36], busy: [15, 15], read: [15, 15], time: [34, 34], depth: [35, 35], who: [36, 36], decide: [38, 38] }
+    again:
+      file: diskalert_test.go
+      source: |
+        // diskalert_test.go: ten seconds on two disks
+        func TestPagesOnlyWhenSomebodyWaits(t *testing.T) {
+            start := time.Now()
+            judge := func(ios, ioMs, stallUs uint64) Verdict {
+                before := Sample{At: start}
+                after := Sample{start.Add(10 * time.Second), ios, ioMs, ioMs, stallUs}
+                return Judge(before, after, 5)
+            }
+            orders := judge(800, 82_000, 4_000_000) // 40% busy
+            logs := judge(1800, 814_500, 0)         // 90% busy, background writes
+            if !orders.Page || orders.AwaitMs != 102.5 {
+                t.Errorf("orders = %+v, want a page at 102.5 ms", orders)
+            }
+            if logs.Page {
+                t.Errorf("logs = %+v, want no page", logs)
+            }
+        }
+    cost:
+      before: { text: "right on 1 volume of 4", value: 1 }
+      after: { text: "right on 4 of 4", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Costs a thread
+      note: '`File.Sync` and file reads are blocking system calls. The goroutine keeps its OS thread while it waits, and the scheduler starts other threads to carry on. A slow disk therefore shows up as a growing thread count, with goroutines in the state `syscall`.'
+      seenIn: '`os.File.Sync`. `prometheus/procfs/blockdevice` parses these counters. `node_disk_io_time_weighted_seconds_total` in node_exporter.'
+
+  python:
+    before:
+      file: disk_alert.py
+      source: |
+        # disk_alert.py: runs every 10 seconds on each host
+        @dataclass
+        class Sample:
+            at: float  # seconds
+            busy_ms: int
+
+        def parse(line: str, at: float) -> Sample:
+            """Read one line of /proc/diskstats."""
+            f = line.split()
+            return Sample(at, busy_ms=int(f[12]))  # ms with a request in flight
+
+        def should_page(prev: Sample, cur: Sample) -> bool:
+            elapsed_ms = (cur.at - prev.at) * 1000
+            busy = (cur.busy_ms - prev.busy_ms) / elapsed_ms
+            return busy > 0.80
+      roles: { client: [7, 10], context: [12, 15], await: [14, 15], queue: [2, 5] }
+      change:
+        - { line: 15, replace: "    return busy > 0.35  # orders hurt at 40%" }
+    after:
+      file: disk_alert.py
+      source: |
+        # disk_alert.py: runs every 10 seconds, once per service and its disk
+        @dataclass
+        class Sample:
+            at: float  # seconds
+            ios: int
+            io_ms: int
+            in_flight_ms: int
+            stall_us: int  # the service's own io.pressure
+
+        def parse(line: str, at: float, stall_us: int) -> Sample:
+            """Read one line of /proc/diskstats."""
+            f = line.split()
+            reads, read_ms, writes, write_ms, weighted = (int(f[i]) for i in (3, 6, 7, 10, 13))
+            return Sample(at, reads + writes, read_ms + write_ms, weighted, stall_us)
+
+        @dataclass
+        class Verdict:
+            await_ms: float
+            depth: float
+            stalled: float
+            page: bool
+
+        def judge(prev: Sample, cur: Sample, normal_ms: float) -> Verdict:
+            elapsed_ms = (cur.at - prev.at) * 1000
+            ios = max(cur.ios - prev.ios, 1)
+            await_ms = (cur.io_ms - prev.io_ms) / ios  # time per request
+            depth = (cur.in_flight_ms - prev.in_flight_ms) / elapsed_ms  # mean number in flight
+            stalled = (cur.stall_us - prev.stall_us) / 1000 / elapsed_ms  # share of time the service waited
+            page = await_ms > 4 * normal_ms and stalled > 0.10
+            return Verdict(await_ms, depth, stalled, page)
+      roles: { client: [10, 14], context: [23, 30], await: [26, 26], queue: [27, 27], strategy: [28, 28], busy: [13, 13], read: [13, 14], time: [26, 26], depth: [27, 27], who: [28, 28], decide: [29, 29] }
+    again:
+      file: test_disk_alert.py
+      source: |
+        # test_disk_alert.py: ten seconds on two disks
+        def judge_ten_seconds(ios: int, io_ms: int, stall_us: int) -> Verdict:
+            before = Sample(at=0, ios=0, io_ms=0, in_flight_ms=0, stall_us=0)
+            return judge(before, Sample(10, ios, io_ms, io_ms, stall_us), normal_ms=5)
+
+        def test_pages_only_when_somebody_waits():
+            orders = judge_ten_seconds(800, 82_000, stall_us=4_000_000)  # 40% busy
+            logs = judge_ten_seconds(1800, 814_500, stall_us=0)  # 90% busy, background writes
+
+            assert orders.page and orders.await_ms == 102.5
+            assert not logs.page
+    cost:
+      before: { text: "right on 1 volume of 4", value: 1 }
+      after: { text: "right on 4 of 4", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Mind the loop
+      note: '`os.fsync` and file reads release the GIL while they wait, so other threads carry on. An asyncio program has one thread for everything. A blocking read in a coroutine stops every request until the disk answers, so move it out with `asyncio.to_thread`.'
+      seenIn: '`os.fsync`. `psutil.disk_io_counters(perdisk=True)`, whose `busy_time` on Linux is the busy number. `asyncio.to_thread`.'
+
+  typescript:
+    before:
+      file: disk-alert.ts
+      source: |
+        // disk-alert.ts: runs every 10 seconds on each host
+        export interface Sample {
+          atMs: number;
+          busyMs: number;
+        }
+
+        /** Read one line of /proc/diskstats. */
+        export function parse(line: string, atMs: number): Sample {
+          const f = line.trim().split(/\s+/);
+          return { atMs, busyMs: Number(f[12]) }; // ms with a request in flight
+        }
+
+        export function shouldPage(prev: Sample, cur: Sample): boolean {
+          const busy = (cur.busyMs - prev.busyMs) / (cur.atMs - prev.atMs);
+          return busy > 0.8;
+        }
+      roles: { client: [7, 11], context: [13, 16], await: [14, 15], queue: [2, 5] }
+      change:
+        - { line: 15, replace: "  return busy > 0.35; // orders hurt at 40%" }
+    after:
+      file: disk-alert.ts
+      source: |
+        // disk-alert.ts: runs every 10 seconds, once per service and its disk
+        export interface Sample {
+          atMs: number;
+          ios: number;
+          ioMs: number;
+          inFlightMs: number;
+          stallUs: number; // the service's own io.pressure
+        }
+
+        /** Read one line of /proc/diskstats. */
+        export function parse(line: string, atMs: number, stallUs: number): Sample {
+          const f = line.trim().split(/\s+/).map(Number); // the device name turns into NaN, unused
+          return { atMs, ios: f[3] + f[7], ioMs: f[6] + f[10], inFlightMs: f[13], stallUs };
+        }
+
+        export interface Verdict { awaitMs: number; depth: number; stalled: number; page: boolean }
+
+        export function judge(prev: Sample, cur: Sample, normalMs: number): Verdict {
+          const elapsed = cur.atMs - prev.atMs;
+          const ios = Math.max(cur.ios - prev.ios, 1);
+          const awaitMs = (cur.ioMs - prev.ioMs) / ios; // time per request
+          const depth = (cur.inFlightMs - prev.inFlightMs) / elapsed; // mean number in flight
+          const stalled = (cur.stallUs - prev.stallUs) / 1000 / elapsed; // share of time the service waited
+          return { awaitMs, depth, stalled, page: awaitMs > 4 * normalMs && stalled > 0.1 };
+        }
+      roles: { client: [10, 14], context: [18, 25], await: [21, 21], queue: [22, 22], strategy: [23, 23], busy: [13, 13], read: [12, 13], time: [21, 21], depth: [22, 22], who: [23, 23], decide: [24, 24] }
+    again:
+      file: disk-alert.test.ts
+      source: |
+        // disk-alert.test.ts: ten seconds on two disks
+        const tenSeconds = (ios: number, ioMs: number, stallUs: number) =>
+          judge(
+            { atMs: 0, ios: 0, ioMs: 0, inFlightMs: 0, stallUs: 0 },
+            { atMs: 10_000, ios, ioMs, inFlightMs: ioMs, stallUs },
+            5,
+          );
+
+        test("pages only when somebody waits", () => {
+          const orders = tenSeconds(800, 82_000, 4_000_000); // 40% busy
+          const logs = tenSeconds(1800, 814_500, 0); // 90% busy, background writes
+          assert.equal(orders.awaitMs, 102.5);
+          assert.equal(orders.page, true);
+          assert.equal(logs.page, false);
+        });
+    cost:
+      before: { text: "right on 1 volume of 4", value: 1 }
+      after: { text: "right on 4 of 4", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Four threads
+      note: 'Node runs `fs` calls on a pool of four threads by default. Four slow `fsync` calls fill it, and every other file read waits, and so does `dns.lookup`, which shares the pool. The event loop stays free, so event loop delay looks healthy. `UV_THREADPOOL_SIZE` changes the size of the pool.'
+      seenIn: '`FileHandle.sync()`. `UV_THREADPOOL_SIZE`. `fs.readFileSync`, which blocks the event loop itself.'
+
+  rust:
+    before:
+      file: disk_alert.rs
+      source: |
+        // disk_alert.rs: runs every 10 seconds on each host
+        #[derive(Clone, Copy)]
+        pub struct Sample {
+            pub at_ms: u64,
+            pub busy_ms: u64,
+        }
+
+        /// Reads one line of /proc/diskstats.
+        pub fn parse(line: &str, at_ms: u64) -> Option<Sample> {
+            let busy_ms = line.split_whitespace().nth(12)?.parse().ok()?; // ms with a request in flight
+            Some(Sample { at_ms, busy_ms })
+        }
+
+        pub fn should_page(prev: Sample, cur: Sample) -> bool {
+            let busy = (cur.busy_ms - prev.busy_ms) as f64 / (cur.at_ms - prev.at_ms) as f64;
+            busy > 0.80
+        }
+      roles: { client: [8, 12], context: [14, 17], await: [15, 16], queue: [2, 6] }
+      change:
+        - { line: 16, replace: "    busy > 0.35 // orders hurt at 40%" }
+    after:
+      file: disk_alert.rs
+      source: |
+        // disk_alert.rs: runs every 10 seconds, once per service and its disk
+        #[derive(Clone, Copy)]
+        pub struct Sample {
+            pub at_ms: u64,
+            pub ios: u64,
+            pub io_ms: u64,
+            pub in_flight_ms: u64,
+            pub stall_us: u64, // the service's own io.pressure
+        }
+
+        /// Reads one line of /proc/diskstats.
+        pub fn parse(line: &str, at_ms: u64, stall_us: u64) -> Option<Sample> {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let n = |i: usize| -> Option<u64> { f.get(i)?.parse().ok() };
+            Some(Sample { at_ms, ios: n(3)? + n(7)?, io_ms: n(6)? + n(10)?, in_flight_ms: n(13)?, stall_us })
+        }
+
+        #[derive(Debug)]
+        pub struct Verdict { pub await_ms: f64, pub depth: f64, pub stalled: f64, pub page: bool }
+
+        pub fn judge(prev: Sample, cur: Sample, normal_ms: f64) -> Verdict {
+            let elapsed = (cur.at_ms - prev.at_ms) as f64;
+            let ios = (cur.ios - prev.ios).max(1) as f64;
+            let await_ms = (cur.io_ms - prev.io_ms) as f64 / ios; // time per request
+            let depth = (cur.in_flight_ms - prev.in_flight_ms) as f64 / elapsed; // mean number in flight
+            let stalled = (cur.stall_us - prev.stall_us) as f64 / 1000.0 / elapsed; // share of time the service waited
+            Verdict { await_ms, depth, stalled, page: await_ms > 4.0 * normal_ms && stalled > 0.10 }
+        }
+      roles: { client: [11, 16], context: [21, 28], await: [24, 24], queue: [25, 25], strategy: [26, 26], busy: [15, 15], read: [13, 15], time: [24, 24], depth: [25, 25], who: [26, 26], decide: [27, 27] }
+    again:
+      file: disk_alert.rs (tests)
+      source: |
+        // disk_alert.rs, mod tests: ten seconds on two disks
+        fn ten_seconds(ios: u64, io_ms: u64, stall_us: u64) -> Verdict {
+            let before = Sample { at_ms: 0, ios: 0, io_ms: 0, in_flight_ms: 0, stall_us: 0 };
+            judge(before, Sample { at_ms: 10_000, ios, io_ms, in_flight_ms: io_ms, stall_us }, 5.0)
+        }
+
+        #[test]
+        fn pages_only_when_somebody_waits() {
+            let orders = ten_seconds(800, 82_000, 4_000_000); // 40% busy
+            let logs = ten_seconds(1800, 814_500, 0); // 90% busy, background writes
+            assert!(orders.page && orders.await_ms == 102.5, "{orders:?}");
+            assert!(!logs.page, "{logs:?}");
+        }
+    cost:
+      before: { text: "right on 1 volume of 4", value: 1 }
+      after: { text: "right on 4 of 4", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Blocking pool
+      note: '`std::fs` calls block the thread. In async code that thread is a tokio worker, and the tasks queued on it wait as well. `tokio::fs` hands the call to the blocking pool, which allows 512 threads by default. The disk is as slow as before, and the other requests keep moving.'
+      seenIn: '`File::sync_all` and `File::sync_data`. `tokio::fs`. `tokio::task::spawn_blocking`.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Every 10 seconds the alert reads the disk's line in /proc/diskstats. All counters only grow, so it subtracts the previous sample.
+    nodes: [client, context]
+    edges: [client>context]
+    role: read
+  - text: "Time per request. The orders disk finished 800 requests, which took 82,000 ms together. That is 102.5 ms each, on a disk that needs 5."
+    nodes: [context, await]
+    edges: [context>await]
+    role: time
+  - text: "Queue. The weighted counter grew by 82,000 ms in 10,000 ms, so 8.2 requests were in flight on average. This disk serves one at a time, so the rest were waiting."
+    nodes: [context, queue]
+    edges: [context>queue]
+    role: depth
+  - text: Who waited? The orders service has its own io.pressure file. In 40% of the time at least one of its threads was stuck on I/O. For the log writer the same file shows 0.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: who
+  - text: Slow and waited for, so it pages. The logs disk is slower and nobody waits for it, so it stays quiet. The busy number is not part of the decision.
+    nodes: [context, await, strategy, busy]
+    edges: []
+    role: decide
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A dashboard shows a disk at 100% busy. What do you know?
+    options:
+      - text: There was always at least one request in flight. Whether requests are slow is still open.
+        correct: true
+        why: Right. An SSD that serves many requests at once can be busy all the time, finish each one quickly, and have room for more.
+      - text: The disk cannot take any more work.
+        why: That holds for a disk that serves one request at a time. SSDs and RAID arrays work on many at once, and one request is enough to count as busy.
+      - text: Customers are waiting for the disk.
+        why: The number does not say who sent the requests or how long they took. They may be background writes.
+  engineer:
+    question: "`iostat -x` shows a database volume at 35 %util with a w_await of 90 ms. Normally w_await is 4 ms. What fits?"
+    options:
+      - text: Writes arrive in bursts and queue, or the volume itself got slower. Either way each write takes 90 ms.
+        correct: true
+        why: Right. Await includes the time in the queue. The next look is at aqu-sz and the size of the requests, to tell a queue from a slow device.
+      - text: The disk is fine, since it is idle 65% of the time.
+        why: The idle time comes between the bursts. The writes that arrived together still waited for each other.
+      - text: The numbers contradict each other, so iostat must be wrong.
+        why: They measure different things. One is a share of time, and the other is the time per request.
+  deep:
+    question: "A volume finishes 4,000 requests per second with a mean await of 2 ms. What is the mean number in flight, and what does it tell you?"
+    options:
+      - text: Eight. A device that serves one request at a time would be overwhelmed, and one that serves 32 at a time has room.
+        correct: true
+        why: "Right. Little's law gives 4,000 × 0.002 s = 8. You have to know how many the device can work on at once to judge it."
+      - text: Two, because await is 2 ms.
+        why: Await is a time. Multiply it by the arrival rate to get a number of requests.
+      - text: It cannot be known without %util.
+        why: The number in flight is rate times time per request. The busy share is not needed, and with eight in flight on average it will be close to 100% on a steady load.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Time per request
+      example: { go: "Verdict.AwaitMs", python: "Verdict.await_ms", typescript: "Verdict.awaitMs", rust: "Verdict.await_ms" }
+      job: How long a request took, queue included. Compare it with what this device does on a quiet day.
+    - role: Queue
+      example: { go: "Verdict.Depth", python: "Verdict.depth", typescript: "Verdict.depth", rust: "Verdict.depth" }
+      job: How many requests were in flight. Judge it against how many the device can serve at once.
+    - role: Who waited
+      example: { go: "Verdict.Stalled", python: "Verdict.stalled", typescript: "Verdict.stalled", rust: "Verdict.stalled" }
+      job: Whether threads of the service were stuck on I/O. It separates pain from background work.
+  useWhen:
+    - Alerts and dashboards for any service that syncs to disk or reads more than fits in memory.
+    - A request is slow, its CPU is idle, and the trace points at a file or a database.
+    - You choose between a faster disk and fewer requests, and want to know which one would help.
+  avoidWhen:
+    - The data is served from the page cache. No request reaches the disk, so its numbers say nothing about you.
+    - A single mean over ten seconds decides. Two modes, such as fast cache hits in the device and slow misses, hide in one mean. Use a histogram.
+  tradeoffs:
+    - The time per request needs a normal value to compare with, and that differs per device and per request size.
+    - The busy number is still useful for one question, whether the disk was used at all. For a disk that serves one request at a time it also shows when the limit is near.
+    - Means hide the tail. `biolatency` prints the distribution, at the cost of running an eBPF tool on the host.
+  lookalikes:
+    - name: Throughput
+      how: Megabytes or requests per second. High throughput can come with good or bad latency. Low throughput may mean that nobody asked.
+    - name: iowait
+      how: Idle CPU time while disk I/O was outstanding. It falls when the CPU finds other work, with the disk just as slow.
+    - name: Load average
+      how: On Linux it also counts tasks in uninterruptible sleep, which are often waiting for a disk. It mixes them with tasks that want a CPU.
+---
+
+## [concept] Busy is not slow
+
+**A disk is busy when at least one request is in flight. That says nothing about how long requests take, how many are waiting, or whether anybody cares.**
+
+An SSD can be busy 100% of the time and answer every read in a fraction of a millisecond. A cloud volume can be 40% busy while every write takes 20 times longer than it should. Look at the time per request and the queue. Then ask who was waiting.
+
+<Depth level={2}>
+`iostat -x 1` shows all three. <Term id="disk-util">%util</Term> is the busy share. <Term id="disk-await">r_await and w_await</Term> are the mean time per read and write, with the time in the queue included. aqu-sz is the mean <Term id="disk-queue-depth">queue depth</Term>. The manual page itself warns that %util does not show the limits of devices that serve requests in parallel, such as RAID arrays and modern SSDs.
+</Depth>
+
+<Depth level={3}>
+The name comes from the days when a disk had one arm. With one request at a time, 100% busy did mean full. Since Linux 5.0 the counter behind it is also an approximation. It counts clock ticks in which a request started or finished, so a slow request among others can leave some of its time uncounted.
+</Depth>
+
+## [problem] An alert on one number
+
+A small program reads `/proc/diskstats` every ten seconds and pages when a disk was busy for more than 80% of the time. The rule is easy to explain, and it did catch a full disk once.
+
+<Depth level={2}>
+Field 10 of the statistics is the number of milliseconds with a request in flight. Divided by the elapsed time it gives what `iostat` prints as %util. Half of the other fields on that line are more useful, and they are parsed and dropped.
+</Depth>
+
+<Depth level={3}>
+Fields 4 and 8 add up the time each finished read and write took, from the moment the request was allocated until it was done. Field 11 adds up the time of all requests in flight, so ten requests for 1 ms add 10 ms. Those three answer the better questions.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** checkout was slow for an hour while the orders disk was 40% busy, and no alert fired. Make the alert catch it.
+
+The marked line lowers the limit to 35%. Now the orders disk pages. So does the search disk, which is always busy and always fast, and so does the log disk every night.
+
+<Depth level={2}>
+No limit works. Two of the four volumes in the playground are at 90% or more with nobody hurt, and one is at 40% and hurts. Moving a threshold cannot help when the number does not contain the answer.
+</Depth>
+
+<Depth level={3}>
+Orders arrive in bursts of 40, because the queue consumer hands them over together. The disk needs 5 ms for each, so the last one waits 200 ms, and the mean is about 100. The disk then idles until the next burst. The mean over ten seconds blends both into "40%". [The CPU run queue](/performance/cpu-run-queue/) shows the same effect on a processor.
+</Depth>
+
+## [morph] Ask how long, and for whom
+
+Drag the slider. The busy number moves aside. The alert now works out the time per request and the queue from the same line, and reads one more file to learn whether the service was held up.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The last question matters most. An ordinary `write()` copies data into the <Term id="page-cache">page cache</Term> and returns. The kernel sends it to the disk later, in <Term id="writeback">writeback</Term>, and that can build a long queue with nobody in it. Reads that miss the cache and calls to <Term id="fsync">fsync</Term> do wait. [Writeback, fsync and durability](/linux/writeback-fsync-and-durability/) covers the difference.
+</Depth>
+
+<Depth level={3}>
+<Term id="pressure-stall-information">Pressure stall information</Term> gives the wait as a share of time. The line `some ... total=` in `io.pressure` counts the microseconds in which at least one task was stalled on I/O. Use the file in the service's cgroup. The one in `/proc/pressure/io` covers the whole host and mixes in everybody else.
+</Depth>
+
+## [walk] Judge ten seconds
+
+One sample of the orders disk, during the slow hour. Step through it with the numbered buttons.
+
+<Depth level={2}>
+The first two numbers are linked by <Term id="littles-law">Little's law</Term>. 80 requests per second times 0.1025 seconds is 8.2 in flight. If you know two of the three, you know the third, and that is a quick test for a number that looks wrong.
+</Depth>
+
+<Depth level={3}>
+Await does not say why. A long queue with a normal service time means too much work at once, so spread it, batch it or merge it. A short queue with a long await means the device itself is slow, for example a volume that has used up its provisioned rate. Request size matters too. One write of 1 MiB takes longer than one of 4 KiB, so check `rareq-sz` and `wareq-sz` before you call a device slow.
+</Depth>
+
+## [again] The same hour again
+
+The same burst of orders. The alert sees 102.5 ms per write and a service that is stuck for 40% of the time, and pages. The logs disk is slower still and stays quiet, because no request waits for it. The test holds both cases.
+
+<Depth level={2}>
+Fix the cause that the numbers point to. The queue came from 40 separate syncs at once. Committing them as one group turns 40 syncs into one, and the wait disappears on the same disk. A faster disk would have shortened the queue and kept it.
+</Depth>
+
+<Depth level={3}>
+"Nobody waits" can change. If too much dirty data piles up, the kernel makes writers wait inside `write()`. And if reads of customers share the disk with that background queue, they stand behind it. In both cases the pressure of the service rises, and the alert follows without a new rule.
+</Depth>
+
+## [play] Page or sleep
+
+Four volumes, one number each. Decide who gets woken up, look inside, and then build a disk that fools the number.
+
+## [lens] How each language does it
+
+The disk is the same. What differs is what stands still in your process while a thread waits for it.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Time the call in your own service too. A histogram around the sync or the read is the number the customer feels. It covers waits that the kernel does not book as I/O, such as a lock held by the thread that is syncing.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-disk-io-latency" />
+
+### Three questions, in order
+
+| Question | Look at | Then |
+|---|---|---|
+| Is anyone waiting? | `io.pressure` of the service, or the time of the call in the service | no: leave it, unless it is growing |
+| How long does a request take? | `iostat -x 1`: `r_await`, `w_await` | normal: the time is elsewhere, go back to the request |
+| Is it a queue or a slow device? | `aqu-sz`, `rareq-sz`, `wareq-sz` | queue: less or smoother work. Slow device: limits, faults, neighbours |
+
+The first report of `iostat` covers the time since boot, so read the second one or pass `-y`. For the distribution, `biolatency` from bcc prints a histogram of request times. It starts the clock when the request goes to the device, and `-Q` includes the time queued in the kernel.
+
+To find which part of a slow request ends up at the disk, start with [following the time](/performance/investigation-methods/).
