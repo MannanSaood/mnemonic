@@ -95,3 +95,27 @@ export function computeRoadmap(profile: RoadmapProfile, lessons: TopicMeta[], pa
     cyclic,
   };
 }
+
+export interface Stage { skill: string; ids: string[] }
+
+/**
+ * Cuts the path into stages, one per goal in the profile's order. A lesson belongs to the first stage
+ * that needs it, itself or through a lesson that builds on it, so no stage waits for a later one.
+ */
+export function stagesOf(profile: RoadmapProfile, nodes: RoadmapNode[], lessons: Pick<TopicMeta, "id" | "skills" | "prerequisites">[]): Stage[] {
+  const byId = new Map(lessons.map((l) => [l.id, l]));
+  const onPath = new Set(nodes.map((n) => n.id));
+  const stage = new Map<string, number>();
+  const put = (id: string, s: number) => {
+    if (!onPath.has(id) || (stage.get(id) ?? Infinity) <= s) return;
+    stage.set(id, s);
+    for (const p of byId.get(id)?.prerequisites ?? []) put(p, s);
+  };
+  for (const n of nodes) {
+    const s = profile.goals.findIndex((g) => g.skill === byId.get(n.id)?.skills[0]);
+    if (s >= 0) put(n.id, s);
+  }
+  return profile.goals
+    .map((g, s) => ({ skill: g.skill, ids: nodes.filter((n) => stage.get(n.id) === s).map((n) => n.id) }))
+    .filter((s) => s.ids.length > 0);
+}

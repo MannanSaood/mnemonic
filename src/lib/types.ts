@@ -121,6 +121,10 @@ export interface RoadmapProfile {
   title: string;
   summary: string;
   goals: { skill: string; depth: DepthName; why: string }[];
+  audience?: string;
+  outcome?: string;
+  /** A hand-ordered path. When present it decides the lessons, and goals are only described. */
+  stages?: { title: string; goal: string; milestone?: string; lessons: { id: string; why: string; depth?: DepthName }[] }[];
 }
 
 export interface GlossaryEntry { id: string; term: string; short: string; long?: string }

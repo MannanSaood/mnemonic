@@ -31,13 +31,19 @@ if (cmd === "stage") {
   fs.writeFileSync(LIST, JSON.stringify(ids));
   console.log(`staged ${ids.length} on ${git(CI, "log", "--oneline", "-1").trim()}`);
 } else if (cmd === "commit") {
+  const todo = [];
   for (const id of JSON.parse(fs.readFileSync(LIST, "utf8"))) {
     const { files, title } = filesOf(id);
     const changed = files.flatMap(flat).filter((f) => !fs.existsSync(path.join(CI, f)) || !fs.readFileSync(f).equals(fs.readFileSync(path.join(CI, f))));
     if (changed.length) { console.log(`CHANGED since verified, not committed: ${id} (${changed.join(", ")})`); continue; }
-    git(".", "add", "--", ...files);
-    if (!git(".", "diff", "--cached", "--name-only").trim()) { console.log(`already committed: ${id}`); continue; }
-    git(".", "commit", "-q", "-m", `Add the lesson ${title} (${id.split("/")[0]}) and its playground`);
+    todo.push({ id, files, title });
+  }
+  // One git add for the whole batch and one commit per lesson: starting git is the slow part on Windows.
+  if (todo.length) git(".", "add", "--", ...todo.flatMap((l) => l.files));
+  const staged = new Set(git(".", "diff", "--cached", "--name-only").split("\n"));
+  for (const { id, files, title } of todo) {
+    if (!files.flatMap(flat).some((f) => staged.has(f))) { console.log(`already committed: ${id}`); continue; }
+    git(".", "commit", "-q", "-m", `Add the lesson ${title} (${id.split("/")[0]}) and its playground`, "--only", "--", ...files);
   }
   console.log(git(".", "log", "--oneline", "-1").trim());
 } else { console.error("usage: batch.mjs stage <ids...> | commit"); process.exit(1); }
