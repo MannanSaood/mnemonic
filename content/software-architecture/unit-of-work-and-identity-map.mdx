@@ -1,0 +1,627 @@
+---
+title: "Unit of Work, Identity Map and lazy loading"
+track: software-architecture
+group: Boundaries
+order: 6
+summary: Two functions that each load, change and save the same order overwrite each other, even inside one transaction. A session keeps one object per row, remembers what changed, and writes it all once at the end.
+intent: Let many functions change the same data in one request, and write the result once, whole or not at all.
+changeRequest: "Customers say their coupon was taken and the discount never arrived. An edit must be saved whole, or not at all."
+languages: [go, python, typescript, rust]
+glossary: [sa-unit-of-work, sa-identity-map, sa-lazy-loading, sa-flush, sa-dirty-checking, n-plus-one-queries, data-mapper]
+
+prerequisites: [software-architecture/data-access-patterns, databases/transactions-and-acid]
+skills: [architecture, databases, transactions]
+depths: [overview, engineer, deep]
+
+playground:
+  model: software-architecture-unit-of-work-and-identity-map
+  scenarios:
+    - try: "Answer the prediction, then press Run to the end."
+      notice: "On the left the order costs 83.00 and the coupon is used. The checkout's copy was made before the discount, and it was saved last. On the right there was only one object, and it says 78.00."
+    - try: "Switch on One transaction and run it again."
+      notice: "The three writes now appear together, and the total is still 83.00. A transaction makes the writes one unit. It does not merge two copies."
+    - try: "Switch the transaction off. Step to the coupon's save and cut the power."
+      notice: "On the left the discount is stored and the gift wrap is not. On the right the database has not been touched, because nothing is written before the commit."
+    - try: "Set the coupon to run first, then run to the end."
+      notice: "Now both sides agree. The bug on the left depends on the order of two calls, so it can hide in a test and appear after a harmless-looking change."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 30, w: 124, h: 48, title: Edit, sub: own copy of 881 }
+      after:  { x: 12, y: 30, w: 124, h: 48, title: Edit, sub: adds gift wrap }
+    - id: redeem
+      kind: concrete
+      before: { x: 12, y: 190, w: 124, h: 48, title: Redeem, sub: own copy of 881 }
+      after:  { x: 12, y: 190, w: 124, h: 48, title: Redeem, sub: takes 5.00 off }
+    - id: context
+      kind: context
+      before: { x: 226, y: 14, w: 322, h: 244, title: Database, sub: "3 writes, the last one wins" }
+      after:  { x: 440, y: 110, w: 108, h: 48, title: Database, sub: one commit }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 226, y: 30, w: 132, h: 48, title: Session, sub: one per request }
+      after:  { x: 226, y: 30, w: 132, h: 48, title: Session, sub: one per request }
+    - id: map
+      kind: concrete
+      appears: after
+      before: { x: 226, y: 110, w: 132, h: 48, title: Order 881, sub: the only copy }
+      after:  { x: 226, y: 110, w: 132, h: 48, title: Order 881, sub: the only copy }
+    - id: changes
+      kind: concrete
+      appears: after
+      before: { x: 226, y: 190, w: 132, h: 48, title: Changes, sub: total · gift }
+      after:  { x: 226, y: 190, w: 132, h: 48, title: Changes, sub: total · gift }
+  edges:
+    - { from: client, to: strategy }
+    - { from: redeem, to: map }
+    - { from: strategy, to: map }
+    - { from: map, to: changes }
+    - { from: changes, to: context }
+
+code:
+  go:
+    before:
+      file: edit_order.go
+      source: |
+        // edit_order.go: each function loads what it needs and saves what it changed
+        func (h *Handler) Edit(ctx context.Context, id, coupon string) error {
+            order, err := h.orders.Get(ctx, id)
+            if err != nil {
+                return err
+            }
+            order.GiftWrap = true
+            order.TotalCents += 300
+            if err := h.redeem(ctx, id, coupon); err != nil {
+                return err
+            }
+            return h.orders.Save(ctx, order)
+        }
+
+        func (h *Handler) redeem(ctx context.Context, id, coupon string) error {
+            order, err := h.orders.Get(ctx, id)
+            if err != nil {
+                return err
+            }
+            order.TotalCents -= 500
+            if err := h.orders.Save(ctx, order); err != nil {
+                return err
+            }
+            return h.coupons.MarkUsed(ctx, coupon)
+        }
+      roles: { client: [2, 12], redeem: [15, 24], context: [1, 25] }
+      change:
+        - { line: 3, replace: '    tx, err := h.db.BeginTx(ctx, nil) // now every function needs a tx parameter' }
+        - { after: 3, add: ['    if err != nil {', '        return err', '    }', '    defer tx.Rollback()', '    order, err := h.orders.Get(ctx, tx, id)'] }
+        - { line: 9, replace: '    if err := h.redeem(ctx, tx, id, coupon); err != nil {' }
+        - { line: 12, replace: '    if err := h.orders.Save(ctx, tx, order); err != nil { // the discount is still lost' }
+        - { after: 12, add: ['        return err', '    }', '    return tx.Commit()'] }
+    after:
+      file: session · edit_order
+      source: |
+        // session.go: one object per row, and one moment when changes are written
+        type loaded struct {
+            order  *Order
+            asRead Order
+        }
+
+        type Session struct {
+            db     *sql.DB
+            orders map[string]loaded
+            used   []string // coupon codes to mark
+        }
+
+        func (s *Session) Order(ctx context.Context, id string) (*Order, error) {
+            if l, ok := s.orders[id]; ok {
+                return l.order, nil
+            }
+            o := &Order{ID: id}
+            err := s.db.QueryRowContext(ctx,
+                `SELECT total_cents, gift_wrap FROM orders WHERE id = $1`, id).Scan(&o.TotalCents, &o.GiftWrap)
+            if err != nil {
+                return nil, err
+            }
+            s.orders[id] = loaded{order: o, asRead: *o}
+            return o, nil
+        }
+
+        func (s *Session) Commit(ctx context.Context) error {
+            tx, err := s.db.BeginTx(ctx, nil)
+            if err != nil {
+                return err
+            }
+            defer tx.Rollback()
+            for id, l := range s.orders {
+                if *l.order == l.asRead {
+                    continue // read, never changed
+                }
+                if _, err := tx.ExecContext(ctx, `UPDATE orders SET total_cents = $2, gift_wrap = $3 WHERE id = $1`,
+                    id, l.order.TotalCents, l.order.GiftWrap); err != nil {
+                    return err
+                }
+            }
+            for _, code := range s.used {
+                if _, err := tx.ExecContext(ctx, `UPDATE coupons SET used = true WHERE code = $1`, code); err != nil {
+                    return err
+                }
+            }
+            return tx.Commit()
+        }
+
+        // edit_order.go: the same two functions, and nobody saves until the end
+        func (h *Handler) Edit(ctx context.Context, id, coupon string) error {
+            s := &Session{db: h.db, orders: map[string]loaded{}}
+            order, err := s.Order(ctx, id)
+            if err != nil {
+                return err
+            }
+            order.GiftWrap = true
+            order.TotalCents += 300
+            if err := redeem(ctx, s, id, coupon); err != nil {
+                return err
+            }
+            return s.Commit(ctx)
+        }
+
+        func redeem(ctx context.Context, s *Session, id, coupon string) error {
+            order, err := s.Order(ctx, id) // the same object
+            if err != nil {
+                return err
+            }
+            order.TotalCents -= 500
+            s.used = append(s.used, coupon)
+            return nil
+        }
+      roles: { client: [51, 62], redeem: [65, 72], context: [27, 47], strategy: [7, 11], map: [13, 24], changes: [33, 42] }
+    again:
+      file: edit_order.go
+      source: |
+        // edit_order.go: a third function changes the same order, and Edit calls it before Commit
+        func setPriority(ctx context.Context, s *Session, id string) error {
+            order, err := s.Order(ctx, id)
+            if err != nil {
+                return err
+            }
+            order.TotalCents += 700
+            return nil
+        }
+    cost:
+      before: { text: discount lost · 3 writes, value: 0.85 }
+      after: { text: nothing lost · 2 writes, value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: '`database/sql` has transactions and no session, and most Go code keeps it that way. The usual form is to load once at the top, pass the pointer down, and write once at the end in one transaction. That gives you both benefits by hand. A session like the one here is worth writing only when many functions load the same rows.'
+      seenIn: '`sql.Tx` for the transaction. `Client.Tx` in ent, a transaction with generated types.'
+  python:
+    before:
+      file: edit_order.py
+      source: |
+        # edit_order.py: each function loads what it needs and saves what it changed
+        def edit(db: Database, order_id: str, coupon: str) -> None:
+            order = db.orders.get(order_id)
+            order.gift_wrap = True
+            order.total_cents += 300
+            redeem(db, order_id, coupon)
+            db.orders.save(order)
+
+        def redeem(db: Database, order_id: str, coupon: str) -> None:
+            order = db.orders.get(order_id)
+            order.total_cents -= 500
+            db.orders.save(order)
+            db.coupons.mark_used(coupon)
+      roles: { client: [2, 7], redeem: [9, 13], context: [1, 13] }
+      change:
+        - { line: 3, replace: '    with db.transaction():' }
+        - { after: 3, add: ['        order = db.orders.get(order_id)'] }
+        - { line: 4, replace: '        order.gift_wrap = True' }
+        - { line: 5, replace: '        order.total_cents += 300' }
+        - { line: 6, replace: '        redeem(db, order_id, coupon)' }
+        - { line: 7, replace: '        db.orders.save(order)  # all or nothing now, and the discount is still lost' }
+    after:
+      file: edit_order.py
+      source: |
+        # edit_order.py: a SQLAlchemy session holds one object per row and writes at commit
+        def edit(order_id: str, coupon: str) -> None:
+            with SessionLocal.begin() as session:  # commits at the end, rolls back on an exception
+                order = session.get_one(Order, order_id)
+                order.gift_wrap = True
+                order.total_cents += 300
+                redeem(session, order_id, coupon)
+
+        def redeem(session: Session, order_id: str, coupon: str) -> None:
+            order = session.get_one(Order, order_id)  # the same object, and no second SELECT
+            order.total_cents -= 500
+            session.get_one(Coupon, coupon).used = True
+      roles: { client: [2, 7], redeem: [9, 12], context: [3, 3], strategy: [3, 3], map: [10, 10], changes: [5, 6] }
+    again:
+      file: edit_order.py
+      source: |
+        # edit_order.py: a third function changes the same order, and edit calls it inside the block
+        def set_priority(session: Session, order_id: str) -> None:
+            session.get_one(Order, order_id).total_cents += 700
+    cost:
+      before: { text: discount lost · 3 writes, value: 0.85 }
+      after: { text: nothing lost · 2 writes, value: 0.2 }
+    lens:
+      need: 5
+      needLabel: Built in
+      note: 'The SQLAlchemy `Session` is this pattern, by name. It keeps one object per primary key, tracks changed attributes, and flushes before most queries and at commit. The Django ORM works the other way. Two `get` calls give two objects, and each `save()` writes at once, by default with every field. There, load once and pass the object, use `transaction.atomic()`, and name the columns with `save(update_fields=[...])`.'
+      seenIn: '`Session`, `sessionmaker` and `identity_map` in SQLAlchemy.'
+  typescript:
+    before:
+      file: edit-order.ts
+      source: |
+        // edit-order.ts: each function loads what it needs and saves what it changed
+        export async function edit(db: Db, id: string, coupon: string): Promise<void> {
+          const order = await db.orders.get(id);
+          order.giftWrap = true;
+          order.totalCents += 300;
+          await redeem(db, id, coupon);
+          await db.orders.save(order);
+        }
+
+        async function redeem(db: Db, id: string, coupon: string): Promise<void> {
+          const order = await db.orders.get(id);
+          order.totalCents -= 500;
+          await db.orders.save(order);
+          await db.coupons.markUsed(coupon);
+        }
+      roles: { client: [2, 7], redeem: [10, 14], context: [1, 15] }
+      change:
+        - { line: 3, replace: '  await db.transaction(async (tx) => {' }
+        - { after: 3, add: ['    const order = await tx.orders.get(id);'] }
+        - { line: 4, replace: '    order.giftWrap = true;' }
+        - { line: 5, replace: '    order.totalCents += 300;' }
+        - { line: 6, replace: '    await redeem(tx, id, coupon);' }
+        - { line: 7, replace: '    await tx.orders.save(order);' }
+        - { after: 7, add: ['  }); // all or nothing now, and the discount is still lost'] }
+    after:
+      file: edit-order.ts
+      source: |
+        // edit-order.ts: a MikroORM entity manager holds one object per row and writes on flush
+        export async function edit(orm: { em: EntityManager }, id: string, coupon: string): Promise<void> {
+          const em = orm.em.fork(); // one per request
+          const order = await em.findOneOrFail(Order, id);
+          order.giftWrap = true;
+          order.totalCents += 300;
+          await redeem(em, id, coupon);
+          await em.flush(); // one transaction with the changed columns
+        }
+
+        async function redeem(em: EntityManager, id: string, coupon: string): Promise<void> {
+          const order = await em.findOneOrFail(Order, id); // the same object, and no second SELECT
+          order.totalCents -= 500;
+          const row = await em.findOneOrFail(Coupon, coupon);
+          row.used = true;
+        }
+      roles: { client: [2, 2], redeem: [11, 15], context: [8, 8], strategy: [3, 3], map: [12, 12], changes: [5, 6] }
+    again:
+      file: edit-order.ts
+      source: |
+        // edit-order.ts: a third function changes the same order, and edit calls it before the flush
+        async function setPriority(em: EntityManager, id: string): Promise<void> {
+          const order = await em.findOneOrFail(Order, id);
+          order.totalCents += 700;
+        }
+    cost:
+      before: { text: discount lost · 3 writes, value: 0.85 }
+      after: { text: nothing lost · 2 writes, value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Depends on the ORM
+      note: 'MikroORM is built around a unit of work and an identity map. Prisma and Drizzle are not. They return plain objects, two reads give two objects, and nothing is written until you call an update. With those, load once, pass the object, and put the writes in one `$transaction` or `transaction` call. Updating with `{ decrement: 500 }` avoids the stale copy altogether.'
+      seenIn: '`EntityManager.flush` and `fork` in MikroORM. `$transaction` in Prisma.'
+  rust:
+    before:
+      file: edit_order.rs
+      source: |
+        // edit_order.rs: each function loads what it needs and saves what it changed
+        pub async fn edit(db: &Db, id: &str, coupon: &str) -> Result<(), DbError> {
+            let mut order = db.orders.get(id).await?;
+            order.gift_wrap = true;
+            order.total_cents += 300;
+            redeem(db, id, coupon).await?;
+            db.orders.save(&order).await
+        }
+
+        async fn redeem(db: &Db, id: &str, coupon: &str) -> Result<(), DbError> {
+            let mut order = db.orders.get(id).await?;
+            order.total_cents -= 500;
+            db.orders.save(&order).await?;
+            db.coupons.mark_used(coupon).await
+        }
+      roles: { client: [2, 7], redeem: [10, 14], context: [1, 15] }
+      change:
+        - { line: 3, replace: '    let mut tx = db.begin().await?; // now every function needs a tx parameter' }
+        - { after: 3, add: ['    let mut order = tx.get_order(id).await?;'] }
+        - { line: 6, replace: '    redeem(&mut tx, id, coupon).await?;' }
+        - { line: 7, replace: '    tx.save_order(&order).await?; // the discount is still lost' }
+        - { after: 7, add: ['    tx.commit().await'] }
+    after:
+      file: session · edit_order
+      source: |
+        // session.rs: one value per row, and one moment when changes are written
+        struct Loaded {
+            order: Order,
+            as_read: Order,
+        }
+
+        pub struct Session<'a> {
+            db: &'a Db,
+            orders: HashMap<String, Loaded>,
+            used: Vec<String>, // coupon codes to mark
+        }
+
+        impl<'a> Session<'a> {
+            pub fn new(db: &'a Db) -> Self {
+                Session { db, orders: HashMap::new(), used: Vec::new() }
+            }
+
+            pub async fn order(&mut self, id: &str) -> Result<&mut Order, DbError> {
+                if !self.orders.contains_key(id) {
+                    let order = self.db.read_order(id).await?;
+                    self.orders.insert(id.to_string(), Loaded { as_read: order.clone(), order });
+                }
+                Ok(&mut self.orders.get_mut(id).expect("inserted above").order)
+            }
+
+            pub async fn commit(self) -> Result<(), DbError> {
+                let mut tx = self.db.begin().await?;
+                for l in self.orders.values().filter(|l| l.order != l.as_read) {
+                    tx.update_order(&l.order).await?;
+                }
+                for code in &self.used {
+                    tx.mark_used(code).await?;
+                }
+                tx.commit().await
+            }
+        }
+
+        // edit_order.rs: the same two functions, and nobody saves until the end
+        pub async fn edit(db: &Db, id: &str, coupon: &str) -> Result<(), DbError> {
+            let mut session = Session::new(db);
+            let order = session.order(id).await?;
+            order.gift_wrap = true;
+            order.total_cents += 300;
+            redeem(&mut session, id, coupon).await?;
+            session.commit().await
+        }
+
+        async fn redeem(session: &mut Session<'_>, id: &str, coupon: &str) -> Result<(), DbError> {
+            session.order(id).await?.total_cents -= 500; // the same value in the map
+            session.used.push(coupon.to_string());
+            Ok(())
+        }
+      roles: { client: [39, 45], redeem: [48, 50], context: [26, 34], strategy: [7, 11], map: [18, 23], changes: [28, 31] }
+    again:
+      file: edit_order.rs
+      source: |
+        // edit_order.rs: a third function changes the same order, and edit calls it before commit
+        async fn set_priority(session: &mut Session<'_>, id: &str) -> Result<(), DbError> {
+            session.order(id).await?.total_cents += 700;
+            Ok(())
+        }
+    cost:
+      before: { text: discount lost · 3 writes, value: 0.85 }
+      after: { text: nothing lost · 2 writes, value: 0.2 }
+    lens:
+      need: 2
+      needLabel: Rare
+      note: 'Two parts of a program cannot both hold `&mut` to one order, so an identity map lends its value out for a moment at a time. In the sample, `edit` cannot touch `order` again while `redeem` runs. The borrow checker does not help with the first version, though. Two separate copies are two owned values, and both may change. Most Rust code loads once, passes `&mut Order` down, and writes in one transaction.'
+      seenIn: '`Transaction` in SQLx, which rolls back when it is dropped without a commit. `ActiveModel` in SeaORM, which remembers which columns were set.'
+
+walk:
+  - text: Edit asks the session for order 881. It is not there yet, so the session reads the row, keeps the object, and remembers the values it was read with.
+    nodes: [client, strategy, map]
+    edges: [client>strategy, strategy>map]
+    role: map
+  - text: Edit adds the gift wrap and 3.00. This changes the object in memory. Nothing is sent to the database.
+    nodes: [client, map]
+    edges: [strategy>map]
+    role: client
+  - text: Redeem asks for order 881 too. The session already has it and hands out the same object, so the 5.00 comes off a total that includes the gift wrap.
+    nodes: [redeem, map]
+    edges: [redeem>map]
+    role: redeem
+  - text: At the end the session compares each object with the values it was read with. The order differs, so it is written. An order that was only read is skipped.
+    nodes: [map, changes]
+    edges: [map>changes]
+    role: changes
+  - text: All writes go out in one transaction. If one of them fails, none of them is kept.
+    nodes: [changes, context]
+    edges: [changes>context]
+    role: context
+
+checks:
+  overview:
+    question: Two functions in one request both ask the session for order 881. What does the second one get?
+    options:
+      - text: The same object the first one got, with any changes made to it so far.
+        correct: true
+        why: Right. One object per row is what the identity map promises, and it is why the two cannot overwrite each other.
+      - text: A fresh copy, read from the database again.
+        why: That is what happens without a session, and then the copy that is saved last wins.
+      - text: An error, because the order is already in use.
+        why: Nothing is locked here. Sharing the object is the point.
+  engineer:
+    question: Two functions each load, change and save order 881. You wrap the whole request in one transaction. What does that fix?
+    options:
+      - text: A half-finished edit. The later save still overwrites the earlier one.
+        correct: true
+        why: Right. The transaction makes the writes appear together or not at all. The first function still holds a copy from before the second one's change.
+      - text: Both the half-finished edit and the overwriting.
+        why: Within one transaction your own later write simply replaces your earlier one. The database sees nothing wrong with that.
+      - text: Neither, a transaction is only about other requests.
+        why: It does cover the crash in the middle. Without a commit, none of the writes is kept.
+  deep:
+    question: You keep one session open for the whole life of a server process. What goes wrong first?
+    options:
+      - text: Requests share objects, so one request's unfinished changes are visible to, and saved by, another.
+        correct: true
+        why: Right. The one object per row is now shared by everybody. The copies also grow old, and those that are kept use memory.
+      - text: Nothing, it works as a cache and saves queries.
+        why: It has no idea when another process changes a row, and it never expires anything on a clock. It was not built as a cache.
+      - text: Queries become slower, because the map grows.
+        why: A lookup by key stays fast. The trouble is who shares what is in it.
+
+reference:
+  roles:
+    - role: Session
+      example: Session, EntityManager
+      job: Belongs to one request. Hands out objects and owns the commit.
+    - role: Identity map
+      example: orders by id
+      job: One object per row. A second request for the same id gets the same object.
+    - role: Change tracking
+      example: values as read
+      job: Knows what differs from the row, so that only this is written.
+    - role: Flush and commit
+      example: Commit()
+      job: Sends the writes in one transaction, in an order the foreign keys allow.
+  useWhen:
+    - Several functions work on the same few rows in one request, and none of them should have to know about the others.
+    - You use an ORM that has a session. Then you have the pattern already and need to know its rules.
+    - An edit touches several tables and must be kept whole.
+  avoidWhen:
+    - A request reads a row, changes it and writes it in one place. A transaction and an UPDATE are enough.
+    - Thousands of rows change by the same rule. Write one UPDATE and load none of them.
+    - The code is mostly reading for lists and reports. Plain rows are simpler there.
+  tradeoffs:
+    - The writes happen far from the line that caused them, so an error at the commit needs some searching.
+    - Property access can run a query when related rows load lazily.
+    - Comparing every loaded object at the flush takes time that grows with how many you loaded.
+    - It protects you from yourself inside one request. Two requests still need a version check.
+  lookalikes:
+    - name: Database transaction
+      how: Makes the writes one unit. It knows nothing about the objects in your memory.
+    - name: Cache
+      how: Lives across requests and expires. An identity map lives for one request and is there for correctness.
+    - name: Optimistic offline lock
+      how: Protects one person's edit from another's, across requests. Often built into the same session.
+---
+
+## [concept] One object per row, one write at the end
+
+**A session belongs to one request. It gives everyone who asks for a row the same object, it remembers what has changed, and it writes the changes together at the end. ORMs come with one, and in other code you can keep its rules by hand.**
+
+It is made of two patterns that work together. The <Term id="sa-identity-map">identity map</Term> holds one object per row, so two functions that load order 881 are looking at the same order. The <Term id="sa-unit-of-work">unit of work</Term> collects what changed and writes it in one transaction.
+
+A third pattern usually travels with them. With <Term id="sa-lazy-loading">lazy loading</Term>, the lines of an order are fetched when somebody first reads them. That is convenient, and it means that reading a property can run a query.
+
+<Depth level={2}>
+The practical rules are short. Open one session per request and close it when the request ends. Pass it to the functions that need it. Let the outermost function commit, and no other. A function that commits in the middle has cut the caller's edit in two.
+</Depth>
+
+<Depth level={3}>
+The three names come from Martin Fowler's *Patterns of Enterprise Application Architecture*, from 2002. SQLAlchemy's documentation uses the first two for what its `Session` does.
+
+A session may write before the commit. This is called a <Term id="sa-flush">flush</Term>, and it happens inside the open transaction. If you add an order and then run a query for today's orders, the database can only find it if it was sent there first. SQLAlchemy flushes automatically before such queries. Other connections still see nothing until the commit.
+</Depth>
+
+## [problem] Each function takes care of itself
+
+Editing an order adds a gift wrap for 3.00 and redeems a coupon for 5.00. `redeem` is also used elsewhere, so it is written to stand on its own. It loads the order, changes it and saves it. `Edit` does the same around it.
+
+Read on its own, each function is fine. Tests for each of them pass.
+
+<Depth level={2}>
+Look at the time between the first load and the last save. `Edit` loads the order at the top and saves that same object at the bottom. In between, `redeem` has written to the row, and nothing in the signature says so.
+</Depth>
+
+<Depth level={3}>
+Passing the order into `redeem` would solve this case, and in a small program you should do that. It gets harder when the call is four levels deep, or goes through a library function that only takes an id. The session is a way to pass the order along without naming it in every signature.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** customers say their coupon was taken and the discount never arrived. An edit must be saved whole, or not at all.
+
+For an order of 80.00, `redeem` stores 75.00 and marks the coupon. Then `Edit` saves its own copy, made earlier, which says 83.00. The discount is gone and no error was raised.
+
+The marked lines are the natural fix, a transaction around everything. It is needed, because a crash between the writes would leave half an edit. It does not bring the discount back. The last write still carries the old copy.
+
+<Depth level={2}>
+Count what the fix costs too. Every function that touches the database now needs a `tx` parameter, or a hidden one, and somebody has to know which function commits. There are still two reads of one order and two writes to it.
+</Depth>
+
+<Depth level={3}>
+No isolation level helps here. Isolation is about other transactions, and this is one transaction overwriting its own earlier write. The database did what it was told twice. This is the same mistake as [two people with one form open](/software-architecture/offline-concurrency/), made by two functions within a few milliseconds.
+</Depth>
+
+## [morph] Share the object, postpone the write
+
+Drag the slider. Both functions ask the session for the order and get the same object. The saves in the middle are gone. At the end the session writes the order once, with both changes in it, together with the coupon.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+`redeem` still takes only an id. It has no idea who else changed the order in this request, and it does not need to know. That is what you get in exchange for having a session.
+
+The objects are only as good as the session's rules. An UPDATE that goes to the database directly, past the session, leaves its objects outdated. After a bulk update, reload what you still need.
+</Depth>
+
+<Depth level={3}>
+How does a session know what changed? One way is to keep the values as they were read and compare at the end, which is <Term id="sa-dirty-checking">dirty checking</Term> by snapshot. The code here does it, and so does MikroORM. The other way is to notice each assignment. SQLAlchemy replaces the attributes of mapped classes with its own, and they record the old value when you set a new one. The first way costs time for every loaded object. The second needs control over the class.
+
+The order of writes matters as well. A new order has to be inserted before the lines that point to it, and lines have to be deleted before their order. An ORM sorts this out from the foreign keys it knows about.
+</Depth>
+
+## [walk] Follow one edit
+
+Order 881 costs 80.00. It gets a gift wrap for 3.00 and a coupon for 5.00. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`*l.order == l.asRead` compares two structs field by field, which works because every field of `Order` is comparable. With a slice in the struct it would not compile. `defer tx.Rollback()` does nothing harmful after a successful commit, it returns `sql.ErrTxDone`.</Lang>
+<Lang only="python">`get_one` raises `NoResultFound` when the row is missing, where `get` returns `None`. Both look in the identity map first. A `select()` always runs its SQL, and then returns the existing object for a row that is already loaded.</Lang>
+<Lang only="typescript">`findOneOrFail` with a primary key looks in the identity map first. The `fork` matters. With one shared entity manager, two requests that are being served at the same time would share their objects.</Lang>
+<Lang only="rust">`commit(self)` takes the session by value, so it cannot be used afterwards. The `&mut Order` from `session.order` borrows the session, which is why `edit` must be finished with it before it calls `redeem`.</Lang>
+</Depth>
+
+## [again] A third function joins in
+
+Express handling costs 7.00 and needs its own function. It asks the session for the order and adds the amount. It does not save anything, it is not told about the coupon, and it works at any position before the commit.
+
+<Depth level={2}>
+In the first version, this function would have brought a third load, a fourth write and more ways to lose an amount, depending on where the call goes. Here the order of the three calls makes no difference to the total.
+
+It would make one if the coupon were a percentage. The session prevents lost changes. Whether 10% comes off before or after the gift wrap is a business rule, and you have to decide it.
+</Depth>
+
+<Depth level={3}>
+All of this ends at the edge of the request. If two requests edit order 881 at once, each has a session with its own object, and the later commit overwrites the earlier one. Add a version column. SQLAlchemy's `version_id_col` and MikroORM's version property then check it as part of the flush.
+</Depth>
+
+## [play] Run the request line by line
+
+The same request runs on both sides, once with each function saving for itself and once with a session. Step through it, change the order of the calls, and cut the power at the worst moment.
+
+## [lens] How each language does it
+
+What differs is whether your database library has a session at all. Python's best-known one is built around it. In Go and Rust you mostly do the same by hand, with one load at the top and one write at the end.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="software-architecture-unit-of-work-and-identity-map" />
+
+### When a property runs a query
+
+Lazy loading surprises people in three places.
+
+- **In a loop.** Reading `order.lines` for 50 orders runs 50 more queries. That is the <Term id="n-plus-one-queries">N+1 problem</Term>, and [data access patterns](/software-architecture/data-access-patterns/) shows it. Ask for the lines when you load the orders.
+- **After the session is closed.** The object is still there and can no longer fetch anything. SQLAlchemy raises `DetachedInstanceError`. Load what the page needs before you close the session, or copy it into a plain object for the response.
+- **While turning an object into JSON.** The serializer reads every property, so it triggers every lazy load it can find. Return a type written for the response, with only the fields it needs.
+
+A useful habit is to make lazy loading loud. SQLAlchemy has `lazy="raise"` for a relationship. A forgotten load is then an error in your tests, and never a slow page in production.
