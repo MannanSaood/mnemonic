@@ -1,0 +1,560 @@
+---
+title: "Exactly once, and where it stops"
+track: data-engineering
+group: Streams
+order: 17
+summary: "Inside the system you can get one effect per event; at the edge you need the target's help."
+intent: "Make each event count once in your results, even when the job crashes, and know which effects that does not cover."
+changeRequest: "After last night's crash, 312 customers have their bonus points twice. Please correct them and make sure it cannot happen again."
+languages: [go, python, typescript, rust]
+glossary: [exactly-once-effect, at-least-once-delivery, at-most-once-delivery, reader-position, effect-at-the-edge, transactional-outbox]
+
+prerequisites: [data-engineering/event-time-and-watermarks, data-engineering/idempotent-loads, distributed-systems/sagas-and-outbox]
+skills: [streaming, messaging]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-streaming-guarantees
+  scenarios:
+    - try: "Predict, then crash right after the points are saved."
+      notice: "After the restart the job reads the same purchase again, because its place was not saved. The customer gets the points twice."
+    - try: "Save the place first, and crash after it."
+      notice: "Now the purchase is skipped. Turning the order around turns a double into a loss."
+    - try: "Save both together, and click every crash point."
+      notice: "The points are right at every point. The mail still goes out twice at one of them, because it is not part of the saving."
+    - try: "Put the mail into the same saving, with a number."
+      notice: "All points and all mails are right. The mail service got one request twice and recognised the number."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: log
+      kind: client
+      before: { x: 12, y: 104, w: 116, h: 56, title: purchases, sub: a log of events }
+      after:  { x: 12, y: 104, w: 116, h: 56, title: purchases, sub: a log of events }
+    - id: job
+      kind: context
+      before: { x: 200, y: 104, w: 116, h: 56, title: job, sub: saves twice }
+      after:  { x: 200, y: 104, w: 116, h: 56, title: job, sub: saves once }
+    - id: points
+      kind: concrete
+      before: { x: 420, y: 14, w: 128, h: 56, title: points, sub: saved first }
+      after:  { x: 420, y: 14, w: 128, h: 56, title: points, sub: in one step }
+    - id: place
+      kind: strategy
+      before: { x: 420, y: 104, w: 128, h: 56, title: place in log, sub: saved later }
+      after:  { x: 420, y: 78, w: 128, h: 56, title: place in log, sub: with the points }
+    - id: mail
+      kind: concrete
+      before: { x: 420, y: 200, w: 128, h: 56, title: mail service, sub: may send twice }
+      after:  { x: 420, y: 200, w: 128, h: 56, title: mail service, sub: knows the number }
+  edges:
+    - { from: log, to: job }
+    - { from: job, to: points }
+    - { from: job, to: place }
+    - { from: job, to: mail }
+
+code:
+  go:
+    before:
+      file: points.go
+      source: |
+        // points.go: 1 point for each euro
+        type Purchase struct {
+            Customer string
+            Euros    int
+        }
+
+        type Store interface {
+            AddPoints(customer string, n int) error
+            SavePlace(next int) error
+            Place() (int, error)
+        }
+
+        func Run(log []Purchase, store Store) error {
+            next, err := store.Place()
+            for ; err == nil && next < len(log); next++ {
+                if err := store.AddPoints(log[next].Customer, log[next].Euros); err != nil {
+                    return err
+                }
+                err = store.SavePlace(next + 1)
+            }
+            return err
+        }
+      roles: { place: [7, 11], points: [7, 11], log: [14, 15], job: [15, 19] }
+      change:
+        - {"after": 18, "add": ["        // a crash here: the points are saved and the place is not"]}
+    after:
+      file: points.go
+      source: |
+        // points.go: 1 point for each euro
+        type Purchase struct {
+            Customer string
+            Euros    int
+        }
+
+        // State is what the job knows after some purchases. It is saved as a whole.
+        type State struct {
+            Next   int            // the place in the log
+            Points map[string]int
+            Mails  []Mail         // still to be sent
+        }
+
+        type Mail struct {
+            Number int // the place of the purchase, the same after a restart
+            To     string
+        }
+
+        type Store interface {
+            Load() (State, error)
+            Save(State) error // one transaction: all of it or nothing
+        }
+
+        func Run(log []Purchase, store Store) error {
+            state, err := store.Load()
+            for err == nil && state.Next < len(log) {
+                p := log[state.Next]
+                state.Points[p.Customer] += p.Euros
+                state.Mails = append(state.Mails, Mail{state.Next, p.Customer})
+                state.Next++
+                err = store.Save(state)
+            }
+            return err
+        }
+      roles: { points: [8, 10], place: [8, 9], both: [8, 31], mail: [11, 17], number: [14, 17], start: [20, 25], log: [25, 27], job: [26, 31] }
+    again:
+      file: mails.go
+      source: |
+        // mails.go: send what is waiting; the service ignores a number that it has seen
+        func SendMails(store Store, send func(Mail) error) error {
+            state, err := store.Load()
+            for err == nil && len(state.Mails) > 0 {
+                if err := send(state.Mails[0]); err != nil {
+                    return err // try again later, with the same number
+                }
+                state.Mails = state.Mails[1:]
+                err = store.Save(state)
+            }
+            return err
+        }
+    cost:
+      before: { text: "doubles after every crash", value: 0.85 }
+      after: { text: "one saving for each event", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every consumer"
+      note: "With `database/sql`, `Save` is `BeginTx`, an update of the points, an update of the place, and `Commit`. Turn off automatic saving of the place in your Kafka client, since the place now lives in your database. Start reading from there when a partition is assigned to you."
+      seenIn: "`sql.Tx`, and the `Reader` in `segmentio/kafka-go`, where `FetchMessage` and `CommitMessages` are separate calls."
+
+  python:
+    before:
+      file: points.py
+      source: |
+        # points.py: 1 point for each euro
+        @dataclass
+        class Purchase:
+            customer: str
+            euros: int
+
+
+        def run(log: list[Purchase], points: Counter[str], place: PlaceFile) -> None:
+            for position in range(place.read(), len(log)):
+                purchase = log[position]
+                points[purchase.customer] += purchase.euros
+                place.write(position + 1)
+      roles: { points: [8, 11], place: [8, 12], log: [9, 10], job: [9, 12] }
+      change:
+        - {"after": 11, "add": ["        # a crash here: the points are saved and the place is not"]}
+    after:
+      file: points.py
+      source: |
+        # points.py: 1 point for each euro
+        @dataclass
+        class Purchase:
+            customer: str
+            euros: int
+
+
+        TABLES = """
+        create table points (customer text primary key, n integer not null);
+        create table place  (next integer not null);
+        create table mails  (number integer primary key, customer text not null);
+        insert into place values (0);
+        """
+        ADD = "insert into points values (?, ?) on conflict (customer) do update set n = n + excluded.n"
+
+
+        def run(log: list[Purchase], db: sqlite3.Connection) -> None:
+            (position,) = db.execute("select next from place").fetchone()
+            for position in range(position, len(log)):
+                purchase = log[position]
+                with db:  # one transaction: all of it or nothing
+                    db.execute(ADD, (purchase.customer, purchase.euros))
+                    db.execute("update place set next = ?", (position + 1,))
+                    db.execute("insert into mails values (?, ?)", (position, purchase.customer))
+      roles: { points: [9, 22], place: [10, 23], mail: [11, 24], number: [11, 11], start: [18, 18], log: [18, 20], job: [19, 21], both: [21, 24] }
+    again:
+      file: mails.py
+      source: |
+        # mails.py: send what is waiting; the service ignores a number that it has seen
+        def send_mails(db: sqlite3.Connection, send: Callable[[int, str], None]) -> None:
+            for number, customer in db.execute("select number, customer from mails order by number").fetchall():
+                send(number, customer)  # if this fails, the row stays and is tried again
+                with db:
+                    db.execute("delete from mails where number = ?", (number,))
+    cost:
+      before: { text: "doubles after every crash", value: 0.85 }
+      after: { text: "one saving for each event", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every consumer"
+      note: "`with db:` on a `sqlite3` connection commits at the end and rolls back on an error. It does not close the connection. The number of a mail is the position of its purchase. A random `uuid4()` made while sending would be a new number after a restart, and the service could not recognise it."
+      seenIn: "`sqlite3` and `psycopg` transactions, and `enable.auto.commit` set to false in Kafka clients."
+
+  typescript:
+    before:
+      file: points.ts
+      source: |
+        // points.ts: 1 point for each euro
+        interface Purchase { customer: string; euros: number }
+
+        interface Store {
+          addPoints(customer: string, n: number): Promise<void>;
+          savePlace(next: number): Promise<void>;
+          place(): Promise<number>;
+        }
+
+        export async function run(log: Purchase[], store: Store): Promise<void> {
+          for (let next = await store.place(); next < log.length; next++) {
+            await store.addPoints(log[next].customer, log[next].euros);
+            await store.savePlace(next + 1);
+          }
+        }
+      roles: { points: [4, 8], place: [4, 8], log: [11, 11], job: [11, 14] }
+      change:
+        - {"after": 12, "add": ["    // a crash here: the points are saved and the place is not"]}
+    after:
+      file: points.ts
+      source: |
+        // points.ts: 1 point for each euro
+        interface Purchase { customer: string; euros: number }
+        /** `number` is the place of the purchase, so it is the same after a restart. */
+        interface Mail { number: number; to: string }
+
+        /** What the job knows after some purchases. It is saved as a whole. */
+        interface State {
+          next: number; // the place in the log
+          points: Record<string, number>;
+          mails: Mail[]; // still to be sent
+        }
+
+        interface Store {
+          load(): Promise<State>;
+          save(state: State): Promise<void>; // one transaction: all of it or nothing
+        }
+
+        export async function run(log: Purchase[], store: Store): Promise<void> {
+          let state = await store.load();
+          while (state.next < log.length) {
+            const { customer, euros } = log[state.next];
+            state = {
+              next: state.next + 1,
+              points: { ...state.points, [customer]: (state.points[customer] ?? 0) + euros },
+              mails: [...state.mails, { number: state.next, to: customer }],
+            };
+            await store.save(state);
+          }
+        }
+      roles: { mail: [4, 10], number: [4, 4], both: [7, 27], place: [8, 8], points: [9, 9], start: [14, 19], log: [19, 21], job: [20, 27] }
+    again:
+      file: mails.ts
+      source: |
+        // mails.ts: send what is waiting; the service ignores a number that it has seen
+        export async function sendMails(store: Store, send: (mail: Mail) => Promise<void>): Promise<void> {
+          let state = await store.load();
+          while (state.mails.length > 0) {
+            await send(state.mails[0]); // if this fails, the mail stays and is tried again
+            state = { ...state, mails: state.mails.slice(1) };
+            await store.save(state);
+          }
+        }
+    cost:
+      before: { text: "doubles after every crash", value: 0.85 }
+      after: { text: "one saving for each event", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every consumer"
+      note: "Many mail and payment services take such a number in a header, often called `Idempotency-Key`. Read how long the service remembers it. If that is a day, a retry after two days sends the mail again. In `kafkajs`, saving results and place in one Kafka transaction is `sendOffsets` on a transaction, and that covers results that go to Kafka only."
+      seenIn: "`Idempotency-Key` headers, transactions in `pg`, and `transaction()` in `kafkajs`."
+
+  rust:
+    before:
+      file: points.rs
+      source: |
+        // points.rs: 1 point for each euro
+        pub struct Purchase { pub customer: String, pub euros: u32 }
+
+        pub trait Store {
+            fn add_points(&mut self, customer: &str, n: u32) -> io::Result<()>;
+            fn save_place(&mut self, next: usize) -> io::Result<()>;
+            fn place(&self) -> io::Result<usize>;
+        }
+
+        pub fn run(log: &[Purchase], store: &mut impl Store) -> io::Result<()> {
+            for next in store.place()?..log.len() {
+                store.add_points(&log[next].customer, log[next].euros)?;
+                store.save_place(next + 1)?;
+            }
+            Ok(())
+        }
+      roles: { points: [4, 8], place: [4, 8], log: [11, 11], job: [11, 14] }
+      change:
+        - {"after": 12, "add": ["        // a crash here: the points are saved and the place is not"]}
+    after:
+      file: points.rs
+      source: |
+        // points.rs: 1 point for each euro
+        pub struct Purchase { pub customer: String, pub euros: u32 }
+
+        /// `number` is the place of the purchase, so it is the same after a restart.
+        #[derive(Clone, Debug)]
+        pub struct Mail { pub number: usize, pub to: String }
+
+        /// What the job knows after some purchases. It is saved as a whole.
+        #[derive(Clone, Default, Debug)]
+        pub struct State {
+            pub next: usize, // the place in the log
+            pub points: BTreeMap<String, u32>,
+            pub mails: VecDeque<Mail>, // still to be sent
+        }
+
+        pub trait Store {
+            fn load(&self) -> io::Result<State>;
+            fn save(&mut self, state: &State) -> io::Result<()>; // one transaction: all or nothing
+        }
+
+        pub fn run(log: &[Purchase], store: &mut impl Store) -> io::Result<()> {
+            let mut state = store.load()?;
+            while let Some(purchase) = log.get(state.next) {
+                *state.points.entry(purchase.customer.clone()).or_default() += purchase.euros;
+                state.mails.push_back(Mail { number: state.next, to: purchase.customer.clone() });
+                state.next += 1;
+                store.save(&state)?;
+            }
+            Ok(())
+        }
+      roles: { mail: [6, 13], number: [6, 6], both: [10, 27], place: [11, 11], points: [12, 12], start: [17, 22], log: [22, 23], job: [23, 27] }
+    again:
+      file: mails.rs
+      source: |
+        // mails.rs: send what is waiting; the service ignores a number that it has seen
+        pub fn send_mails(
+            store: &mut impl Store,
+            mut send: impl FnMut(&Mail) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut state = store.load()?;
+            while let Some(mail) = state.mails.front() {
+                send(mail)?; // if this fails, the mail stays and is tried again
+                state.mails.pop_front();
+                store.save(&state)?;
+            }
+            Ok(())
+        }
+    cost:
+      before: { text: "doubles after every crash", value: 0.85 }
+      after: { text: "one saving for each event", value: 0.2 }
+    lens:
+      need: 4
+      needLabel: "Every consumer"
+      note: "`?` leaves the function at the first error, and what is saved at that moment is always a complete state. With `sqlx`, a transaction that is dropped without `commit()` is rolled back, so an early return by `?` is safe there as well."
+      seenIn: "`sqlx::Transaction`, and `send_offsets_to_transaction` in the `rdkafka` crate."
+
+walk:
+  - text: "At the start the job asks its store for the place where it stopped, and reads the log from there. The log still has everything, so nothing is lost while the job is down."
+    nodes: [job, place, log]
+    edges: [log>job, job>place]
+    role: start
+  - text: "It works out the new points and moves its place by one. Nothing is saved yet. A crash now costs only this bit of work."
+    nodes: [log, job]
+    edges: [log>job]
+    role: job
+  - text: "Points, place and the mail to be sent are saved in one transaction. After a crash the store has all three or none of them, so it is never ahead of itself."
+    nodes: [job, points, place]
+    edges: [job>points, job>place]
+    role: both
+  - text: "The mail leaves the system, and no transaction reaches that far. It carries a number that is the same on every try. The mail service sends each number once."
+    nodes: [job, mail]
+    edges: [job>mail]
+    role: number
+
+checks:
+  overview:
+    question: "A job saves its result and then its place in the log. It crashes between the two. What happens after the restart?"
+    options:
+      - text: "It handles that event again, and the result counts it twice"
+        correct: true
+        why: "Right. The place says that the event is still to be done. The result says it is done."
+      - text: "It skips that event"
+        why: "That happens in the other order, when the place is saved first."
+      - text: "Nothing, since the log gives each event only once"
+        why: "The log gives events from the place that you ask for. You ask for the old one."
+  engineer:
+    question: "You switch on the exactly-once setting of your stream processor. The job writes to a topic and also calls a payment API for each event. What is covered?"
+    options:
+      - text: "The topic. The payment can still be made twice after a crash"
+        correct: true
+        why: "Right. The setting ties results and place together inside the system. The API needs a key of its own."
+      - text: "Both, since the job handles each event once"
+        why: "After a crash it handles some events again. Their first results are thrown away inside, but a call cannot be taken back."
+      - text: "Neither, the setting only makes repeats rare"
+        why: "Inside the system it does more than that: a reader of committed data sees each result once."
+  deep:
+    question: "Your results go to a database. The place is kept by the log system. How do you get one effect for each event with the least machinery?"
+    options:
+      - text: "Keep the place in the database too, and save it in the same transaction as the result"
+        correct: true
+        why: "Right. One store, one transaction. On start, read the place from there."
+      - text: "Save the place in the log system right after the database commit"
+        why: "The gap is short, and a crash will find it some day."
+      - text: "Use a commit in two phases over both systems"
+        why: "It can work, but both must support it, and an unfinished commit can block data. See the lesson on such transactions."
+
+reference:
+  roles:
+    - role: Place in the log
+      example: "next is 4711"
+      job: "Says what is done. It must be saved together with the result."
+    - role: Result
+      example: "points for each customer"
+      job: "Is right only if it matches the place."
+    - role: Number at the edge
+      example: "mail for purchase 4711"
+      job: "Lets a system outside recognise a repeat."
+  useWhen:
+    - "The result adds up, such as points, balances and counts."
+    - "The job causes something outside: a mail, a payment, a message to another team."
+  avoidWhen:
+    - "Each event sets a value and adds nothing, such as the latest position of a parcel. Doing that twice is harmless."
+    - "A count that is off by a few does not matter to anyone. Say so, and keep the job simple."
+  tradeoffs:
+    - "One transaction for each event is slow. Save after a batch of events, and repeat the whole batch after a crash."
+    - "Exactly-once settings of stream systems add delay, since readers wait for the commit."
+    - "The target has to be able to help: by a transaction, by a key, or by replacing a whole slice."
+  lookalikes:
+    - name: "At-least-once delivery"
+      how: "What the log gives you. One effect for each event is what you make of it."
+    - name: "Idempotent load"
+      how: "The same goal in batch work, reached by replacing a slice."
+    - name: "Outbox"
+      how: "The same trick at the start of the chain: the change and its message in one transaction."
+---
+
+## [concept] One effect, not one delivery
+
+**After a crash some events are read again. Save the result and your place in the log together, and each event still counts once.**
+
+No system can promise that an event is delivered only once, whatever happens. What you can have is that it has one effect. That is what people mean by exactly once, or better, an <Term id="exactly-once-effect">exactly-once effect</Term>.
+
+It works as far as your transaction reaches. A mail that is sent is outside of it.
+
+<Depth level={2}>
+The [delivery itself](/distributed-systems/reliable-links-and-idempotency/) has two simple forms. Try again until it works, and some things arrive twice. Or never try again, and some are lost. A stream job has the same choice, and the order of two lines of code decides it.
+</Depth>
+
+<Depth level={3}>
+Large stream processors do not save after each event. They let a marker travel with the events through all steps, and each step saves its state when the marker passes. All these parts together are a consistent picture of the job. After a crash every step goes back to it, and the inputs are read from the matching place. What was sent on in between must be thrown away or held back until the picture is complete. That is where the target comes in.
+</Depth>
+
+## [problem] Points for purchases
+
+Customers get one point for each euro. A job reads purchases from a log and adds the points. After each purchase it saves its place, so that it can go on from there after a restart.
+
+The points are in a database. The place is kept by the log system, which is what the client library does by default.
+
+<Depth level={2}>
+Many clients save the place on their own every few seconds. Then the gap is not between two lines. It is all the events of the last seconds, handled but not yet marked as done.
+</Depth>
+
+## [pain] 312 customers
+
+**Change request:** after last night's crash, 312 customers have their bonus points twice. Please correct them and make sure it cannot happen again.
+
+The job had added points for 312 purchases since it last saved its <Term id="reader-position">place</Term>. After the restart it read them again and added the points again.
+
+Someone suggests to save the place first. That removes the doubles. At the next crash, purchases are marked as done that nobody has added, and customers are missing points. They will notice sooner.
+
+<Depth level={2}>
+Of the two, doubles are the better fault. You can find them, since the event is there twice, and you can make them harmless. A lost event leaves no trace in your system. So save the place last if you can do nothing else, and then make the repeat harmless.
+</Depth>
+
+<Depth level={3}>
+There is another way to a repeat, without any crash. A consumer that is slow for too long is taken for dead, and its partition goes to another one. The first one is still running and goes on writing. If the place is in your transaction, you can check it there: update the place from 4711 to 4712, and give up if it is no longer 4711. The slower of the two then loses.
+</Depth>
+
+## [morph] Save them together
+
+Drag the slider. The place moves out of the log system and into the database, next to the points. One transaction saves both.
+
+Now there is no gap. After a crash the database has the points and the place from before the event, or both from after it.
+
+<Depth level={2}>
+Kafka offers the same inside itself. If a job reads from one topic and writes to another, its place and its results can be written in one transaction. Readers of the result must ask for committed data only, because by default they also see results of transactions that were later given up. If your target is something else, keep the place there.
+</Depth>
+
+<Depth level={3}>
+Some targets have no transactions but let you replace things. Write each batch into a file whose name comes from the place in the log, and write it again after a crash: the same name, the same content. Or write rows by key, with the key taken from the event. These are the tools of [idempotent loads](/data-engineering/idempotent-loads/), and they work for streams as well. They need results that are the same on every run, so the batch must have the same limits after a restart.
+</Depth>
+
+## [walk] Follow one purchase
+
+The place at the start, the work, the one saving, and the mail. Use the numbered buttons.
+
+<Depth level={2}>
+A transaction for each event is safe and slow. Take a few hundred events, work out their results, and save once. The rule stays the same: all results of the batch and the place after it, together.
+</Depth>
+
+## [again] And the mail?
+
+Marketing wants a mail for each purchase with points. If the job sends it directly, there is a new gap: the mail is out, and the crash comes before the saving. After the restart it goes out again.
+
+No transaction includes a mail service. This is an <Term id="effect-at-the-edge">effect at the edge</Term>. So the job saves the wish to send it, together with the points. A second small loop sends what is waiting.
+
+That loop can crash as well, after sending and before it ticks the mail off. So each mail has a number, taken from the purchase, and the service sends each number once.
+
+<Depth level={2}>
+If the service does not know such numbers, you cannot get exactly one mail. You choose between "maybe two" and "maybe none", and you choose for each kind. For a password mail, two are better than none. For a payment, look for a service that takes a key, or ask it what happened before you try again.
+</Depth>
+
+## [play] Crash it anywhere
+
+The job handles five purchases of €10. In the third one it crashes at the point that you click, and then starts again. The balance should be 50 points, with 5 mails.
+
+Predict first. Then change the order of the steps and try all the crash points.
+
+## [lens] How each language does it
+
+The loop has the same three parts everywhere: load, work, save. What differs is how a transaction looks. In Python it is a `with` block, in Rust a value that rolls back when it is dropped.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-streaming-guarantees" />
+
+### How the target can help
+
+| Target | One effect by |
+|---|---|
+| A database | Result and place in one transaction |
+| Another topic of the same log system | Its own transactions, and readers that ask for committed data |
+| Files | Names made from the place, replaced as a whole |
+| A store with keys | Writing by a key from the event |
+| A mail or payment service | A number that it remembers |
+| A service that knows none of this | Nothing. Choose between twice and never |
