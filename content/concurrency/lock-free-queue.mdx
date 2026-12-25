@@ -1,0 +1,672 @@
+---
+title: Lock-free queue
+track: concurrency
+group: Synchronisation
+order: 18
+summary: "Adding to a linked queue takes two writes, so any thread can find the queue half done. In a lock-free queue, whoever finds it finishes the job and goes on. In practice, use the queue from a library, and know what it promises."
+intent: Read a lock-free queue and see why a stopped thread cannot hold it up, know what goes wrong when nodes are reused, and pick a ready-made queue in your language.
+changeRequest: The servers run more threads than before, and these lose their cores more often. Now and then a single stopped thread spoils the audit queue for all the others.
+languages: [go, python, typescript, rust]
+glossary: [michael-scott-queue, helping-threads, dummy-node, fifo-queue, lock-free, cas-retry-loop, aba-problem, safe-memory-reclamation, bounded-queue, linearizability]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/progress-conditions, concurrency/lock-free-stack-and-aba]
+skills: [lock-free, data-structures]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-lock-free-queue
+  scenarios:
+    - try: "Predict. Then step A twice and press Finish B, with wait for the other."
+      notice: "A's event is linked and the tail is behind. B looks again and again and gives up after 10 steps. Nobody holds a lock, and B is stuck all the same."
+    - try: "Choose finish its work and do the same."
+      notice: "B moves the tail for A in one step and then adds its own event. When A wakes up, its swap fails, and that is fine."
+    - try: "Choose finish + reuse nodes. Step A once, finish B, finish C, and step A again."
+      notice: "A's swap succeeds on a node that has already left the queue. The refund is lost, and no thread got an error."
+    - try: "Press Try every order for finish its work and for finish + reuse nodes."
+      notice: "No event is lost in 96,310 orders. With reused nodes, 300 of 96,230 lose one. Few enough to pass every test."
+
+# ---------------------------------------------------------------- diagram
+# before: the add belongs to one thread, and the others wait for it. after: any thread can do the second write.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: a
+      kind: client
+      before: { x: 12, y: 36, w: 130, h: 52, title: thread A, sub: stops half-way }
+      after:  { x: 12, y: 36, w: 130, h: 52, title: thread A, sub: stops half-way }
+    - id: b
+      kind: client
+      before: { x: 12, y: 182, w: 130, h: 52, title: thread B, sub: wants to add }
+      after:  { x: 12, y: 182, w: 130, h: 52, title: thread B, sub: wants to add }
+    - id: queue
+      kind: context
+      before: { x: 226, y: 22, w: 322, h: 226, title: queue, sub: { go: "half done, waiting for A", python: "half done, and B adds too", typescript: "half done, waiting for A", rust: "half done, waiting for A" } }
+      after:  { x: 424, y: 109, w: 124, h: 52, title: queue, sub: { go: whole again, python: seen whole, typescript: whole again, rust: whole again } }
+    - id: last
+      kind: concrete
+      appears: after
+      before: { x: 218, y: 36, w: 126, h: 52, title: "" }
+      after:  { x: 218, y: 36, w: 126, h: 52, title: last event, sub: "1st write: link" }
+    - id: tail
+      kind: strategy
+      appears: after
+      before: { x: 218, y: 182, w: 126, h: 52, title: "" }
+      after:  { x: 218, y: 182, w: 126, h: 52, title: tail, sub: "2nd write: move" }
+  edges:
+    - { from: a, to: last, label: link }
+    - { from: b, to: tail, label: { go: help, python: wait, typescript: help, rust: help } }
+    - { from: last, to: queue }
+    - { from: tail, to: queue }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: events.go
+      source: |
+        // events.go: audit events on their way to the shipper
+        type node struct {
+            event Event
+            next  atomic.Pointer[node]
+        }
+
+        // Events starts with one empty node. head is always a used node.
+        type Events struct{ head, tail atomic.Pointer[node] }
+
+        func (q *Events) Put(e Event) {
+            n := &node{event: e}
+            for {
+                last := q.tail.Load()
+                if last.next.CompareAndSwap(nil, n) { // 1. link
+                    q.tail.Store(n) // 2. move the tail
+                    return
+                }
+                // somebody has linked a node: wait until the tail moves
+            }
+        }
+
+        func (q *Events) Take() (e Event, ok bool) {
+            for {
+                used := q.head.Load()
+                n := used.next.Load()
+                if n == nil {
+                    return e, false
+                }
+                if q.head.CompareAndSwap(used, n) {
+                    return n.event, true
+                }
+            }
+        }
+      roles: { a: [10, 16], b: [10, 20], queue: [2, 8] }
+      change:
+        - { line: 15, replace: "            q.tail.Store(n) // 2. if A stops before this line ..." }
+        - { line: 18, replace: "        // ... every other Put goes round here until A runs again" }
+    after:
+      file: events.go
+      source: |
+        // Put adds an event. A stopped goroutine cannot hold it up.
+        func (q *Events) Put(e Event) {
+            n := &node{event: e}
+            for {
+                last := q.tail.Load()
+                next := last.next.Load()
+                if next != nil { // half done: move the tail for the other one
+                    q.tail.CompareAndSwap(last, next)
+                    continue
+                }
+                if last.next.CompareAndSwap(nil, n) { // 1. link
+                    q.tail.CompareAndSwap(last, n) // 2. fails if somebody has helped
+                    return
+                }
+            }
+        }
+      roles: { a: [11, 14], b: [5, 10], queue: [5, 6], last: [11, 11], tail: [7, 9], link: [11, 11], find: [5, 7], help: [7, 10], late: [12, 13] }
+    again:
+      file: the one to ship
+      source: |
+        // A buffered channel: bounded, and the shipper can sleep while it is empty.
+        var events = make(chan Event, 10_000)
+
+        // Put never waits. If the shipper is too slow, it says so.
+        func Put(e Event) bool {
+            select {
+            case events <- e:
+                return true
+            default:
+                return false // full: the caller decides what to do
+            }
+        }
+
+        func ship() {
+            for e := range events {
+                send(e)
+            }
+        }
+    cost:
+      before: { text: "1 thread stopped · every other add loops", value: 0.92 }
+      after: { text: "1 thread stopped · 1 extra step for the next", value: 0.06 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Use a buffered channel. It has a lock inside, held for a few instructions, and it can put goroutines to sleep, which a bare lock-free queue cannot. If a profile shows that lock, the `xsync` module has a bounded `MPMCQueue`. The garbage collector makes the version here safe, because a node stays apart for as long as somebody holds it.'
+      seenIn: 'Channels are described in `runtime/chan.go`, with one lock per channel. The queue inside `sync.Pool` works without locks, for one producer and many consumers.'
+
+  python:
+    before:
+      file: events.py
+      source: |
+        # events.py: audit events on their way to the shipper
+        class Node:
+            def __init__(self, event: str | None = None) -> None:
+                self.event = event
+                self.next: Node | None = None
+
+        class Events:
+            def __init__(self) -> None:
+                self._head = self._tail = Node()  # head is always a used node
+
+            def put(self, event: str) -> None:
+                node = Node(event)
+                self._tail.next = node  # 1. link
+                self._tail = node  # 2. move the tail
+
+            def take(self) -> str | None:
+                """Called by one thread only, the shipper."""
+                node = self._head.next
+                if node is None:
+                    return None
+                self._head = node
+                return node.event
+      roles: { a: [11, 14], b: [11, 14], queue: [2, 9] }
+      change:
+        - { line: 13, replace: "        self._tail.next = node  # 1. if A is stopped after this line ..." }
+        - { line: 14, replace: "        self._tail = node  # 2. ... B links behind the same node, and A's event is gone" }
+    after:
+      file: events.py
+      source: |
+        # events.py: audit events on their way to the shipper
+        class Events:
+            def __init__(self) -> None:
+                self._head = self._tail = Node()  # head is always a used node
+                self._lock = threading.Lock()  # makes the two writes of put() one
+
+            def put(self, event: str) -> None:
+                node = Node(event)
+                with self._lock:
+                    self._tail.next = node  # 1. link
+                    self._tail = node  # 2. move the tail
+
+            def take(self) -> str | None:
+                """Called by one thread only, the shipper."""
+                node = self._head.next
+                if node is None:
+                    return None
+                self._head = node
+                return node.event
+      roles: { a: [7, 11], b: [7, 11], queue: [3, 5], last: [10, 10], tail: [11, 11], link: [9, 10], find: [9, 9], help: [11, 11], late: [9, 11] }
+    again:
+      file: the one to ship
+      source: |
+        # Thread-safe, first in first out, and get() sleeps while the queue is empty.
+        events: queue.SimpleQueue[str] = queue.SimpleQueue()
+
+        def put(event: str) -> None:
+            events.put(event)
+
+        def ship() -> None:
+            while True:
+                send(events.get())
+    cost:
+      before: { text: "2 threads add at once · 1 event is lost", value: 0.92 }
+      after: { text: "both events are in · one short lock", value: 0.08 }
+    lens:
+      need: 1
+      needLabel: Never by hand
+      note: 'Use `queue.SimpleQueue`, or `queue.Queue(maxsize=...)` when it must have a limit. There is no compare-and-swap for ordinary attributes, so the two writes need a lock. That the threads take turns on the GIL is no protection you should build on, because nothing promises that a switch cannot happen between the two lines.'
+      seenIn: '`queue.SimpleQueue` is written in C. `collections.deque` has thread-safe `append` and `popleft`, and no way to wait for an item.'
+
+  typescript:
+    before:
+      file: events.ts
+      source: |
+        // events.ts: numbers of audit events, from worker_threads to the shipper
+        const HEAD = 0, TAIL = 1, NODES = 2;
+
+        export class Events {
+          /** Views of shared memory, all zero. next[i] is the node behind node i, 0 for none. */
+          constructor(private at: Int32Array, private next: Int32Array, private event: Int32Array) {}
+
+          put(id: number): void {
+            const node = Atomics.add(this.at, NODES, 1) + 1; // each node is used once
+            this.event[node] = id;
+            for (;;) {
+              const last = Atomics.load(this.at, TAIL);
+              if (Atomics.compareExchange(this.next, last, 0, node) === 0) { // 1. link
+                Atomics.store(this.at, TAIL, node); // 2. move the tail
+                return;
+              }
+              // somebody has linked a node: wait until the tail moves
+            }
+          }
+
+          take(): number | undefined {
+            for (;;) {
+              const used = Atomics.load(this.at, HEAD);
+              const node = Atomics.load(this.next, used);
+              if (node === 0) return undefined;
+              if (Atomics.compareExchange(this.at, HEAD, used, node) === used) return this.event[node];
+            }
+          }
+        }
+      roles: { a: [8, 16], b: [8, 19], queue: [2, 6] }
+      change:
+        - { line: 14, replace: "        Atomics.store(this.at, TAIL, node); // 2. if A stops before this line ..." }
+        - { line: 17, replace: "      // ... every other put goes round here until A runs again" }
+    after:
+      file: events.ts
+      source: |
+        /** Adds an event. A stopped worker cannot hold it up. */
+        put(id: number): void {
+          const node = Atomics.add(this.at, NODES, 1) + 1; // each node is used once
+          this.event[node] = id;
+          for (;;) {
+            const last = Atomics.load(this.at, TAIL);
+            const next = Atomics.compareExchange(this.next, last, 0, node); // 1. link
+            if (next === 0) {
+              Atomics.compareExchange(this.at, TAIL, last, node); // 2. fails if somebody has helped
+              return;
+            }
+            // half done: move the tail for the other one, then try again
+            Atomics.compareExchange(this.at, TAIL, last, next);
+          }
+        }
+      roles: { a: [7, 11], b: [6, 13], queue: [3, 4], last: [7, 7], tail: [12, 13], link: [7, 8], find: [6, 7], help: [12, 13], late: [9, 10] }
+    again:
+      file: the one to ship
+      source: |
+        // Let the runtime keep the queue: every message is one event, copied to the main thread.
+        import { parentPort, type Worker } from "node:worker_threads";
+
+        /** Worker. */
+        export const put = (event: string): void => parentPort?.postMessage(event);
+
+        /** Main thread: the shipper. */
+        export function shipFrom(workers: Worker[], send: (event: string) => void): void {
+          for (const worker of workers) worker.on("message", send);
+        }
+    cost:
+      before: { text: "1 worker stopped · every other add loops", value: 0.92 }
+      after: { text: "1 worker stopped · 1 extra step for the next", value: 0.06 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'Use messages. In one thread an array or a small linked list is a queue already, and between workers `postMessage` is one. A queue in a `SharedArrayBuffer` can hold numbers only. The version here never uses a node twice, so it must be as large as the number of events. Reusing the nodes brings in the problem of the last section.'
+      seenIn: '`MessageChannel` and `worker.postMessage`. `receiveMessageOnPort` takes the oldest waiting message without the event loop.'
+
+  rust:
+    before:
+      file: events.rs
+      source: |
+        // events.rs: audit events on their way to the shipper. take() is left out here.
+        use crossbeam_epoch::{self as epoch, Atomic, Owned, Shared};
+
+        struct Node {
+            event: Option<Event>, // None in the first node
+            next: Atomic<Node>,
+        }
+
+        pub struct Events {
+            head: Atomic<Node>, // always a used node
+            tail: Atomic<Node>,
+        }
+
+        impl Events {
+            pub fn put(&self, event: Event) {
+                let guard = &epoch::pin(); // while we have it, no node we can see is freed
+                let node = Owned::new(Node { event: Some(event), next: Atomic::null() }).into_shared(guard);
+                loop {
+                    let last = self.tail.load(Acquire, guard);
+                    // SAFETY: the tail is never null, and the guard keeps its node alive.
+                    let link = &unsafe { last.deref() }.next;
+                    if link.compare_exchange(Shared::null(), node, AcqRel, Acquire, guard).is_ok() {
+                        self.tail.store(node, Release); // the link was the 1st write, this is the 2nd
+                        return;
+                    }
+                    // somebody has linked a node: wait until the tail moves
+                }
+            }
+        }
+      roles: { a: [15, 25], b: [15, 28], queue: [4, 12] }
+      change:
+        - { line: 23, replace: "                self.tail.store(node, Release); // if A stops before this line ..." }
+        - { line: 26, replace: "            // ... every other put goes round here until A runs again" }
+    after:
+      file: events.rs
+      source: |
+        /// Adds an event. A stopped thread cannot hold it up.
+        pub fn put(&self, event: Event) {
+            let guard = &epoch::pin(); // while we have it, no node we can see is freed
+            let node = Owned::new(Node { event: Some(event), next: Atomic::null() }).into_shared(guard);
+            loop {
+                let last = self.tail.load(Acquire, guard);
+                // SAFETY: the tail is never null, and the guard keeps its node alive.
+                let link = &unsafe { last.deref() }.next;
+                let next = link.load(Acquire, guard);
+                if !next.is_null() { // half done: move the tail for the other one
+                    let _ = self.tail.compare_exchange(last, next, AcqRel, Acquire, guard);
+                    continue;
+                }
+                if link.compare_exchange(Shared::null(), node, AcqRel, Acquire, guard).is_ok() {
+                    // This fails if somebody has helped.
+                    let _ = self.tail.compare_exchange(last, node, AcqRel, Acquire, guard);
+                    return;
+                }
+            }
+        }
+      roles: { a: [14, 18], b: [6, 13], queue: [3, 4], last: [14, 14], tail: [10, 13], link: [14, 14], find: [6, 10], help: [10, 13], late: [15, 17] }
+    again:
+      file: the one to ship
+      source: |
+        // A tested queue that many threads can push to and pop from.
+        use crossbeam_queue::SegQueue;
+
+        static EVENTS: SegQueue<Event> = SegQueue::new();
+
+        pub fn put(event: Event) {
+            EVENTS.push(event); // no limit: use ArrayQueue::new(n) if it must have one
+        }
+
+        pub fn ship_waiting() {
+            while let Some(event) = EVENTS.pop() {
+                send(event);
+            }
+        }
+    cost:
+      before: { text: "1 thread stopped · every other add loops", value: 0.92 }
+      after: { text: "1 thread stopped · 1 extra step for the next", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'Use a channel if the shipper should sleep while nothing is there: `std::sync::mpsc` for one receiver. `crossbeam_queue` has `SegQueue` without a limit and `ArrayQueue` with one. Writing your own needs `unsafe` and a plan for freeing nodes. The code here leaves that to `crossbeam-epoch`.'
+      seenIn: '`crossbeam-epoch` contains a queue of exactly this kind for its own use. Its source names the paper by Michael and Scott.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text:
+      go: A links its event behind the last node. From this moment the event is in the queue, and the tail still points to the node before it.
+      python: A takes the lock and links its event behind the last node. The tail still points to the node before it.
+      typescript: A links its event behind the last node. From this moment the event is in the queue, and the tail still points to the node before it.
+      rust: A links its event behind the last node. From this moment the event is in the queue, and the tail still points to the node before it.
+    nodes: [a, last]
+    edges: [a>last]
+    role: link
+  - text:
+      go: A loses its core. B wants to add an event. It reads the tail and finds that there is already a node behind it.
+      python: A is stopped. B wants to add an event and finds the lock taken. It sleeps, so it never sees the queue half done.
+      typescript: A loses its core. B wants to add an event. Its swap fails and tells it which node is already behind the tail.
+      rust: A loses its core. B wants to add an event. It reads the tail and finds that there is already a node behind it.
+    nodes: [b, tail]
+    edges: [b>tail]
+    role: find
+  - text:
+      go: That is all B needs to know. It moves the tail to A's node with one swap. The queue is whole again, and A did not have to run.
+      python: A runs again and moves the tail. B had to wait for that. A lock cannot avoid it.
+      typescript: That is all B needs to know. It moves the tail to A's node with one swap. The queue is whole again, and A did not have to run.
+      rust: That is all B needs to know. It moves the tail to A's node with one swap. The queue is whole again, and A did not have to run.
+    nodes: [tail, queue]
+    edges: [tail>queue]
+    role: help
+  - text:
+      go: Now B does its own work. It links its event behind A's and moves the tail once more.
+      python: Now B gets the lock and finds the tail at the last node. It links its event behind A's.
+      typescript: Now B does its own work. It links its event behind A's and moves the tail once more.
+      rust: Now B does its own work. It links its event behind A's and moves the tail once more.
+    nodes: [b, last, tail]
+    edges: [b>tail, last>queue]
+    role: link
+  - text:
+      go: A wakes up and tries to move the tail. The tail is no longer where A saw it, so the swap fails. A ignores that, because its work is done.
+      python: Both events are in the queue. The shipper finds them in the order in which they were linked.
+      typescript: A wakes up and tries to move the tail. The tail is no longer where A saw it, so the swap fails. A ignores that, because its work is done.
+      rust: A wakes up and tries to move the tail. The tail is no longer where A saw it, so the swap fails. A ignores that, because its work is done.
+    nodes: [a, last, tail]
+    edges: [last>queue, tail>queue]
+    role: late
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: A thread wants to add to a lock-free queue and finds that the tail is one node behind. What does it do?
+    options:
+      - text: It moves the tail for the other thread, and then adds its own item.
+        correct: true
+        why: Right. Everything needed to finish the other add is visible, so nobody has to wait for the thread that started it.
+      - text: It waits until the other thread has moved the tail.
+        why: Then one stopped thread stops everybody. That is a lock in disguise, although no variable is called lock.
+      - text: It links its item behind the old tail.
+        why: That place is taken. Its swap fails, because the next pointer there is no longer empty.
+  engineer:
+    question: Why does a thread use compare-and-swap for its second write, and not a plain store?
+    options:
+      - text: Others may have moved the tail further by now, and a late store would move it back.
+        correct: true
+        why: Right. With helping, the tail can move while a thread is stopped. The swap goes through only if the tail is still where the thread saw it.
+      - text: A plain store is not atomic for a pointer.
+        why: An atomic store exists and is one step. The problem is that it does not look at what it replaces.
+      - text: So that the thread can start again when the swap fails.
+        why: It does not start again. The item is in the queue since the first write, and a failure means that somebody else moved the tail.
+  deep:
+    question: "Removed nodes are wiped and go straight back to a pool. A thread read the tail node, stopped, and that node has since left the queue. What happens when the thread links its item?"
+    options:
+      - text: "The swap can succeed, since the wiped node has no next again. The item hangs on a node outside the queue and is lost."
+        correct: true
+        why: Right. The next pointer went from empty to a node and back to empty. That is the ABA problem, and safe reclamation or a version beside the pointer prevents it.
+      - text: The swap fails, because the node is no longer the tail.
+        why: The swap looks at the next pointer only. It cannot see where the tail points.
+      - text: Nothing bad. The next thread moves the tail to the right place.
+        why: Nobody visits a node that has left the queue, so nobody finds the item.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: First node
+      example: { go: "head, a used node", python: self._head, typescript: "at[HEAD]", rust: "head, a used node" }
+      job: Is always there, even in an empty queue, so that adding never has to touch the head.
+    - role: Link
+      example: { go: "last.next.CompareAndSwap(nil, n)", python: "self._tail.next = node", typescript: "compareExchange(next, last, 0, node)", rust: "link.compare_exchange(null, node)" }
+      job: The write that puts the item into the queue. Exactly one thread can win it for each node.
+    - role: Tail
+      example: { go: "q.tail", python: self._tail, typescript: "at[TAIL]", rust: "self.tail" }
+      job: A hint to where the end is. It may be one node behind.
+    - role: Helper
+      example: { go: "q.tail.CompareAndSwap(last, next)", python: "none, the lock keeps others out", typescript: "compareExchange(at, TAIL, last, next)", rust: "self.tail.compare_exchange(last, next)" }
+      job: Any thread that finds the tail behind and moves it.
+  useWhen:
+    - You need a queue between threads and take one from a library. That is nearly always the answer.
+    - A stopped thread must not hold up the others, and you can show that a short lock is not good enough.
+    - You review or debug such code. Look for the two writes and for who finishes them.
+  avoidWhen:
+    - The consumer should sleep while the queue is empty. A bare lock-free queue has no way to wait, and a channel has.
+    - The queue has to have a limit. A linked queue grows as long as the memory lasts.
+    - You would write it yourself for speed. All threads still meet at the head and at the tail.
+  tradeoffs:
+    - Each add takes two atomic writes and a new node. A ring buffer with a fixed size needs no allocation.
+    - Without a garbage collector, freeing the nodes is the hardest part of the whole structure.
+    - The number of items is not known at any moment. Counting means walking the list while it changes.
+  lookalikes:
+    - name: Lock-free stack
+      how: Has one pointer that everybody swaps, so an operation is one write and nobody can find it half done. The price is that all threads meet at that pointer.
+    - name: Queue with two locks
+      how: One lock for the head and one for the tail. Adding and taking run side by side, and a stopped thread still blocks its own side.
+    - name: Ring buffer
+      how: A fixed array with two positions. No nodes and no freeing, and it can be full.
+---
+
+## [concept] Whoever finds it finishes it
+
+**Adding to a linked queue takes two writes: link the new node behind the last one, then move the tail to it. A thread can stop between them, so any other thread can find the queue half done. In a lock-free queue, whoever finds it does the missing write and goes on.**
+
+This is called <Term id="helping-threads">helping</Term>. It works because the first write already decides everything. Once a node is linked, there is only one correct place for the tail, and everybody can see it.
+
+In practice you will use a ready-made queue. This lesson shows what such a queue does for you, and what to look for when you choose one.
+
+<Depth level={2}>
+The structure is the <Term id="michael-scott-queue">Michael-Scott queue</Term>, published in 1996. It is a linked list with two pointers, the head and the tail. The head points to a <Term id="dummy-node">dummy node</Term>, one that has already been used. The first real item is behind it.
+
+The dummy keeps the two ends apart. An empty queue still has a node, so a thread that adds always has something to link to, and it never has to change the head.
+</Depth>
+
+<Depth level={3}>
+When does each operation take effect, seen from outside? An add happens at the swap that links the node, not when the tail moves. A take happens at the swap that moves the head. Each has one such instant, which makes the queue <Term id="linearizability">linearizable</Term>.
+
+The rule "the tail may be one node behind, and never more" follows from the code. A thread links only to a node with nothing behind it. So a second node cannot be linked at the old tail, and to find the real last node, a thread must move the tail first.
+</Depth>
+
+## [problem] Audit events from every request
+
+Requests write audit events. They must not wait for the network, so each event goes into a queue in memory, and a shipper sends them on.
+
+<Lang only="python">The queue is a linked list, written by hand. An add is two assignments, and because the interpreter runs one thread at a time, somebody decided that it needs no lock.</Lang>
+<Lang only="go">Somebody replaced the mutex with compare-and-swap. The swap lets only one thread link a node, and the winner moves the tail. The losers go round until they see the new tail.</Lang>
+<Lang only="typescript">Workers share the queue in memory. The swap lets only one worker link a node, and the winner moves the tail. The losers go round until they see the new tail.</Lang>
+<Lang only="rust">Somebody replaced the mutex with compare-and-swap. The swap lets only one thread link a node, and the winner moves the tail. The losers go round until they see the new tail.</Lang>
+
+<Depth level={2}>
+<Lang only="go">The queue is correct. No event is lost or doubled, in any order of the threads. The question is only how long an add can take.</Lang>
+<Lang only="python">With one thread the queue is correct, and with several it will pass most tests. The two lines are next to each other, so a switch between them is rare.</Lang>
+<Lang only="typescript">The queue is correct. No event is lost or doubled, in any order of the workers. The question is only how long an add can take.</Lang>
+<Lang only="rust">The queue is correct. No event is lost or doubled, in any order of the threads. The question is only how long an add can take.</Lang>
+</Depth>
+
+<Depth level={3}>
+Why two writes at all? A stack needs one, since its top pointer is the only shared entrance. A queue has two ends, and the far end is known in two places: in the last node, whose next pointer is empty, and in the tail pointer. Common processors swap one word at a time, or two that lie side by side. These two do not.
+</Depth>
+
+## [pain] No lock, and everybody waits
+
+<Lang only="python">**What happened:** the service got more threads, and the count of shipped events is a little lower than the count of requests. No error, no exception.</Lang>
+<Lang only="go">**What happened:** the servers run more threads now. Every so often, all requests that write an audit event hang for some milliseconds, and the CPU is fully busy.</Lang>
+<Lang only="typescript">**What happened:** the servers run more workers now. Every so often, all requests that write an audit event hang for some milliseconds, and the CPU is fully busy.</Lang>
+<Lang only="rust">**What happened:** the servers run more threads now. Every so often, all requests that write an audit event hang for some milliseconds, and the CPU is fully busy.</Lang>
+
+<Lang only="python">The marked lines show the gap. A links its event and is stopped before it moves the tail. B still finds the old tail, links its own event at the same place, and A's event is no longer reachable.</Lang>
+<Lang only="go">The marked lines show the gap. A links its node and loses its core before it moves the tail. The next pointer of the old tail is taken, so every other swap fails. All of them loop until A runs again.</Lang>
+<Lang only="typescript">The marked lines show the gap. A links its node and loses its core before it moves the tail. The next pointer of the old tail is taken, so every other swap fails. All of them loop until A runs again.</Lang>
+<Lang only="rust">The marked lines show the gap. A links its node and loses its core before it moves the tail. The next pointer of the old tail is taken, so every other swap fails. All of them loop until A runs again.</Lang>
+
+<Depth level={2}>
+<Lang only="python">In the other languages the same gap has another effect. There a compare-and-swap protects the link, so nothing is lost, and the other threads wait for A. Either way the cause is the same: two writes that belong together, and somebody who comes in between.</Lang>
+<Lang only="go">So this queue has no lock and still behaves as if it had one. The state "linked, tail not moved" is held by A, and nobody else can end it. In the words of [the lesson on progress](/concurrency/progress-conditions/), it is blocking.</Lang>
+<Lang only="typescript">So this queue has no lock and still behaves as if it had one. The state "linked, tail not moved" is held by A, and nobody else can end it. In the words of [the lesson on progress](/concurrency/progress-conditions/), it is blocking.</Lang>
+<Lang only="rust">So this queue has no lock and still behaves as if it had one. The state "linked, tail not moved" is held by A, and nobody else can end it. In the words of [the lesson on progress](/concurrency/progress-conditions/), it is blocking.</Lang>
+</Depth>
+
+<Depth level={3}>
+It is worse than a mutex in one way. Threads that wait for a mutex go to sleep and leave their cores. These loop, and one of their cores may be the one that A needs. That is a [spin lock](/concurrency/spin-locks/) without the name.
+</Depth>
+
+## [morph] The second write belongs to everybody
+
+<Lang only="python">Drag the slider. Python has no compare-and-swap for attributes, so the repair is a lock around both writes. Nobody can come in between, and nobody sees the queue half done.</Lang>
+<Lang only="go">Drag the slider. The add splits into two writes, and only the first belongs to the thread that adds. The second one, moving the tail, can be done by anyone who notices that it is missing.</Lang>
+<Lang only="typescript">Drag the slider. The add splits into two writes, and only the first belongs to the thread that adds. The second one, moving the tail, can be done by anyone who notices that it is missing.</Lang>
+<Lang only="rust">Drag the slider. The add splits into two writes, and only the first belongs to the thread that adds. The second one, moving the tail, can be done by anyone who notices that it is missing.</Lang>
+
+<Lang only="python">The code gets two more lines. The other languages on this page can do without the lock, and the playground shows how.</Lang>
+<Lang only="go">In the code, the loop that waited becomes a swap. The thread that was helped finds the tail moved, and its own swap fails without harm.</Lang>
+<Lang only="typescript">In the code, the loop that waited becomes a swap. The worker that was helped finds the tail moved, and its own swap fails without harm.</Lang>
+<Lang only="rust">In the code, the loop that waited becomes a swap. The thread that was helped finds the tail moved, and its own swap fails without harm.</Lang>
+
+<Depth level={2}>
+Helping is not politeness. B cannot do its own work before the tail is right, so it does the other's step first. That is what makes the queue <Term id="lock-free">lock-free</Term>. A thread goes round again only after a link or a move of the tail that somebody completed.
+
+For this to work, the first write must leave behind all that is needed for the second. Keep this in mind for other designs, also outside memory. If a job writes down what it is about to do, another worker can finish it.
+</Depth>
+
+<Depth level={3}>
+Both writes to the tail are swaps from the value the thread saw. A plain store would be wrong now. A could sleep for a second and then set the tail back by a thousand nodes.
+
+A stopped thread can also hold up the end of the queue in memory. As long as a sleeper remembers an old node, a garbage collector keeps it, and with it every node behind it. Epochs have the same effect, and there it covers everything that was retired since.
+
+The take in the original algorithm also looks at the tail, and helps if the head is about to pass it. With a garbage collector that is not needed for correctness. Without one it is, since the tail would point to a node that has been freed. The playground shows the original rule.
+</Depth>
+
+## [walk] Follow an add that was left half done
+
+A stops after its first write, and B comes along. Step through who does what.
+
+<Depth level={3}>
+<Lang only="go">`last` may be out of date when B links to it. That does no harm, because a node that is no longer last has something behind it, so the swap from nil fails. This holds only as long as a next pointer never goes back to nil.</Lang>
+<Lang only="python">`take` needs no lock here, because only the shipper calls it, and the producers never touch the head. The event is reachable once it is linked, and complete by then. With several consumers, `take` needs a lock too.</Lang>
+<Lang only="typescript">The event's number is written before the node is linked. The link is an `Atomics` operation, and so is the read of it in `take`, so the taker sees the number.</Lang>
+<Lang only="rust">The link releases, so a thread that reads it with acquire sees the event inside the node. The guard matters just as much. Without it, `last` could be freed between the load and the `deref`.</Lang>
+</Depth>
+
+## [again] The next stopped thread
+
+A stops between its writes again. The next thread needs one step more than usual, and nobody else notices. The added code is what you should ship.
+
+<Lang only="go">A buffered channel has a limit, can wake a sleeping shipper, and works with `select`. It uses a lock inside, and for nearly all programs that is fine.</Lang><Lang only="python">`queue.SimpleQueue` is thread-safe and can put the shipper to sleep.</Lang><Lang only="typescript">The runtime has a queue between threads already. Each message is copied, and the order from one worker is kept.</Lang><Lang only="rust">`SegQueue` comes from a tested crate. If the shipper should sleep while nothing is there, use a channel.</Lang>
+
+<Depth level={2}>
+Which queue to take, checked against the current documentation:
+
+| Language | First choice | When you need something else |
+|---|---|---|
+| Go | A buffered channel | `MPMCQueue` from `xsync`, bounded, never sleeps |
+| Python | `queue.SimpleQueue` | `queue.Queue(maxsize=n)` for a limit |
+| Node.js | `postMessage` between threads | An array inside one thread |
+| Rust | `std::sync::mpsc`, one receiver | `ArrayQueue` with a limit, `SegQueue` without |
+| Java | A `BlockingQueue` | `ConcurrentLinkedQueue`, based on Michael and Scott's algorithm |
+
+Then think about the limit. An unbounded queue in front of a slow shipper fills the memory. [Producer-consumer](/concurrency/producer-consumer-backpressure/) is about that.
+</Depth>
+
+<Depth level={3}>
+"Has no lock" and "is lock-free" are different promises, and good libraries often keep only the first. In crossbeam's `SegQueue`, a thread first claims a slot and then writes the item into it. A thread that pops from that slot in between waits for the write. The documentation of xsync's `MPMCQueue` says the same about itself, that producers and consumers can block each other. Both chose a design in which threads collide less, which matters more in most programs.
+
+Read the documentation before you build on the stronger promise.
+</Depth>
+
+## [play] Leave an add half done
+
+You schedule two request threads and the shipper. Predict what B should do when it finds A's add half done, then try both ways.
+
+After that, let the queue reuse its nodes and lose an event without any error.
+
+## [lens] Who frees the node
+
+With a garbage collector, a queue like this is about 30 lines. Without one, most of the work is in the question of when a removed node may be freed or used again.
+
+<Depth level={2}>
+Suppose removed nodes go straight back to a pool. A reads the tail node and stops. Meanwhile others add and take, and that node leaves the queue and is wiped. Its next pointer was empty, then set, and is now empty again. A's swap expects empty, finds empty, and succeeds. The event now hangs on a node that nobody visits.
+
+This is the <Term id="aba-problem">ABA problem</Term>, here on the next pointer. The cures are the ones from [the lock-free stack](/concurrency/lock-free-stack-and-aba/): a version beside every pointer, as in the original paper, or <Term id="safe-memory-reclamation">safe reclamation</Term>, which keeps the node out of use while somebody may still hold it.
+</Depth>
+
+<Depth level={3}>
+<Lang only="go">You bring the problem back yourself if you put the nodes into a `sync.Pool`. It saves an allocation for each event and removes the protection of the garbage collector, since a node in the pool can be handed out while a sleeping goroutine still holds it.</Lang>
+<Lang only="python">Reference counting protects Python objects in the same way. A node that a thread still holds is not freed and cannot become another node.</Lang>
+<Lang only="typescript">Nodes in a `SharedArrayBuffer` are numbers, and no garbage collector looks after numbers. To reuse them, keep a version in the upper bits of each link.</Lang>
+<Lang only="rust">In `take`, the thread that moves the head passes the old node to `guard.defer_destroy`. It is freed once no thread that was pinned at that time is still pinned.</Lang>
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-lock-free-queue" />
+
+### Reading a lock-free structure
+
+1. List the shared writes of each operation, in order.
+2. After each write, imagine that the thread stops for ever. Can the others see what is missing, and do it?
+3. Find the one write that decides. Everything after it must be something that others can do or do without.
+4. Ask when a removed node may be used again, and who makes sure of that.
