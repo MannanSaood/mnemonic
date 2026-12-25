@@ -131,7 +131,7 @@ const CSS = `
 .msi-sql { display: block; font-size: .72rem; padding: 6px 8px; border: 1px solid var(--line); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; }
 .msi-sql.bad { border-color: var(--pain); background: var(--pain-bg); }
 .msi-rows { width: 100%; border-collapse: collapse; font-family: var(--f-code); font-size: .68rem; margin: 0; }
-.msi-rows th, .msi-rows td { text-align: left; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.msi-rows th, .msi-rows td { overflow-wrap: anywhere; text-align: left; padding: 3px 4px; border-bottom: 1px solid var(--line); }
 .msi-rows th { color: var(--ink-2); font-weight: 400; }
 .msi-rows tr.bad td { background: var(--pain-bg); }
 .msi-toggle { font-family: var(--f-code); min-width: 5em; }
