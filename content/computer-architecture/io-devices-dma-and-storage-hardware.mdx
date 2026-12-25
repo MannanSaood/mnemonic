@@ -1,0 +1,575 @@
+---
+title: "I/O devices, DMA and storage hardware"
+track: computer-architecture
+group: The CPU and the system
+order: 22
+summary: "A storage device reads and writes your memory by itself, while your program runs. Giving it many requests at once is what makes it fast. Each buffer belongs to the device from the request until the completion, and completions come in any order."
+intent: "Keep several requests under way without mixing up their data, and know how many are useful for a given device."
+changeRequest: "Loading takes too long after a restart. Keep 32 reads under way in place of one."
+languages: [go, python, typescript, rust]
+glossary: [dma-transfer, device-doorbell, completion-queue-entry, iommu-unit, memory-mapped-register, disk-queue-depth, littles-law]
+
+prerequisites: [computer-architecture/exceptions-and-interrupts, computer-architecture/memory-hierarchy-and-locality]
+skills: [architecture, os]
+depths: [overview, engineer, deep]
+
+playground:
+  model: computer-architecture-io-devices-dma-and-storage-hardware
+  scenarios:
+    - try: "Read the 64 blocks one at a time on the SSD."
+      notice: "All blocks are right and it takes about 5 ms. Seven of the eight channels in the SSD stand idle."
+    - try: "Answer the prediction, then keep 32 under way with one buffer."
+      notice: "It is about eight times faster, and most blocks are wrong. Reads finish in another order than they were sent, and all write to the same place."
+    - try: "Keep 32 and give each read its own buffer."
+      notice: "The same speed, and every block is right. Each completion says which request it belongs to."
+    - try: "Go from 8 to 16 and 32, and then try the hard disk."
+      notice: "The SSD gets hardly faster, since all of its channels are busy at 8. The hard disk has one arm and gains nothing in this model."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 110, w: 122, h: 52, title: "blocks", sub: "to load" }
+      after:  { x: 8, y: 16, w: 122, h: 52, title: "blocks", sub: "to load" }
+    - id: context
+      kind: context
+      before: { x: 190, y: 14, w: 360, h: 246, title: "Load", sub: "one buffer" }
+      after:  { x: 214, y: 16, w: 130, h: 52, title: "Load", sub: "32 under way" }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 424, y: 16, w: 128, h: 52, title: "" }
+      after:  { x: 424, y: 16, w: 128, h: 52, title: "slots", sub: "block and buffer" }
+    - id: send
+      kind: concrete
+      before: { x: 210, y: 64, w: 320, h: 34, title: "send: read into buf" }
+      after:  { x: 214, y: 204, w: 130, h: 52, title: "send", sub: "buffer to device" }
+    - id: done
+      kind: concrete
+      before: { x: 210, y: 108, w: 320, h: 34, title: "done: the oldest one, surely" }
+      after:  { x: 424, y: 204, w: 128, h: 52, title: "done", sub: "which slot?" }
+    - id: mixed
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 196, w: 320, h: 34, title: "buf: block 9 or block 12?" }
+      after:  { x: 8, y: 204, w: 122, h: 52, title: "block", sub: "with its data" }
+  edges:
+    - { from: client, to: context, label: "next" }
+    - { from: context, to: strategy, label: "free slot" }
+    - { from: strategy, to: send }
+    - { from: strategy, to: done }
+    - { from: done, to: mixed }
+
+code:
+  go:
+    before:
+      file: load.go
+      source: |
+        // load.go: reads the blocks of the search index from the drive
+        const depth = 1 // reads under way
+
+        func Load(d Drive, blocks []int64, use func(int64, []byte)) {
+            buf := make([]byte, 4096)
+            for i := range len(blocks) + depth - 1 {
+                if i < len(blocks) {
+                    d.Submit(Read{Block: blocks[i], Into: buf})
+                }
+                if i+1 >= depth {
+                    d.Wait()
+                    use(blocks[i+1-depth], buf)
+                }
+            }
+        }
+      roles: { send: [7, 9], done: [10, 13], context: [4, 15], client: [4, 15], mixed: [4, 15] }
+      change:
+        - { line: 2, replace: "const depth = 32 // 32 reads write into the same buffer, in any order" }
+    after:
+      file: load.go
+      source: |
+        // load.go: each read has a slot with its own buffer
+        const depth = 32 // reads under way
+
+        type slot struct {
+            block int64
+            buf   []byte // the device's from Submit until Wait returns this slot
+        }
+
+        func Load(d Drive, blocks []int64, use func(int64, []byte)) {
+            slots := make([]slot, depth)
+            var free []int
+            for tag := range slots {
+                slots[tag].buf = make([]byte, 4096)
+                free = append(free, tag)
+            }
+            for len(blocks) > 0 || len(free) < depth {
+                for len(blocks) > 0 && len(free) > 0 {
+                    tag := free[len(free)-1]
+                    free = free[:len(free)-1]
+                    slots[tag].block = blocks[0]
+                    d.Submit(Read{Tag: tag, Block: blocks[0], Into: slots[tag].buf})
+                    blocks = blocks[1:]
+                }
+                tag := d.Wait().Tag // the device says which one is ready
+                use(slots[tag].block, slots[tag].buf)
+                free = append(free, tag) // the buffer is ours again
+            }
+        }
+      roles: { strategy: [4, 7], slots: [4, 7], send: [17, 23], fill: [17, 23], mixed: [25, 25], done: [24, 26], ready: [24, 26], context: [9, 28], client: [9, 28] }
+    again:
+      file: store.go
+      source: |
+        // store.go: writing follows the same rule
+        func (s *Store) Put(d Drive, block int64, data []byte) {
+            if len(s.free) == 0 {
+                s.free = append(s.free, d.Wait().Tag)
+            }
+            tag := s.free[len(s.free)-1]
+            s.free = s.free[:len(s.free)-1]
+            copy(s.slots[tag].buf, data) // our copy, so the caller may change data
+            d.Submit(Write{Tag: tag, Block: block, From: s.slots[tag].buf})
+        }
+
+        // Close returns when the data would survive a power cut.
+        func (s *Store) Close(d Drive) error {
+            for len(s.free) < depth {
+                s.free = append(s.free, d.Wait().Tag)
+            }
+            return d.Flush() // written is not yet safe: the drive has a cache
+        }
+    cost:
+      before: { text: "fast, and the blocks are mixed up", value: 0.95 }
+      after: { text: "fast, and each block has its data", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "One goroutine for each read"
+      note: "Files in Go are read with blocking calls, and each blocked call holds a thread. So 32 goroutines that call `ReadAt` give you 32 reads under way, and each has its own buffer on its own stack or heap. Sockets work in another way. There one thread waits for all of them."
+      seenIn: "`errgroup.SetLimit(32)` with `f.ReadAt(buf, off)` is the usual form. `ReadAt` can be called by many goroutines at once."
+
+  python:
+    before:
+      file: load.py
+      source: |
+        # load.py: reads the blocks of the search index from the drive
+        DEPTH = 1  # reads under way
+
+        def load(d: Drive, blocks: list[int], use: Use) -> None:
+            buf = bytearray(4096)
+            for i in range(len(blocks) + DEPTH - 1):
+                if i < len(blocks):
+                    d.submit(Read(block=blocks[i], into=buf))
+                if i + 1 >= DEPTH:
+                    d.wait()
+                    use(blocks[i + 1 - DEPTH], buf)
+      roles: { send: [7, 8], done: [9, 11], context: [4, 11], client: [4, 11], mixed: [4, 11] }
+      change:
+        - { line: 2, replace: "DEPTH = 32  # 32 reads write into the same buffer, in any order" }
+    after:
+      file: load.py
+      source: |
+        # load.py: each read has a slot with its own buffer
+        DEPTH = 32  # reads under way
+
+        @dataclass
+        class Slot:
+            buf: bytearray  # the device's from submit until wait returns this slot
+            block: int = -1
+
+        def load(d: Drive, blocks: list[int], use: Use) -> None:
+            slots = [Slot(bytearray(4096)) for _ in range(DEPTH)]
+            free = list(range(DEPTH))
+            todo = deque(blocks)
+            while todo or len(free) < DEPTH:
+                while todo and free:
+                    tag = free.pop()
+                    slots[tag].block = todo.popleft()
+                    d.submit(Read(tag=tag, block=slots[tag].block, into=slots[tag].buf))
+                tag = d.wait().tag  # the device says which one is ready
+                use(slots[tag].block, slots[tag].buf)
+                free.append(tag)  # the buffer is ours again
+      roles: { strategy: [5, 7], slots: [5, 7], send: [14, 17], fill: [14, 17], mixed: [19, 19], done: [18, 20], ready: [18, 20], context: [9, 20], client: [9, 20] }
+    again:
+      file: store.py
+      source: |
+        # store.py: writing follows the same rule
+        class Store:
+            def put(self, d: Drive, block: int, data: bytes) -> None:
+                if not self.free:
+                    self.free.append(d.wait().tag)
+                tag = self.free.pop()
+                self.slots[tag].buf[:] = data  # our copy, so the caller may change data
+                d.submit(Write(tag=tag, block=block, source=self.slots[tag].buf))
+
+            def close(self, d: Drive) -> None:
+                """Returns when the data would survive a power cut."""
+                while len(self.free) < DEPTH:
+                    self.free.append(d.wait().tag)
+                d.flush()  # written is not yet safe: the drive has a cache
+    cost:
+      before: { text: "fast, and the blocks are mixed up", value: 0.95 }
+      after: { text: "fast, and each block has its data", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Threads that wait"
+      note: "`os.pread` gives up the interpreter lock while it waits, so a thread pool with 32 workers really has 32 reads under way. Each call returns a new `bytes` object, so there is nothing to mix up. `asyncio` has no reads for files and passes them to threads as well."
+      seenIn: "`ThreadPoolExecutor(32).map(lambda off: os.pread(fd, 4096, off), offsets)` keeps the results in order."
+
+  typescript:
+    before:
+      file: load.ts
+      source: |
+        // load.ts: reads the blocks of the search index from the drive
+        const DEPTH = 1; // reads under way
+
+        export function load(d: Drive, blocks: number[], use: Use): void {
+          const buf = new Uint8Array(4096);
+          for (let i = 0; i < blocks.length + DEPTH - 1; i++) {
+            if (i < blocks.length) {
+              d.submit({ block: blocks[i], into: buf });
+            }
+            if (i + 1 >= DEPTH) {
+              d.wait();
+              use(blocks[i + 1 - DEPTH], buf);
+            }
+          }
+        }
+      roles: { send: [7, 9], done: [10, 13], context: [4, 15], client: [4, 15], mixed: [4, 15] }
+      change:
+        - { line: 2, replace: "const DEPTH = 32; // 32 reads write into the same buffer, in any order" }
+    after:
+      file: load.ts
+      source: |
+        // load.ts: each read has a slot with its own buffer
+        const DEPTH = 32; // reads under way
+
+        interface Slot {
+          block: number;
+          buf: Uint8Array; // the device's from submit until wait returns this slot
+        }
+
+        export function load(d: Drive, blocks: number[], use: Use): void {
+          const slots: Slot[] = Array.from({ length: DEPTH }, () => ({ block: -1, buf: new Uint8Array(4096) }));
+          const free = [...slots.keys()];
+          let next = 0;
+          while (next < blocks.length || free.length < DEPTH) {
+            while (next < blocks.length && free.length > 0) {
+              const tag = free.pop()!;
+              slots[tag].block = blocks[next++];
+              d.submit({ tag, block: slots[tag].block, into: slots[tag].buf });
+            }
+            const { tag } = d.wait(); // the device says which one is ready
+            use(slots[tag].block, slots[tag].buf);
+            free.push(tag); // the buffer is ours again
+          }
+        }
+      roles: { strategy: [4, 7], slots: [4, 7], send: [14, 18], fill: [14, 18], mixed: [20, 20], done: [19, 21], ready: [19, 21], context: [9, 23], client: [9, 23] }
+    again:
+      file: store.ts
+      source: |
+        // store.ts: writing follows the same rule
+        export class Store {
+          put(d: Drive, block: number, data: Uint8Array): void {
+            if (this.free.length === 0) this.free.push(d.wait().tag);
+            const tag = this.free.pop()!;
+            this.slots[tag].buf.set(data); // our copy, so the caller may change data
+            d.submit({ tag, block, from: this.slots[tag].buf });
+          }
+
+          /** Returns when the data would survive a power cut. */
+          close(d: Drive): void {
+            while (this.free.length < DEPTH) this.free.push(d.wait().tag);
+            d.flush(); // written is not yet safe: the drive has a cache
+          }
+        }
+    cost:
+      before: { text: "fast, and the blocks are mixed up", value: 0.95 }
+      after: { text: "fast, and each block has its data", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "Four at a time"
+      note: "Node hands file work to a pool of four threads. If you start 32 reads with `Promise.all`, only four are under way, however fast the drive is. The pool is shared with DNS lookups and some of `crypto`. Give each `read` its own buffer and do not touch it until the promise resolves."
+      seenIn: "`UV_THREADPOOL_SIZE=32 node app.js` makes the pool larger. It has to be set before Node starts to use the pool."
+
+  rust:
+    before:
+      file: load.rs
+      source: |
+        // load.rs: reads the blocks of the search index from the drive
+        const DEPTH: usize = 1; // reads under way
+
+        pub fn load(d: &mut Drive, blocks: &[u64], mut each: impl FnMut(u64, &[u8])) {
+            let mut buf = vec![0u8; 4096];
+            for i in 0..blocks.len() + DEPTH - 1 {
+                if i < blocks.len() {
+                    d.submit(Read { block: blocks[i], into: buf.as_mut_ptr() });
+                }
+                if i + 1 >= DEPTH {
+                    d.wait();
+                    each(blocks[i + 1 - DEPTH], &buf);
+                }
+            }
+        }
+      roles: { send: [7, 9], done: [10, 13], context: [4, 15], client: [4, 15], mixed: [4, 15] }
+      change:
+        - { line: 2, replace: "const DEPTH: usize = 32; // 32 reads write into the same buffer, in any order" }
+    after:
+      file: load.rs
+      source: |
+        // load.rs: each read takes its buffer along, and the completion gives it back
+        const DEPTH: usize = 32; // reads under way
+
+        pub struct Read {
+            block: u64,
+            into: Vec<u8>, // moved to the device, so nobody else can touch it
+        }
+
+        pub fn load(d: &mut Drive, blocks: &[u64], mut each: impl FnMut(u64, &[u8])) {
+            let mut free = vec![vec![0u8; 4096]; DEPTH];
+            let mut todo = blocks.iter();
+            loop {
+                while let Some(buf) = free.pop() {
+                    let Some(&block) = todo.next() else {
+                        free.push(buf);
+                        break;
+                    };
+                    d.submit(Read { block, into: buf });
+                }
+                if free.len() == DEPTH {
+                    return; // nothing is under way
+                }
+                let done: Read = d.wait(); // the device says which one is ready
+                each(done.block, &done.into);
+                free.push(done.into); // the buffer is ours again
+            }
+        }
+      roles: { strategy: [4, 7], slots: [4, 7], send: [13, 19], fill: [13, 19], mixed: [24, 24], done: [23, 25], ready: [23, 25], context: [9, 27], client: [9, 27] }
+    again:
+      file: store.rs
+      source: |
+        // store.rs: writing follows the same rule
+        impl Store {
+            pub fn put(&mut self, d: &mut Drive, block: u64, data: &[u8]) {
+                let mut buf = match self.free.pop() {
+                    Some(buf) => buf,
+                    None => d.wait().from,
+                };
+                buf.copy_from_slice(data); // our copy, so the caller may change data
+                d.submit(Write { block, from: buf });
+            }
+
+            /// Returns when the data would survive a power cut.
+            pub fn close(mut self, d: &mut Drive) -> io::Result<()> {
+                while self.free.len() < DEPTH {
+                    self.free.push(d.wait().from);
+                }
+                d.flush() // written is not yet safe: the drive has a cache
+            }
+        }
+    cost:
+      before: { text: "fast, and the blocks are mixed up", value: 0.95 }
+      after: { text: "fast, and each block has its data", value: 0.1 }
+    lens:
+      need: 2
+      needLabel: "The buffer moves"
+      note: "Rust can write the rule into the types. A read takes the buffer by value, and only the completion returns it. In between the compiler refuses every use. Libraries for `io_uring` have this form, since there the kernel writes into your memory while your code goes on. `tokio::fs` uses blocking calls on a thread pool."
+      seenIn: "`tokio-uring` reads look like `let (res, buf) = file.read_at(buf, 0).await;`."
+
+walk:
+  - text: "Load fills all free slots. For each it stores the block number and sends a request with the slot's buffer. From now on the buffer belongs to the device."
+    nodes: [client, context, strategy, send]
+    edges: [client>context, context>strategy, strategy>send]
+    role: fill
+  - text: "The device copies the data into the buffers by DMA. It works on several requests at once, so the third may be ready before the first."
+    nodes: [send, strategy]
+    edges: [strategy>send]
+    role: slots
+  - text: "Wait returns a completion, and it names the slot. Load looks up which block that was, and hands out the right data."
+    nodes: [strategy, done, mixed]
+    edges: [strategy>done, done>mixed]
+    role: ready
+  - text: "The slot is free again. Load gives it the next block at once, so the device always has 32 requests to choose from."
+    nodes: [context, strategy, send]
+    edges: [context>strategy, strategy>send]
+    role: fill
+
+checks:
+  overview:
+    question: "Who moves the data of a read from the drive into your memory?"
+    options:
+      - text: "The CPU, byte by byte."
+        why: "Very old and very simple devices work like this. For a drive it would keep a core busy."
+      - text: "The drive itself, by direct memory access."
+        correct: true
+        why: "Right. The CPU sends a request with an address, does other work, and learns later that the data is there."
+      - text: "The operating system copies it when your program asks for the result."
+        why: "The system may copy it once more from its cache. The way from the drive to memory is done by the drive."
+  engineer:
+    question: "An SSD answers each read after about 100 microseconds. You read 10,000 blocks one after another and want to be faster. What helps most?"
+    options:
+      - text: "A faster CPU."
+        why: "The CPU waits nearly all the time. A faster one waits just as long."
+      - text: "Several reads under way, each with its own buffer."
+        correct: true
+        why: "Right. The SSD has many flash chips that can work at once. With one request at a time, all but one of them stand idle."
+      - text: "A larger buffer that all reads share."
+        why: "Shared by several reads under way, it holds whatever arrived last. Reading larger blocks at once is a good idea, if the blocks lie side by side."
+  deep:
+    question: "A device writes into memory by DMA. Which part makes sure that it can only reach the buffers it was given?"
+    options:
+      - text: "The page table of the program."
+        why: "The CPU uses it for the program's own accesses. A device does not go through it."
+      - text: "The IOMMU, which translates and checks the addresses that a device uses."
+        correct: true
+        why: "Right. The kernel puts the buffers into its tables. An access to any other address is refused."
+      - text: "The cache of the CPU."
+        why: "Caches have to notice DMA, so that no old copy is read. They do not check who may write."
+
+reference:
+  roles:
+    - role: "Request"
+      example: "read block 9 into slot 4"
+      job: "An entry in a queue in memory. It says what to do and where the data belongs."
+    - role: "Doorbell"
+      example: "a write to an address of the device"
+      job: "Tells the device that new requests are waiting."
+    - role: "Completion"
+      example: "slot 4 is done"
+      job: "An entry in a second queue, written by the device. An interrupt or a look at the queue finds it."
+    - role: "Owner"
+      example: "the device, then you"
+      job: "Only one side may use a buffer at a time."
+  useWhen:
+    - "You load or scan a lot of data and the CPU is mostly idle."
+    - "You use `io_uring`, or a library that hands buffers to the kernel."
+    - "You choose a pool size or a queue depth for a drive."
+  avoidWhen:
+    - "The data is in memory already. The page cache answers most reads without the drive."
+    - "Each read depends on the one before, as in a walk down a tree. Nothing can be sent ahead."
+  tradeoffs:
+    - "More requests under way use the device better. Past its limit they only wait, and each takes longer."
+    - "An interrupt for each completion lets the CPU do other things. Polling is quicker for a drive that answers in a few microseconds, and it keeps a core busy."
+    - "Reading one large piece is simpler than 32 small ones, if the data lies side by side."
+  lookalikes:
+    - name: "Memory-mapped file"
+      how: "The file looks like memory, and the kernel reads pages when you touch them. One thread has one read under way, apart from what the kernel reads ahead."
+    - name: "Pipelining in a network protocol"
+      how: "Also many requests under way. Often the answers come back in order there."
+    - name: "Thread pool"
+      how: "One way to have many reads under way. The size of the pool is the depth."
+---
+
+## [concept] Lend the buffer, get a message
+
+**A storage device works on its own. You give it a request with a buffer, it writes into your memory, and then it leaves a message. Until that message comes, the buffer is not yours.**
+
+The transfer is called <Term id="dma-transfer">DMA</Term>. While it runs, the CPU does something else, such as sending the next request. A device can work on many requests at once, and it finishes them in the order that suits it.
+
+<Depth level={2}>
+How many requests are under way is the <Term id="disk-queue-depth">queue depth</Term>. It decides how much of the device you use. With 100 microseconds for each read and one read at a time, you get 10,000 reads a second. With 8 at a time you get up to 80,000. This is <Term id="littles-law">Little's law</Term>, seen from the other side.
+</Depth>
+
+<Depth level={3}>
+Requests and completions are entries in two queues in ordinary memory. The CPU adds a request and then writes to a <Term id="device-doorbell">doorbell</Term>, a <Term id="memory-mapped-register">register of the device that looks like memory</Term>. The device fetches the request, moves the data and adds a completion. NVMe drives can have one pair of queues for each CPU core, so cores need no shared lock.
+</Depth>
+
+## [problem] Loading the index
+
+A search service reads its index from an SSD when it starts. It uses a direct interface to the drive, with `Submit` and `Wait`. It sends one read, waits, uses the block and sends the next.
+
+The code is short and right. One buffer is enough, since it is always free again before the next read.
+
+<Depth level={2}>
+The loop already has a number for the reads under way, and it is 1. It takes the completions to be in the order of the requests. With one at a time, this is always true.
+</Depth>
+
+<Depth level={3}>
+Usually the kernel sits between you and the drive. It has the page cache, and it reads ahead if you go through a file from start to end. The loop here shows what a database or an `io_uring` program does itself.
+</Depth>
+
+## [pain] 32 reads, one buffer
+
+**Change request:** loading takes too long after a restart. Keep 32 reads under way in place of one.
+
+The number changes from 1 to 32, and loading is several times faster. Then search returns strange results. All 32 reads write into the same buffer. When block 9 is used, the buffer holds block 12, or half of each.
+
+<Depth level={2}>
+On the developer's laptop the index was in the page cache. Answers came at once and in order, so the tests passed. The mistake needs a real drive with real delays.
+</Depth>
+
+<Depth level={3}>
+Two assumptions broke together. The buffer was reused while the device could still write to it. And the first completion was taken for the first request. An SSD has many flash chips, and a read that hits a busy chip waits while others pass it.
+</Depth>
+
+## [morph] A slot for each read
+
+Drag the slider. Each read gets a slot with its own buffer and the number of its block. The completion names the slot. A slot is used again only after its completion has come.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The number of slots is the queue depth, so the depth is limited without extra work. Memory use is known as well. 32 slots of 4 KB are 128 KB, however large the index is.
+</Depth>
+
+<Depth level={3}>
+Hardware helps with the rest. On most servers the caches notice what a device writes, so the CPU does not read an old copy. On some small systems the driver has to flush or drop cache lines itself. An <Term id="iommu-unit">IOMMU</Term> makes sure that a device reaches only the buffers it was given.
+
+<Lang only="go">`use` must be finished with the buffer when it returns. If it keeps the slice, it will see the next block in it later.</Lang>
+<Lang only="python">`use` gets the `bytearray` itself. If it wants to keep the data, it has to make a copy with `bytes(buf)`.</Lang>
+<Lang only="typescript">`use` gets the array of the slot. If it wants to keep the data, `buf.slice()` makes a copy, and `subarray` does not.</Lang>
+<Lang only="rust">No slot number is needed. The buffer travels with the request, and `each` can only borrow it, so it cannot keep it by accident.</Lang>
+</Depth>
+
+## [walk] Out of order, and right
+
+Three reads are under way, and the last one finishes first. Step through it with the numbered buttons.
+
+<Depth level={3}>
+How does the CPU learn about a completion? An interrupt stops what the core was doing, which costs a few microseconds. A drive can wait a moment and announce several at once. A program that must be very quick looks at the queue all the time and needs no interrupt. [I/O devices and drivers](/operating-systems/io-devices-and-drivers/) compares the two.
+</Depth>
+
+## [again] Writing
+
+The service also saves the index. A write lends the buffer as well, for reading this time. If the program changes it too early, the drive stores a mixture. So `Put` copies the data into a slot, and the slot is free again after the completion.
+
+<Depth level={2}>
+"Done" has a second meaning for writes. The drive may have the data in a cache of its own, which loses it in a power cut. `Flush` asks for the data to be really stored. In a program that uses files, this is `fsync`.
+</Depth>
+
+<Depth level={3}>
+Inside an SSD, a page cannot be overwritten. New data goes to a fresh page, and old blocks are cleaned up later, which causes extra writes. [Disks, SSDs and RAID](/operating-systems/disks-ssds-and-raid/) covers this. It is one reason why a drive slows down after minutes of heavy writing.
+</Depth>
+
+## [play] Find the useful depth
+
+Load 64 blocks from a model drive. Change the number of reads under way, the drive and the buffers. The times are invented and of a realistic size.
+
+## [lens] How deep is your queue?
+
+In most programs, the number of threads or tasks that read at the same time is the depth. The defaults differ a lot. Node has four threads for this, while Go starts a thread for each blocked read.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={3}>
+With `io_uring`, the two queues are shared between your program and the kernel, much like the queues between the kernel and the drive. The rule about buffers then applies to your code directly. With `read`, the call returns after the data is there, so there is nothing to get wrong.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="computer-architecture-io-devices-dma-and-storage-hardware" />
+
+### Two kinds of drives
+
+| | Hard disk | SSD |
+|---|---|---|
+| waits for | the arm and the rotation | a free flash chip |
+| one random read | several milliseconds | about a tenth of a millisecond |
+| more requests at once | helps a little, by a better order | helps a lot, up to its number of chips |
+| blocks side by side | far faster than random ones | faster, by a smaller factor |
+| overwriting | in place | on a fresh page, with cleaning later |
