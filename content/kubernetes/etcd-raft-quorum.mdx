@@ -1,0 +1,519 @@
+---
+title: "etcd, Raft and quorum"
+track: kubernetes
+group: Control plane
+order: 6
+summary: Every change to a cluster waits until a majority of etcd members has it on disk. So etcd is slow to write and precious. A controller that writes on every check can fill it, and then nothing in the cluster can change.
+intent: The cluster's memory carries only real changes, and you know what still works when etcd does not.
+changeRequest: The support team wants to see problems sooner. Check each certificate every 10 seconds and not every 5 minutes.
+languages: [go, python, typescript, rust]
+glossary: [etcd-backing-store, majority-quorum, fsync, etcd-space-quota, etcd-compaction, etcd-defragmentation, no-op-write, resource-version]
+
+prerequisites: [kubernetes/control-plane-components]
+skills: [kubernetes, distributed-systems]
+depths: [overview, engineer, deep]
+
+playground:
+  model: kubernetes-etcd-raft-quorum
+  scenarios:
+    - try: "Predict, then stop two of the three members."
+      notice: "The pods go on serving customers. Nothing in the cluster can change any more, not even to replace a pod that crashes."
+    - try: "Bring them back and give one member a slow disk. Then give a second one a slow disk."
+      notice: "One slow disk changes nothing, since the other two are a majority. With two, every write waits for a slow one."
+    - try: "Choose 5 members and give two of them slow disks."
+      notice: "Writes are fast again. Three quick members are enough for a majority of five."
+    - try: "Turn on Write on every check, and then turn compaction off."
+      notice: "With compaction the history stays small. Without it, etcd is full after about half an hour, and it refuses all writes."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 108, h: 52, title: Certificate, sub: 5000 of them }
+      after:  { x: 12, y: 109, w: 108, h: 52, title: Certificate, sub: 5000 of them }
+    - id: context
+      kind: context
+      before: { x: 178, y: 86, w: 156, h: 98, title: Controller, sub: writes each check }
+      after:  { x: 188, y: 109, w: 136, h: 52, title: Controller, sub: checks }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 188, y: 18, w: 136, h: 52, title: "" }
+      after:  { x: 188, y: 18, w: 136, h: 52, title: Compare, sub: did it change? }
+    - id: metric
+      kind: concrete
+      appears: after
+      before: { x: 188, y: 200, w: 136, h: 52, title: "" }
+      after:  { x: 188, y: 200, w: 136, h: 52, title: Metric, sub: time of last check }
+    - id: etcd
+      kind: concrete
+      before: { x: 416, y: 109, w: 132, h: 52, title: etcd, sub: 500 writes/s }
+      after:  { x: 416, y: 109, w: 132, h: 52, title: etcd, sub: only real changes }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: strategy }
+    - { from: context, to: metric }
+    - { from: context, to: etcd, label: write }
+
+code:
+  go:
+    before:
+      file: check.go
+      source: |
+        // check.go: looks at each certificate and shows the result in its status
+        const interval = 5 * time.Minute
+
+        func (c *Checker) Reconcile(ctx context.Context, name string) (time.Duration, error) {
+            cert, err := c.api.Certificate(ctx, name)
+            if err != nil {
+                return 0, err
+            }
+            cert.Status = c.inspect(cert) // Valid, Expiring or Expired
+            cert.Status.LastChecked = c.now()
+            if err := c.api.UpdateStatus(ctx, cert); err != nil {
+                return 0, err
+            }
+            return interval, nil // come back after this time
+        }
+      roles: { client: [5, 5], context: [4, 15], etcd: [11, 13] }
+      change:
+        - { line: 2, replace: "const interval = 10 * time.Second" }
+    after:
+      file: check.go
+      source: |
+        // check.go: looks at each certificate and shows the result in its status
+        const interval = 10 * time.Second
+
+        func (c *Checker) Reconcile(ctx context.Context, name string) (time.Duration, error) {
+            cert, err := c.api.Certificate(ctx, name) // from the local cache, not from etcd
+            if err != nil {
+                return 0, err
+            }
+            found := c.inspect(cert)
+            c.lastChecked.Set(float64(c.now().Unix())) // a metric, one number for the controller
+
+            if found == cert.Status {
+                return interval, nil // nothing new, so nothing to write
+            }
+            cert.Status = found
+            if err := c.api.UpdateStatus(ctx, cert); err != nil {
+                return 0, err
+            }
+            return interval, nil
+        }
+      roles: { client: [5, 5], context: [4, 20], strategy: [12, 14], metric: [10, 10], etcd: [15, 18], read: [5, 8], note: [10, 10], same: [12, 14], write: [15, 18] }
+    again:
+      file: check_test.go
+      source: |
+        // check_test.go: a hundred checks without news are no write
+        func TestChecksWithoutNewsDoNotWrite(t *testing.T) {
+            api := newFakeAPI(Certificate{Name: "shop", NotAfter: day(90)})
+            clock := &fakeClock{now: day(0)}
+            c := newChecker(api, clock.Now)
+            for range 100 {
+                if _, err := c.Reconcile(t.Context(), "shop"); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            clock.now = day(85) // now it expires soon
+            c.Reconcile(t.Context(), "shop")
+            if api.writes != 2 { // the first state, and the change
+                t.Errorf("%d writes, want 2", api.writes)
+            }
+        }
+    cost:
+      before: { text: "500 writes a second, almost all of them say the same", value: 0.94 }
+      after: { text: "a write when a certificate changes its state", value: 0.07 }
+    lens:
+      need: 4
+      needLabel: "Core idiom"
+      note: "Structs with simple fields compare with `==`. If the status holds slices or maps, use `equality.Semantic.DeepEqual`, which also treats an empty list and a missing one as the same. In controller-runtime, reads come from a local cache that a watch keeps fresh, so checking often costs etcd nothing."
+      seenIn: "`apiequality.Semantic.DeepEqual` in apimachinery. `controllerutil.CreateOrPatch`, which leaves the write out when nothing has changed."
+  python:
+    before:
+      file: check.py
+      source: |
+        # check.py: looks at each certificate and shows the result in its status
+        INTERVAL = timedelta(minutes=5)
+
+
+        class Checker:
+            def __init__(self, api: Api, now: Callable[[], datetime]) -> None:
+                self.api = api
+                self.now = now
+
+            def reconcile(self, name: str) -> timedelta:
+                cert = self.api.certificate(name)
+                status = inspect(cert, self.now())  # Valid, Expiring or Expired
+                status = replace(status, last_checked=self.now())
+                self.api.update_status(name, status)
+                return INTERVAL  # come back after this time
+      roles: { client: [11, 11], context: [10, 15], etcd: [14, 14] }
+      change:
+        - { line: 2, replace: "INTERVAL = timedelta(seconds=10)" }
+    after:
+      file: check.py
+      source: |
+        # check.py: looks at each certificate and shows the result in its status
+        INTERVAL = timedelta(seconds=10)
+
+
+        class Checker:
+            def __init__(self, api: Api, now: Callable[[], datetime], last_checked: Gauge) -> None:
+                self.api = api
+                self.now = now
+                self.last_checked = last_checked
+
+            def reconcile(self, name: str) -> timedelta:
+                cert = self.api.certificate(name)  # from the local cache, not from etcd
+                found = inspect(cert, self.now())
+                self.last_checked.set(self.now().timestamp())  # a metric, one number for the controller
+
+                if found != cert.status:  # nothing new means nothing to write
+                    self.api.update_status(name, found)
+                return INTERVAL
+      roles: { client: [12, 12], context: [11, 18], strategy: [16, 16], metric: [14, 14], etcd: [17, 17], read: [12, 12], note: [14, 14], same: [16, 16], write: [17, 17] }
+    again:
+      file: test_check.py
+      source: |
+        # test_check.py: a hundred checks without news are no write
+        def test_checks_without_news_do_not_write():
+            api = FakeApi(Certificate("shop", not_after=day(90)))
+            clock = FakeClock(day(0))
+            checker = Checker(api, clock.now, FakeGauge())
+            for _ in range(100):
+                checker.reconcile("shop")
+            clock.set(day(85))  # now it expires soon
+            checker.reconcile("shop")
+            assert api.writes == 2  # the first state, and the change
+    cost:
+      before: { text: "500 writes a second, almost all of them say the same", value: 0.94 }
+      after: { text: "a write when a certificate changes its state", value: 0.07 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Frozen dataclasses compare by value, so `!=` does what you want. With plain dictionaries from the API, first pick out the fields you own. The server adds others, such as the resource version, and then the two are never equal."
+      seenIn: "`kopf`, a framework for operators, which writes the status only if your handler returns something. `dataclasses.replace` for a changed copy."
+  typescript:
+    before:
+      file: check.ts
+      source: |
+        // check.ts: looks at each certificate and shows the result in its status
+        const INTERVAL_MS = 5 * 60_000;
+
+        export class Checker {
+          constructor(private api: Api, private now: () => Date) {}
+
+          async reconcile(name: string): Promise<number> {
+            const cert = await this.api.certificate(name);
+            const status = inspect(cert, this.now()); // Valid, Expiring or Expired
+            await this.api.updateStatus(name, { ...status, lastChecked: this.now().toISOString() });
+            return INTERVAL_MS; // come back after this time
+          }
+        }
+      roles: { client: [8, 8], context: [7, 12], etcd: [10, 10] }
+      change:
+        - { line: 2, replace: "const INTERVAL_MS = 10_000;" }
+    after:
+      file: check.ts
+      source: |
+        // check.ts: looks at each certificate and shows the result in its status
+        const INTERVAL_MS = 10_000;
+
+        export class Checker {
+          constructor(private api: Api, private now: () => Date, private lastChecked: Gauge) {}
+
+          async reconcile(name: string): Promise<number> {
+            const cert = await this.api.certificate(name); // from the local cache, not from etcd
+            const found = inspect(cert, this.now());
+            this.lastChecked.set(this.now().getTime() / 1000); // a metric, one number for the controller
+
+            if (!sameStatus(found, cert.status)) { // nothing new means nothing to write
+              await this.api.updateStatus(name, found);
+            }
+            return INTERVAL_MS;
+          }
+        }
+
+        const sameStatus = (a: Status, b?: Status) => a.phase === b?.phase && a.expires === b?.expires;
+      roles: { client: [8, 8], context: [7, 14], strategy: [12, 12], metric: [10, 10], etcd: [13, 13], read: [8, 8], note: [10, 10], same: [12, 12], write: [13, 13] }
+    again:
+      file: check.test.ts
+      source: |
+        // check.test.ts: a hundred checks without news are no write
+        test("checks without news do not write", async () => {
+          const api = fakeApi({ name: "shop", expires: day(90) });
+          let now = day(0);
+          const checker = new Checker(api, () => now, fakeGauge());
+          for (let i = 0; i < 100; i++) await checker.reconcile("shop");
+          now = day(85); // now it expires soon
+          await checker.reconcile("shop");
+          assert.equal(api.writes, 2); // the first state, and the change
+        });
+    cost:
+      before: { text: "500 writes a second, almost all of them say the same", value: 0.94 }
+      after: { text: "a write when a certificate changes its state", value: 0.07 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Two objects with the same content are not equal under `===`. Compare the fields you own one by one, or use `isDeepStrictEqual` from `node:util`. Do not compare `JSON.stringify` results, because the order of the keys can differ."
+      seenIn: "`makeInformer` in `@kubernetes/client-node`, which keeps the local copy fresh. `util.isDeepStrictEqual` in Node.js."
+  rust:
+    before:
+      file: check.rs
+      source: |
+        // check.rs: looks at each certificate and shows the result in its status
+        const INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+        impl<A: Api, C: Clock> Checker<A, C> {
+            pub async fn reconcile(&self, name: &str) -> Result<Duration, ApiError> {
+                let cert = self.api.certificate(name).await?;
+                let mut status = inspect(&cert, self.clock.now()); // Valid, Expiring or Expired
+                status.last_checked = Some(self.clock.now());
+                self.api.update_status(name, &status).await?;
+                Ok(INTERVAL) // come back after this time
+            }
+        }
+      roles: { client: [6, 6], context: [5, 11], etcd: [9, 9] }
+      change:
+        - { line: 2, replace: "const INTERVAL: Duration = Duration::from_secs(10);" }
+    after:
+      file: check.rs
+      source: |
+        // check.rs: looks at each certificate and shows the result in its status
+        const INTERVAL: Duration = Duration::from_secs(10);
+
+        impl<A: Api, C: Clock> Checker<A, C> {
+            pub async fn reconcile(&self, name: &str) -> Result<Duration, ApiError> {
+                let cert = self.api.certificate(name).await?; // from the local cache, not from etcd
+                let found = inspect(&cert, self.clock.now());
+                self.last_checked.set(self.clock.now().as_secs()); // a metric, one number for the controller
+
+                if cert.status.as_ref() != Some(&found) { // nothing new means nothing to write
+                    self.api.update_status(name, &found).await?;
+                }
+                Ok(INTERVAL)
+            }
+        }
+      roles: { client: [6, 6], context: [5, 13], strategy: [10, 10], metric: [8, 8], etcd: [11, 11], read: [6, 6], note: [8, 8], same: [10, 10], write: [11, 11] }
+    again:
+      file: tests/check.rs
+      source: |
+        // a hundred checks without news are no write
+        #[tokio::test]
+        async fn checks_without_news_do_not_write() {
+            let clock = FakeClock::at(day(0));
+            let api = FakeApi::with(Certificate::new("shop", day(90)));
+            let checker = Checker::new(&api, &clock);
+            for _ in 0..100 {
+                checker.reconcile("shop").await.unwrap();
+            }
+            clock.set(day(85)); // now it expires soon
+            checker.reconcile("shop").await.unwrap();
+            assert_eq!(api.writes(), 2); // the first state, and the change
+        }
+    cost:
+      before: { text: "500 writes a second, almost all of them say the same", value: 0.94 }
+      after: { text: "a write when a certificate changes its state", value: 0.07 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Derive `PartialEq` for the status, and the comparison is one operator. Leave fields like \"last checked\" out of the type, since they would make every value different. `kube::runtime` gives you a `Store`, which is the local copy that a watch keeps fresh."
+      seenIn: "`kube::runtime::reflector::Store`. `Action::requeue`, which sets the time until the next check."
+
+walk:
+  - text: The controller reads the certificate from its own cache. A watch keeps that cache fresh, so a check every 10 seconds does not ask etcd for anything.
+    nodes: [client, context]
+    edges: [client>context]
+    role: read
+  - text: That it looked is worth knowing, and it changes all the time. Such a number belongs in a metric. The monitoring system is built for values that change every few seconds.
+    nodes: [context, metric]
+    edges: [context>metric]
+    role: note
+  - text: It compares what it found with what is stored. Nearly always they are the same, and the work ends here.
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: same
+  - text: This time the certificate expires soon, so there is a write. The API server passes it to the etcd leader. The leader sends it to the others, and it counts once a majority has it on disk.
+    nodes: [context, etcd]
+    edges: [context>etcd]
+    role: write
+
+checks:
+  overview:
+    question: Two of three etcd members are down. What happens to the shop that runs in the cluster?
+    options:
+      - text: It keeps serving. Nothing can be changed or replaced until a majority is back.
+        correct: true
+        why: Right. The pods run on their nodes without etcd. But a pod that dies on a lost node is not started elsewhere.
+      - text: It stops at once, since the cluster has lost its memory.
+        why: The nodes keep their pods running. They do not need etcd for that.
+      - text: Nothing at all, because one member is enough.
+        why: One of three is no majority. It cannot know what the other two have decided.
+  engineer:
+    question: Somebody proposes to grow etcd from 3 to 7 members to make writes faster. What do you say?
+    options:
+      - text: More members make writes slower or leave them the same, because each write goes to all of them and waits for a larger majority.
+        correct: true
+        why: Right. More members let you survive more failures. For speed you need fast disks and fewer writes.
+      - text: Good idea, because the writes are shared among the members.
+        why: They are not shared. Every member stores everything.
+      - text: Good idea, but it must be 8 for a clean majority.
+        why: An even number is worse. Eight members survive as many failures as seven, and need one more vote.
+  deep:
+    question: etcd reports that its space quota is exceeded. You compact the history. The database file stays as large as before. Why?
+    options:
+      - text: Compaction marks old revisions as free inside the file. Only defragmentation gives the space back.
+        correct: true
+        why: Right. Compact, defragment one member after another, and then clear the alarm. Until the alarm is cleared, writes are still refused.
+      - text: Compaction only works on the leader.
+        why: It is a normal command that goes through all members.
+      - text: The quota counts the memory and not the file.
+        why: The quota is about the size of the database.
+
+reference:
+  roles:
+    - role: Leader
+      example: one of the etcd members
+      job: Takes all writes and sends them to the others.
+    - role: Majority
+      example: 2 of 3, or 3 of 5
+      job: Decides when a write counts.
+    - role: API server
+      example: kube-apiserver
+      job: The only part of the cluster that speaks to etcd.
+    - role: Controller
+      example: the certificate checker
+      job: Should write only when something is different.
+  useWhen:
+    - You run your own control plane and have to choose disks, members and alarms.
+    - You write a controller, whoever runs the control plane.
+  avoidWhen:
+    - The data is measurements, logs, or anything that changes all the time. Use a metrics system or a normal database.
+    - You need it for your application. Give the application its own store, and do not use the cluster's.
+  tradeoffs:
+    - Three members survive one failure, five survive two. Five need more network and more disks for each write.
+    - Members in distant places survive the loss of one place, and every write waits for the trip.
+    - Regular compaction keeps the database small. A client that was away too long must then read everything again.
+  lookalikes:
+    - name: Redis
+      how: Fast because it answers from memory. etcd answers a write only when a majority has it on disk.
+    - name: A message queue
+      how: Made for a constant stream. etcd is made for a small state that is read often and changed rarely.
+    - name: Backup
+      how: Members copy each other, and they copy your mistakes too. A snapshot from yesterday is something else.
+---
+
+## [concept] The cluster's memory
+
+**etcd stores everything that Kubernetes knows. A change counts only when a majority of the etcd members has written it to disk. That makes it reliable, and it makes each write expensive.**
+
+Two things follow from that. If the majority is lost, nothing can change, while everything that runs goes on running. And whoever writes a lot slows down the whole cluster, since all changes pass through the same narrow place.
+
+<Depth level={2}>
+A <Term id="majority-quorum">majority</Term> of three is two, and of five is three. The write waits for the slowest member of the fastest majority. One slow disk among three does no harm. Two do. [Raft leader election](/distributed-systems/raft-leader-election/) explains how the members choose who leads.
+</Depth>
+
+<Depth level={3}>
+Before a member says yes, it forces the entry to its disk with <Term id="fsync">fsync</Term>. The etcd documentation asks for 99 percent of these calls to finish within 10 milliseconds. On a disk shared with something busy, that fails first. If heartbeats are late as well, the members elect a new leader, and writes stop for a moment.
+</Depth>
+
+## [problem] A controller with a clock
+
+A controller looks after 5,000 certificates. Every five minutes it checks each one, writes the state into its status and adds the time of the check. Support likes to see that time.
+
+<Depth level={2}>
+That is about 17 writes per second. Each one says "still valid", with a new time. For etcd these are real changes, because the content is different.
+</Depth>
+
+<Depth level={3}>
+etcd keeps old versions. Each write makes a new revision of the whole object, even if only a time has changed. All watchers of these certificates get an event as well. A write is therefore more than one write.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the support team wants to see problems sooner. Check each certificate every 10 seconds and not every 5 minutes.
+
+One line changes. Now there are 500 writes per second, day and night. Other changes in the cluster get slower, since they wait in the same line. The database grows. If it reaches its <Term id="etcd-space-quota">space quota</Term>, etcd accepts no more writes, and nobody can deploy anything.
+
+<Depth level={2}>
+Take 2 KB per object. 500 writes per second are 1 MB per second, or 3.6 GB per hour. The default quota is 2 GB. What saves you is that the API server clears old history every five minutes, so about 300 MB remain.
+</Depth>
+
+<Depth level={3}>
+This clearing is called <Term id="etcd-compaction">compaction</Term>. It frees pages inside the database file, and later writes use them again. The file itself becomes smaller only through <Term id="etcd-defragmentation">defragmentation</Term>, during which that member does not answer. So do one member at a time, and the leader last.
+</Depth>
+
+## [morph] Write only what is new
+
+Drag the slider. Between the check and the write there is a comparison. The time of the last check goes into a metric, where fast-changing numbers belong.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Support loses nothing. It sees the state as before, and the metric shows that the controller is alive. An alert on "no check for two minutes" is better than a time that somebody has to read.
+</Depth>
+
+<Depth level={3}>
+The API server helps a little too. If an update changes nothing at all, it does not store a new version. This <Term id="no-op-write">empty write</Term> still costs a request. And a single field with the current time is enough to make every write a real one.
+</Depth>
+
+## [walk] One check with news
+
+Step through the walkthrough.
+
+<Depth level={2}>
+The write carries the <Term id="resource-version">resource version</Term> that the controller read. If somebody else changed the object in the meantime, the API server refuses, and the controller tries again with fresh data.
+</Depth>
+
+<Depth level={3}>
+Kubernetes had this problem itself. Each node reports every few seconds that it is alive, and for a long time that rewrote the large node object. Today a node renews a tiny lease object, and the large one is written when something has changed. The pattern is the same as in this lesson.
+</Depth>
+
+## [again] The next wish for more speed
+
+Support asks for a check every two seconds. You change the number. The controller uses a little more processor time, and etcd does not notice.
+
+<Depth level={2}>
+Watch etcd itself with three numbers. They are the time for a disk sync, the size of the database compared with the quota, and the number of leader changes. In a managed cluster you may not see them, and then the latency of writes at the API server tells you the same story.
+</Depth>
+
+<Depth level={3}>
+Take snapshots with `etcdctl snapshot save`, store them somewhere else, and practise the restore. If a majority is lost for good, a snapshot is the way back. Everything after it is gone, and you have to compare what runs with what the snapshot says.
+</Depth>
+
+## [play] Break the cluster's memory
+
+Stop members, slow down their disks, and choose how often a controller writes. Watch what the customers notice, and what the people who operate the cluster notice.
+
+## [lens] How each language does it
+
+Comparing two states is one line in most languages. The trap is what you compare. Fields from the server and times make two equal things look different.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Look at how the client library reads. If each check asks the API server, a short interval is expensive again. A cache with a watch makes reads nearly free.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="kubernetes-etcd-raft-quorum" />
+
+### What still works without a majority
+
+| Action | Works? | Why |
+|---|---|---|
+| Running pods serve requests | yes | they need only their node |
+| A crashed container restarts on its node | yes | the kubelet does that by itself |
+| A pod moves away from a dead node | no | the new place must be stored |
+| Deploying, scaling, changing a secret | no | each is a write |
+| Reading with kubectl | mostly no | exact reads need the majority too |
