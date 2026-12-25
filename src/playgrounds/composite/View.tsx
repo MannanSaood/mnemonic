@@ -14,14 +14,14 @@ const CSS = `
 .composite-tree li.lit { background: var(--hl); }
 .composite-tree li.lit.fresh { animation: pg-hop .35s var(--ease) both; }
 .composite-tree li.miss .composite-cost { color: var(--pain); text-decoration: line-through; }
-.composite-who { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.composite-who button { border: 0; background: none; padding: 0; text-align: left; font: inherit; color: var(--ink); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composite-who { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-width: 0; }
+.composite-who button { max-width: 100%; border: 0; background: none; padding: 0; text-align: left; font: inherit; color: var(--ink); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composite-who button:hover, .composite-who button:focus-visible { text-decoration: underline; }
 .composite-kind { font-family: var(--f-code); font-size: .56rem; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-2); border: 1px solid var(--line); padding: 0 4px; flex: none; }
 .composite-kind.group { color: var(--accent); border-color: var(--accent); }
 .composite-cost { font-family: var(--f-code); font-size: .72rem; font-variant-numeric: tabular-nums; color: var(--ink-2); flex: none; }
 .composite-flag { font-family: var(--f-code); font-size: .56rem; letter-spacing: .06em; text-transform: uppercase; color: var(--pain); flex: none; }
-.composite-move { font-size: .74rem; max-width: 9.5em; border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 1px 2px; }
+.composite-move { font-family: inherit; font-size: .74rem; max-width: 9.5em; border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 1px 2px; }
 .composite-reports { display: grid; gap: 8px; }
 .composite-big { font-family: var(--f-code); font-size: 1.3rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .composite-big.bad { color: var(--pain); }
