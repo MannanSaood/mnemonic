@@ -1,0 +1,630 @@
+---
+title: Cycles, stalls and CPU caches
+track: performance
+group: CPU
+order: 10
+summary: "A CPU that waits for memory counts as busy. Instructions per cycle tells working from waiting. If it works, a tighter loop helps. If it waits, touch less memory, because the loop is not what costs the time."
+intent: Find out whether a busy CPU is working or waiting before you optimise, so that the change you make is the one that can help.
+changeRequest: Sessions grow from 1 million to 20 million. Logins wait while the expiry sweep runs, so it must finish in under 100 ms.
+languages: [go, python, typescript, rust]
+glossary: [perf-ipc, perf-stall-cycle, cache-line, spatial-locality, hardware-prefetcher, working-set]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [performance/cpu-run-queue, computer-architecture/cache-friendly-code]
+skills: [os, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: performance-cpu-stalls-and-cache
+  scenarios:
+    - try: "Predict what a loop with half the instructions does for the session sweep, then switch it on."
+      notice: "The sweep goes from 413 to 407 ms. The token check, also at 100% CPU, gets 1.8 times faster."
+    - try: "Put the loop back and pack the field it reads."
+      notice: "The sweep takes 23 ms. It runs the same instructions, and one trip to memory now brings eight expiry times."
+    - try: "Go back to visiting every record and choose the 4.5 GHz CPU."
+      notice: "The sweep hardly changes and its IPC drops. The faster CPU waits for the same memory and counts more cycles meanwhile."
+    - try: "Go back to 3 GHz and give the loop twice the instructions, for nothing."
+      notice: "The IPC of the sweep doubles, and it takes longer. A higher IPC is a clue, never the goal."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 100, h: 52, title: Sweep, sub: every min }
+      after:  { x: 12, y: 109, w: 100, h: 52, title: Sweep, sub: every min }
+    - id: context
+      kind: context
+      before: { x: 190, y: 18, w: 270, h: 236, title: Session store, sub: 100% busy }
+      after:  { x: 180, y: 105, w: 124, h: 60, title: Store, sub: 100% busy }
+    - id: records
+      kind: concrete
+      before: { x: 210, y: 64, w: 230, h: 40, title: "record: 1 trip each" }
+      after:  { x: 392, y: 109, w: 156, h: 52, title: Records, sub: expired only }
+    - id: tight
+      kind: concrete
+      appears: change
+      before: { x: 210, y: 118, w: 230, h: 40, title: "presized result" }
+      after:  { x: 180, y: 214, w: 124, h: 42, title: presize, sub: not needed }
+    - id: loop
+      kind: concrete
+      before: { x: 210, y: 172, w: 230, h: 40, title: "compare, count on" }
+      after:  { x: 392, y: 204, w: 156, h: 52, title: Compare, sub: same work }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 392, y: 14, w: 156, h: 52, title: "" }
+      after:  { x: 392, y: 14, w: 156, h: 52, title: Expiry times, sub: 8 per trip }
+  edges:
+    - { from: client, to: context, label: scan }
+    - { from: context, to: strategy }
+    - { from: context, to: records }
+    - { from: context, to: loop }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: store.go
+      source: |
+        // store.go: the session store
+        type Session struct {
+            ID        [16]byte
+            UserID    uint64
+            ExpiresAt int64 // Unix seconds
+            Data      [224]byte
+        }
+
+        type Store struct {
+            mu       sync.Mutex
+            sessions []*Session
+        }
+
+        // Expired returns the positions of all sessions that ended before now.
+        func (s *Store) Expired(now int64) []int {
+            s.mu.Lock() // logins wait from here
+            defer s.mu.Unlock()
+            var found []int
+            for i, session := range s.sessions {
+                if session.ExpiresAt < now {
+                    found = append(found, i)
+                }
+            }
+            return found
+        }
+      roles: { client: [14, 17], context: [9, 12], records: [19, 20], loop: [20, 22] }
+      change:
+        - { line: 18, replace: "    found := make([]int, 0, len(s.sessions)/50) // saves the regrowing" }
+    after:
+      file: store.go
+      source: |
+        // store.go: the session store
+        type Session struct {
+            ID     [16]byte
+            UserID uint64
+            Data   [224]byte
+        }
+
+        type Store struct {
+            mu       sync.Mutex
+            expires  []int64 // Unix seconds; expires[i] belongs to sessions[i]
+            sessions []*Session
+        }
+
+        func (s *Store) Add(session *Session, expiresAt int64) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.expires = append(s.expires, expiresAt)
+            s.sessions = append(s.sessions, session)
+        }
+
+        // Expired returns the positions of all sessions that ended before now.
+        func (s *Store) Expired(now int64) []int {
+            s.mu.Lock() // logins wait from here
+            defer s.mu.Unlock()
+            var found []int
+            for i, at := range s.expires { // eight to a cache line, in order
+                if at < now {
+                    found = append(found, i)
+                }
+            }
+            return found
+        }
+      roles: { client: [21, 24], context: [8, 12], records: [11, 11], loop: [27, 29], strategy: [10, 10], tight: [25, 25], measure: [21, 24], wait: [26, 26], pack: [26, 27], touch: [31, 31] }
+    again:
+      file: store_test.go
+      source: |
+        // store_test.go: the sweep finds the same sessions as before
+        func TestExpired(t *testing.T) {
+            store := &Store{}
+            for _, expiresAt := range []int64{300, 100, 250, 199} {
+                store.Add(&Session{}, expiresAt)
+            }
+            if got, want := store.Expired(200), []int{1, 3}; !slices.Equal(got, want) {
+                t.Errorf("Expired(200) = %v, want %v", got, want)
+            }
+        }
+
+        func BenchmarkExpired(b *testing.B) {
+            store := &Store{}
+            for i := range 1_000_000 {
+                store.Add(&Session{}, int64(i%1000))
+            }
+            for b.Loop() {
+                store.Expired(20) // 2% have expired
+            }
+        }
+    cost:
+      before: { text: "413 ms, and logins wait", value: 1 }
+      after: { text: "23 ms, the same loop", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: You choose
+      note: 'A slice of structs keeps the records in one block, and a slice of pointers makes every record a trip. Neither helps a loop that reads 8 bytes out of 256, and a slice of the one field does. A CPU profile shows the slow line in either case. It does not say whether the line works or waits.'
+      seenIn: '`perf stat` on a `go test -c` binary. `b.ReportMetric` for time per item. `go tool pprof`, where a plain field read at the top of the list is a hint.'
+
+  python:
+    before:
+      file: store.py
+      source: |
+        # store.py: the session store
+        @dataclass(slots=True)
+        class Session:
+            id: bytes
+            user_id: int
+            expires_at: int  # Unix seconds
+            data: bytes
+
+        class Store:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._sessions: list[Session] = []
+
+            def expired(self, now: int) -> list[int]:
+                """Positions of all sessions that ended before now."""
+                with self._lock:  # logins wait from here
+                    found = []
+                    for i, session in enumerate(self._sessions):
+                        if session.expires_at < now:
+                            found.append(i)
+                    return found
+      roles: { client: [14, 16], context: [9, 12], records: [18, 19], loop: [19, 20] }
+      change:
+        - { line: 17, replace: "            found, append = (hits := []), hits.append  # one lookup less per hit" }
+        - { line: 20, replace: "                    append(i)" }
+    after:
+      file: store.py
+      source: |
+        # store.py: the session store
+        @dataclass(slots=True)
+        class Session:
+            id: bytes
+            user_id: int
+            data: bytes
+
+        class Store:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._expires = array("q")  # Unix seconds; _expires[i] belongs to _sessions[i]
+                self._sessions: list[Session] = []
+
+            def add(self, session: Session, expires_at: int) -> None:
+                with self._lock:
+                    self._expires.append(expires_at)
+                    self._sessions.append(session)
+
+            def expired(self, now: int) -> list[int]:
+                """Positions of all sessions that ended before now."""
+                with self._lock:  # logins wait from here
+                    if not self._expires:
+                        return []
+                    at = np.frombuffer(self._expires, dtype=np.int64)  # a view, no copy
+                    return np.flatnonzero(at < now).tolist()  # eight to a cache line, in order
+      roles: { client: [19, 21], context: [8, 12], records: [12, 12], loop: [25, 25], strategy: [11, 11], tight: [25, 25], measure: [19, 21], wait: [24, 24], pack: [24, 25], touch: [25, 25] }
+    again:
+      file: test_store.py
+      source: |
+        # test_store.py: the sweep finds the same sessions as before
+        def make_store(times: list[int]) -> Store:
+            store = Store()
+            for n, expires_at in enumerate(times):
+                store.add(Session(id=b"s", user_id=n, data=b""), expires_at)
+            return store
+
+        def test_expired():
+            store = make_store([300, 100, 250, 199])
+            assert store.expired(200) == [1, 3]
+
+        def test_an_empty_store_has_nothing_to_expire():
+            assert make_store([]).expired(200) == []
+    cost:
+      before: { text: "413 ms, and logins wait", value: 1 }
+      after: { text: "23 ms, the same check", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Two costs at once
+      note: 'A Python loop runs many instructions for each item, and a list holds pointers to objects that can lie anywhere. The interpreter usually costs more than the memory, so expect a healthy IPC and a slow loop. `array` or NumPy removes both. The values sit side by side, and the loop runs in compiled code. The times in the cost bar are for a compiled loop.'
+      seenIn: '`numpy.ndarray`, `array.array`. pandas and Arrow columns. `perf stat python script.py` counts the interpreter too.'
+
+  typescript:
+    before:
+      file: store.ts
+      source: |
+        // store.ts: the session store
+        export interface Session {
+          id: string;
+          userId: number;
+          expiresAt: number; // Unix seconds
+          data: string;
+        }
+
+        export class Store {
+          #sessions: Session[] = [];
+
+          /** Positions of all sessions that ended before now. */
+          expired(now: number): number[] {
+            const found: number[] = []; // every request waits while this loop runs
+            this.#sessions.forEach((session, i) => {
+              if (session.expiresAt < now) found.push(i);
+            });
+            return found;
+          }
+        }
+      roles: { client: [12, 14], context: [9, 10], records: [15, 16], loop: [16, 16] }
+      change:
+        - { line: 15, replace: "    for (let i = 0; i < this.#sessions.length; i++) { // no call per item" }
+        - { line: 16, replace: "      if (this.#sessions[i].expiresAt < now) found.push(i);" }
+        - { line: 17, replace: "    }" }
+    after:
+      file: store.ts
+      source: |
+        // store.ts: the session store
+        export interface Session {
+          id: string;
+          userId: number;
+          data: string;
+        }
+
+        export class Store {
+          #expires = new Float64Array(1024); // Unix seconds; #expires[i] belongs to #sessions[i]
+          #sessions: Session[] = [];
+
+          add(session: Session, expiresAt: number): void {
+            const i = this.#sessions.push(session) - 1;
+            if (i === this.#expires.length) {
+              const bigger = new Float64Array(2 * i);
+              bigger.set(this.#expires);
+              this.#expires = bigger;
+            }
+            this.#expires[i] = expiresAt;
+          }
+
+          /** Positions of all sessions that ended before now. */
+          expired(now: number): number[] {
+            const found: number[] = []; // every request waits while this loop runs
+            const expires = this.#expires, count = this.#sessions.length;
+            for (let i = 0; i < count; i++) { // eight to a cache line, in order
+              if (expires[i] < now) found.push(i);
+            }
+            return found;
+          }
+        }
+      roles: { client: [22, 24], context: [8, 10], records: [10, 10], loop: [27, 27], strategy: [9, 9], tight: [24, 24], measure: [22, 24], wait: [25, 26], pack: [26, 27], touch: [29, 29] }
+    again:
+      file: store.test.ts
+      source: |
+        // store.test.ts: the sweep finds the same sessions as before
+        const session: Session = { id: "s", userId: 1, data: "" };
+
+        test("finds the expired sessions", () => {
+          const store = new Store();
+          for (const expiresAt of [300, 100, 250, 199]) store.add(session, expiresAt);
+          assert.deepEqual(store.expired(200), [1, 3]);
+        });
+
+        test("keeps the times when the array grows", () => {
+          const store = new Store();
+          for (let i = 0; i < 3000; i++) store.add(session, i);
+          assert.equal(store.expired(2000).length, 2000);
+        });
+    cost:
+      before: { text: "413 ms, and requests wait", value: 1 }
+      after: { text: "23 ms, the same check", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Typed arrays
+      note: 'An array of objects is an array of references, and the objects sit wherever the garbage collector put them. A typed array is one block of numbers. In Node there is a second reason to care. The event loop runs nothing else during the sweep, so every request pays for those stalls.'
+      seenIn: '`Float64Array`, `Int32Array`. `perf_hooks.monitorEventLoopDelay`. `perf stat node app.js` on Linux.'
+
+  rust:
+    before:
+      file: store.rs
+      source: |
+        // store.rs: the session store
+        pub struct Session {
+            pub id: [u8; 16],
+            pub user_id: u64,
+            pub expires_at: i64, // Unix seconds
+            pub data: [u8; 224],
+        }
+
+        #[derive(Default)]
+        pub struct Store {
+            sessions: Vec<Box<Session>>,
+        }
+
+        impl Store {
+            /// Positions of all sessions that ended before now. The caller holds the store's lock.
+            pub fn expired(&self, now: i64) -> Vec<usize> {
+                let mut found = Vec::new();
+                for (i, session) in self.sessions.iter().enumerate() {
+                    if session.expires_at < now {
+                        found.push(i);
+                    }
+                }
+                found
+            }
+        }
+      roles: { client: [15, 16], context: [9, 12], records: [18, 19], loop: [19, 21] }
+      change:
+        - { line: 17, replace: "        let mut found = Vec::with_capacity(self.sessions.len() / 50); // saves the regrowing" }
+    after:
+      file: store.rs
+      source: |
+        // store.rs: the session store
+        pub struct Session {
+            pub id: [u8; 16],
+            pub user_id: u64,
+            pub data: [u8; 224],
+        }
+
+        #[derive(Default)]
+        pub struct Store {
+            expires: Vec<i64>, // Unix seconds; expires[i] belongs to sessions[i]
+            sessions: Vec<Box<Session>>,
+        }
+
+        impl Store {
+            pub fn add(&mut self, session: Box<Session>, expires_at: i64) {
+                self.expires.push(expires_at);
+                self.sessions.push(session);
+            }
+
+            /// Positions of all sessions that ended before now. The caller holds the store's lock.
+            pub fn expired(&self, now: i64) -> Vec<usize> {
+                let mut found = Vec::new();
+                for (i, &at) in self.expires.iter().enumerate() { // eight to a cache line, in order
+                    if at < now {
+                        found.push(i);
+                    }
+                }
+                found
+            }
+        }
+      roles: { client: [20, 21], context: [8, 12], records: [11, 11], loop: [24, 26], strategy: [10, 10], tight: [22, 22], measure: [20, 21], wait: [23, 23], pack: [23, 24], touch: [17, 17] }
+    again:
+      file: store.rs (tests)
+      source: |
+        // store.rs, mod tests: the sweep finds the same sessions as before
+        fn session(user_id: u64) -> Box<Session> {
+            Box::new(Session { id: [0; 16], user_id, data: [0; 224] })
+        }
+
+        #[test]
+        fn finds_the_expired_sessions() {
+            let mut store = Store::default();
+            for (n, expires_at) in [300, 100, 250, 199].into_iter().enumerate() {
+                store.add(session(n as u64), expires_at);
+            }
+            assert_eq!(store.expired(200), [1, 3]);
+        }
+    cost:
+      before: { text: "413 ms, and logins wait", value: 1 }
+      after: { text: "23 ms, the same loop", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: You choose
+      note: 'An optimised iterator chain is already about as tight as a hand-written loop, so there is rarely much left to win in the instructions. The layout is yours to choose. A `Box` per record is a trip per record, a `Vec<Session>` puts them in one block, and a `Vec` of the one field is what this loop wants.'
+      seenIn: '`perf stat` on a criterion benchmark binary. The `soa_derive` crate. Arrow and Polars columns.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "The CPU is at 100% during the sweep. perf stat adds what is missing, 0.13 instructions per cycle on a CPU that can finish 4. It is waiting."
+    nodes: [client, context]
+    edges: [client>context]
+    role: measure
+  - text: "What for? Each record sits somewhere else in memory, so reading its expiry time takes a trip of its own. In the playground's model that is 2 cycles of work and about 60 of waiting per session."
+    nodes: [context, records]
+    edges: [context>records]
+    role: wait
+  - text: "The expiry times now stand side by side. One trip brings a 64-byte line with eight of them, and the CPU sees the pattern and fetches the next lines early."
+    nodes: [context, strategy]
+    edges: [context>strategy]
+    role: pack
+  - text: "The comparison is the same as before and so are the instructions. Records are visited later, and only for the few sessions that have expired."
+    nodes: [context, loop, records]
+    edges: [context>loop]
+    role: touch
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A batch job keeps one CPU at 100%. What does that tell you?
+    options:
+      - text: The CPU always had a thread on it. How much of the time it spent waiting for memory is open.
+        correct: true
+        why: Right. The operating system sees a running thread. It cannot see that the CPU underneath stands still until data arrives.
+      - text: The CPU is calculating as fast as it can.
+        why: It may be. It may also spend most cycles waiting for memory, and that counts as busy as well.
+      - text: The job needs a CPU with a higher clock speed.
+        why: That helps when the job works. A job that waits for memory waits just as long on a faster CPU.
+  engineer:
+    question: "`perf stat` shows 0.2 instructions per cycle and a very large number of cache misses for a slow report. What do you try first?"
+    options:
+      - text: Make the report read less memory, or read it in order.
+        correct: true
+        why: Right. The time goes into waiting for memory. Fewer cache lines, or lines in sequence, remove the wait.
+      - text: Rewrite the inner loop with fewer instructions.
+        why: The instructions take a small part of the time. Removing half of them saves half of that small part.
+      - text: Run it on more threads.
+        why: More threads can overlap some of the waiting. Each still fetches the same lines, and together they compete for the same memory.
+  deep:
+    question: "After a change, the IPC of a service rises from 0.4 to 1.1 and each request takes 20% more CPU time. What happened?"
+    options:
+      - text: The change added instructions that hit the cache, so the average looks better while there is more to do.
+        correct: true
+        why: "Right. Time is instructions divided by IPC and clock speed. Here the instructions grew more than the IPC did, by a factor of 3.3."
+      - text: That is impossible, since a higher IPC means faster code.
+        why: IPC says how quickly instructions finish. It does not say whether they were needed.
+      - text: The CPU lowered its clock speed.
+        why: A lower clock can raise the IPC of code that waits for memory. It would not come near a factor of 2.75, since the clock would have to fall that far too.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Hot field
+      example: { go: "Store.expires", python: "Store._expires", typescript: "Store.#expires", rust: "Store::expires" }
+      job: The one value the loop reads, packed side by side so that each trip to memory brings many.
+    - role: Records
+      example: { go: "Store.sessions", python: "Store._sessions", typescript: "Store.#sessions", rust: "Store::sessions" }
+      job: Everything else. Visited only for the items that the loop picked.
+    - role: Loop
+      example: { go: "at < now", python: "np.flatnonzero", typescript: "expires[i] < now", rust: "at < now" }
+      job: The work itself. It is worth tightening when the CPU is working and not before.
+  useWhen:
+    - A profile points at a line that does almost nothing, such as reading a field.
+    - Time per item grows as the data grows, although the loop is the same.
+    - A machine with a faster CPU brought much less than you paid for.
+  avoidWhen:
+    - The time is spent off the CPU, in a queue, on a lock or on the network. Follow the time first.
+    - The data fits in the cache. Then there is no wait to remove, and a second array is only more code to keep in step.
+  tradeoffs:
+    - Two arrays have to stay in step. Every insert, removal and update touches both, so keep them private to one type.
+    - Loops that read the whole record now make one trip more. Pack for the loop that costs the most.
+    - "Counters need access to the hardware. In many virtual machines `perf stat` prints `<not supported>`, and the time per item at different data sizes has to do."
+  lookalikes:
+    - name: iowait
+      how: The CPU is idle while a disk works. In a memory stall the CPU is counted as busy.
+    - name: Run-queue wait
+      how: The thread waits for a CPU. In a stall it has the CPU, and the CPU waits.
+    - name: A dependency chain
+      how: Each instruction needs the result of the one before, so the IPC is low without cache misses. The cure is a different calculation.
+---
+
+## [concept] Busy can mean waiting
+
+**A CPU counts as 100% busy while a thread is on it, even when that thread stands still until data arrives from memory.**
+
+A trip to main memory takes a few hundred cycles. A loop that makes such a trip for every item spends most of its time in the trips. The number that shows it is instructions per cycle, or IPC. A modern core can finish four or more per cycle. If yours finishes 0.2, a faster loop will not save you.
+
+<Depth level={2}>
+`perf stat ./program` prints <Term id="perf-ipc">insn per cycle</Term>. As a rough guide, a value well below 1 suggests waiting and a value above 1 or 2 suggests work. The limits differ between CPUs, so compare with your own healthy runs.
+</Depth>
+
+<Depth level={3}>
+A cycle in which no instruction finishes because its data is missing is a <Term id="perf-stall-cycle">stall cycle</Term>. [Out-of-order cores](/computer-architecture/out-of-order-and-superscalar/) hide short waits by working ahead, and they can have several misses in flight at once. A full trip to RAM is too long to hide, so the core fills its window and stops.
+</Depth>
+
+## [problem] A sweep over all sessions
+
+A session store runs a sweep every minute. It takes the lock, looks at the expiry time of each session and collects the positions of the expired ones. With a million sessions nobody noticed it.
+
+<Depth level={2}>
+A session takes 256 bytes and the sweep reads 8 of them. The records were created at different times and lie all over the heap, so each visit starts with a pointer to a place the CPU has not been to lately.
+</Depth>
+
+<Depth level={3}>
+The <Term id="working-set">working set</Term> of the sweep is one 64-byte <Term id="cache-line">cache line</Term> per session. For 20 million sessions that is 1.28 GB, far more than any last-level cache of an ordinary server. Visits spread over that much memory also miss in the [TLB](/computer-architecture/virtual-memory-hardware/), which adds a walk through the page tables.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** sessions grow from 1 million to 20 million. Logins wait while the expiry sweep runs, so it must finish in under 100 ms.
+
+The profile points at the loop, so the loop gets tuned. The marked lines remove some of its instructions. In the playground's model, even a loop with half the instructions takes 407 ms where the old one took 413.
+
+<Depth level={2}>
+The profile was right about the place and silent about the reason. A sampling profiler reports where the thread is. A line that waits for memory collects as many samples as a line that calculates.
+</Depth>
+
+<Depth level={3}>
+A CPU with a higher clock would disappoint as well. RAM answers after the same number of nanoseconds, so the faster core counts more cycles while it waits, and its IPC goes down. A larger last-level cache helps only if the working set fits into it.
+</Depth>
+
+## [morph] Fewer trips, same loop
+
+Drag the slider. The expiry times move out of the records into an array of their own. The sweep reads that array and does not touch the records.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+This is one of the layouts from [Writing cache-friendly code](/computer-architecture/cache-friendly-code/), which explains lines, locality and the prefetcher. What this lesson adds is the question that comes first, whether memory is the problem at all.
+</Depth>
+
+<Depth level={3}>
+Two effects add up. Eight values share a line, so there is one trip for eight sessions. The lines are also read in sequence, and the <Term id="hardware-prefetcher">hardware prefetcher</Term> has the next ones under way before the loop asks. For even less, store 32-bit seconds and get 16 to a line, or keep sessions in buckets by expiry minute and skip those that cannot have expired.
+</Depth>
+
+## [walk] From a busy CPU to the cause
+
+Four steps from "it is at 100%" to a change that helps. Step through them with the numbered buttons.
+
+<Depth level={2}>
+Low IPC has other causes too, so check the misses before you change a layout. `perf stat -e cycles,instructions,cache-misses,branch-misses` puts them next to each other. Many wrong branch guesses point to [branch prediction](/computer-architecture/branch-prediction-and-speculation/), and neither misses nor wrong guesses point to a chain of dependent steps.
+</Depth>
+
+<Depth level={3}>
+On CPUs with the right counters, `perf stat --topdown` sorts the cycles for you. "Retiring" is useful work, "backend bound" covers waiting for memory or execution units, "frontend bound" is waiting for instructions, and "bad speculation" is work thrown away. It turns a rule of thumb about IPC into a breakdown.
+</Depth>
+
+## [again] The same sweep again
+
+Twenty million sessions, the same comparison, 23 ms in the model. A user who logs in during the sweep no longer notices it. The test shows that it finds the same sessions, and the benchmark next to it keeps an eye on the time.
+
+<Depth level={2}>
+The model is close to what a real machine does. With the Go code above and a million sessions in random order, the fastest of 80 passes took about 36 ns per session before and 2 ns after. Those are one laptop's numbers. Presizing the result made no difference that stood out from the noise.
+</Depth>
+
+<Depth level={3}>
+Now the CPU is mostly working, and the first idea becomes a good one. At this point fewer instructions do count, and comparing several values at once with SIMD instructions would help. Which optimisation is right depends on where the time goes at that moment, so measure again after each change.
+</Depth>
+
+## [play] Working or waiting
+
+Two jobs at 100% CPU. Change the loop, the memory layout and the CPU, and see which job answers to which change.
+
+## [lens] How each language does it
+
+The memory is equally far away in every language. They differ in how much control you have over what lies next to what.
+
+Switch the language at the top of the page; the code and the note follow.
+
+<Depth level={2}>
+Several threads change the picture once more. If they write to values on the same cache line, the line travels between the cores and everybody waits. [Coherence between cores](/computer-architecture/multicore-coherence-and-memory-models/) covers that case.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-cpu-stalls-and-cache" />
+
+### From a busy CPU to a change
+
+| Instructions per cycle | Also | The CPU is | Try |
+|---|---|---|---|
+| Low | many cache misses | waiting for memory | touch less memory, read it in order |
+| Low | many wrong branch guesses | repeating work | sorted data, fewer unpredictable branches |
+| Low | neither | waiting for its own results | break the chain of dependent steps |
+| High | long run time | working | do less, a better algorithm, SIMD |
+
+Compare runs by time for the same work, never by IPC alone. A useless loop that stays in the cache raises the IPC and the bill.
+
+Without hardware counters, time the loop at several data sizes and divide by the number of items. A time per item that jumps when the data outgrows a cache says the same thing as a low IPC.
