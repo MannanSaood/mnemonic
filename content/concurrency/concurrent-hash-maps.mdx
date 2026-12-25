@@ -1,0 +1,619 @@
+---
+title: Concurrent hash maps
+track: concurrency
+group: Synchronisation
+order: 20
+summary: Keys in different parts of a table do not disturb each other, so a lock per part removes most of the waiting. Growing the table while others use it is the hard part. And looking a key up before you put it in is still two calls, however safe the map is.
+intent: Share a hash map between threads without one long line, know what happens when it grows, and make every decision about a key in a single call.
+changeRequest: The checkout app now sends a payment again when it gets no answer in two seconds. Since then some customers are charged twice, always on busy days.
+languages: [go, python, typescript, rust]
+glossary: [lock-sharding, put-if-absent, check-then-act, load-factor, forwarding-marker, weakly-consistent-iteration, compare-and-swap]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [concurrency/thread-safety, algorithms/hash-tables]
+skills: [data-structures, concurrency, performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: concurrency-concurrent-hash-maps
+  scenarios:
+    - try: "Predict, then play the run with one lock. Switch to four locks that grow together and play it again."
+      notice: "The longest wait drops from 33 steps to 13, and most of what is left is the growth, which stops all four lines. Payment 29 is charged twice both times."
+    - try: "Let the table grow bucket by bucket, without a sign."
+      notice: "The waiting is nearly gone, and now more payments are charged twice. A retry looked into a bucket that had moved and found it empty."
+    - try: "Leave a sign in each bucket that has moved, and call put if absent."
+      notice: "Nobody waits more than one step, and nobody pays twice. Each change solved one problem and left the others."
+
+# ---------------------------------------------------------------- diagram
+# before: one table behind one lock. after: one call that picks a part, each part with a lock of its own.
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: requests
+      kind: client
+      before: { x: 12, y: 109, w: 130, h: 52, title: requests, sub: pay_81 and pay_82 }
+      after:  { x: 12, y: 109, w: 130, h: 52, title: requests, sub: pay_81 and pay_82 }
+    - id: table
+      kind: context
+      before: { x: 222, y: 24, w: 326, h: 222, title: { go: safe map, python: safe map, typescript: Map, rust: safe map }, sub: { go: "every call is safe", python: "every call is safe", typescript: "one thread, so it is safe", rust: "every call is safe" } }
+      after:  { x: 384, y: 24, w: 164, h: 222, title: table, sub: in parts }
+    - id: claim
+      kind: strategy
+      appears: after
+      before: { x: 212, y: 109, w: 130, h: 52, title: "" }
+      after:  { x: 212, y: 109, w: 130, h: 52, title: claim, sub: look and put }
+    - id: a
+      kind: concrete
+      before: { x: 262, y: 80, w: 246, h: 60, title: entries, sub: all behind one lock }
+      after:  { x: 400, y: 72, w: 132, h: 66, title: { go: part 5, python: part 5, typescript: pay_81, rust: part 5 }, sub: { go: own lock, python: own lock, typescript: its promise, rust: own lock } }
+    - id: b
+      kind: concrete
+      before: { x: 262, y: 154, w: 246, h: 60, title: entries, sub: a growth moves them all }
+      after:  { x: 400, y: 160, w: 132, h: 66, title: { go: part 40, python: part 40, typescript: pay_82, rust: part 40 }, sub: { go: own lock, python: own lock, typescript: its promise, rust: own lock } }
+  edges:
+    - { from: requests, to: claim }
+    - { from: claim, to: a }
+    - { from: claim, to: b }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: payments.go
+      source: |
+        // payments.go
+        // SafeMap may be used from many goroutines. Every call takes the lock.
+        type SafeMap struct {
+            mu sync.Mutex
+            m  map[string]Status // by idempotency key
+        }
+
+        func (s *SafeMap) Get(key string) (Status, bool) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            st, ok := s.m[key]
+            return st, ok
+        }
+
+        func (s *SafeMap) Put(key string, st Status) {
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            s.m[key] = st
+        }
+
+        // Pay charges once per key. The app sends the same key again when it retries.
+        func (p *Payments) Pay(key string, o Order) (Status, error) {
+            if st, ok := p.seen.Get(key); ok {
+                return st, nil
+            }
+            p.seen.Put(key, Started)
+            return p.charge(key, o) // stores the outcome when it is known
+        }
+      roles: { requests: [21, 28], table: [2, 6], a: [8, 13], b: [15, 19] }
+      change:
+        - { line: 23, replace: "    if st, ok := p.seen.Get(key); ok { // two requests can both get \"no\" here" }
+        - { line: 26, replace: "    p.seen.Put(key, Started) // and both come here" }
+    after:
+      file: payments.go
+      source: |
+        // payments.go
+        const parts = 64
+
+        type part struct {
+            mu sync.Mutex
+            m  map[string]Status
+        }
+
+        // KeyMap spreads the keys over 64 small maps, each with a lock of its own.
+        type KeyMap struct {
+            seed  maphash.Seed
+            parts [parts]part // NewKeyMap makes the seed and the 64 maps
+        }
+
+        // Claim stores st if the key is new. If not, it returns what is there, and true.
+        func (k *KeyMap) Claim(key string, st Status) (Status, bool) {
+            p := &k.parts[maphash.String(k.seed, key)%parts]
+            p.mu.Lock()
+            defer p.mu.Unlock()
+            if old, ok := p.m[key]; ok {
+                return old, true
+            }
+            p.m[key] = st // may grow this part, and only this part
+            return st, false
+        }
+
+        func (p *Payments) Pay(key string, o Order) (Status, error) {
+            if st, taken := p.seen.Claim(key, Started); taken {
+                return st, nil
+            }
+            return p.charge(key, o) // stores the outcome when it is known
+        }
+      roles: { requests: [27, 32], table: [9, 13], claim: [15, 25], a: [4, 7], b: [4, 7], pick: [17, 17], look: [18, 22], grow: [23, 24], use: [28, 31] }
+    again:
+      file: with sync.Map
+      source: |
+        // The same with the standard library. LoadOrStore is the claim.
+        func (p *Payments) Pay(key string, o Order) (Status, error) {
+            if st, taken := p.seen.LoadOrStore(key, Started); taken { // p.seen is a sync.Map
+                return st.(Status), nil
+            }
+            return p.charge(key, o)
+        }
+    cost:
+      before: { text: "a retry at the wrong moment charges twice", value: 0.95 }
+      after: { text: "one charge per key", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'A plain map with a mutex is the normal start. `sync.Map` fits two uses, says its documentation: keys that are written once and read many times, and goroutines that work on separate keys. Since Go 1.24 it is a tree of small nodes with a lock each, so it never has to move everything to grow.'
+      seenIn: '`sync.Map` with `LoadOrStore`, `LoadAndDelete` and `CompareAndSwap`. Each of them is a decision and a change in one call.'
+
+  python:
+    before:
+      file: payments.py
+      source: |
+        # payments.py
+        class SafeMap:
+            """May be used from many threads. Every call takes the lock."""
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._m: dict[str, Status] = {}  # by idempotency key
+
+            def get(self, key: str) -> Status | None:
+                with self._lock:
+                    return self._m.get(key)
+
+            def put(self, key: str, status: Status) -> None:
+                with self._lock:
+                    self._m[key] = status
+
+        class Payments:
+            def pay(self, key: str, order: Order) -> Status:
+                """Charges once per key. The app sends the same key again when it retries."""
+                if (status := self._seen.get(key)) is not None:
+                    return status
+                self._seen.put(key, Status.STARTED)
+                return self._charge(key, order)  # stores the outcome when it is known
+      roles: { requests: [16, 22], table: [2, 6], a: [8, 10], b: [12, 14] }
+      change:
+        - { line: 19, replace: "        if (status := self._seen.get(key)) is not None:  # two requests can both get None" }
+        - { line: 21, replace: "        self._seen.put(key, Status.STARTED)  # and both come here" }
+    after:
+      file: payments.py
+      source: |
+        # payments.py
+        class Part:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.m: dict[str, Status] = {}
+
+        class KeyMap:
+            """Spreads the keys over 64 small dicts, each with a lock of its own."""
+            def __init__(self) -> None:
+                self._parts = [Part() for _ in range(64)]
+
+            def claim(self, key: str, status: Status) -> Status | None:
+                """Stores status if the key is new. If not, returns what is there."""
+                part = self._parts[hash(key) % 64]
+                with part.lock:
+                    old = part.m.get(key)
+                    if old is None:
+                        part.m[key] = status  # may grow this part, and only this part
+                    return old
+
+        class Payments:
+            def pay(self, key: str, order: Order) -> Status:
+                if (status := self._seen.claim(key, Status.STARTED)) is not None:
+                    return status
+                return self._charge(key, order)  # stores the outcome when it is known
+      roles: { requests: [21, 25], table: [7, 10], claim: [12, 19], a: [2, 5], b: [2, 5], pick: [14, 14], look: [15, 17], grow: [18, 18], use: [23, 25] }
+    again:
+      file: with a plain dict
+      source: |
+        # One dict and one lock are enough on the default build. The claim is what matters.
+        def pay(self, key: str, order: Order) -> Status:
+            with self._lock:
+                old = self._seen.get(key)
+                if old is None:
+                    self._seen[key] = Status.STARTED
+            return old if old is not None else self._charge(key, order)
+    cost:
+      before: { text: "a retry at the wrong moment charges twice", value: 0.95 }
+      after: { text: "one charge per key", value: 0.06 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'A dict is safe to share, call by call. On the default build one thread runs Python code at a time, so splitting it into parts gains nothing for short calls. On the free-threaded build it can. The claim is needed on both.'
+      seenIn: '`dict.setdefault(key, value)` is a claim without a lock of your own: it returns the value that ends up stored. Pass a fresh object and compare with `is` to learn whether yours went in.'
+
+  typescript:
+    before:
+      file: payments.ts
+      source: |
+        // payments.ts: one thread, so the Map needs no lock
+        export class Payments {
+          private seen = new Map<string, Receipt>(); // by idempotency key
+
+          constructor(private gateway: Gateway) {}
+
+          /** Charges once per key. The app sends the same key again when it retries. */
+          async pay(key: string, order: Order): Promise<Receipt> {
+            const done = this.seen.get(key);
+            if (done) return done;
+            const receipt = await this.gateway.charge(order);
+            this.seen.set(key, receipt);
+            return receipt;
+          }
+        }
+      roles: { requests: [7, 14], table: [2, 3], a: [9, 10], b: [12, 12] }
+      change:
+        - { line: 9, replace: "    const done = this.seen.get(key); // the retry looks while the first one still waits" }
+        - { line: 11, replace: "    const receipt = await this.gateway.charge(order); // and charges as well" }
+    after:
+      file: payments.ts
+      source: |
+        // payments.ts: one thread, so the Map needs no lock
+        export class Payments {
+          private seen = new Map<string, Promise<Receipt>>(); // by idempotency key
+
+          constructor(private gateway: Gateway) {}
+
+          /** Looks and puts without an await in between. The first caller starts the charge. */
+          private claim(key: string, order: Order): Promise<Receipt> {
+            const running = this.seen.get(key);
+            if (running) return running;
+            const charge = this.gateway.charge(order);
+            this.seen.set(key, charge); // in the table before anyone else can look
+            return charge;
+          }
+
+          /** Charges once per key. A retry waits for the first request's answer. */
+          pay(key: string, order: Order): Promise<Receipt> {
+            return this.claim(key, order);
+          }
+        }
+      roles: { requests: [16, 19], table: [2, 3], claim: [7, 14], a: [3, 3], b: [3, 3], pick: [9, 9], look: [9, 10], grow: [11, 12], use: [17, 19] }
+    again:
+      file: with several servers
+      source: |
+        // Two Node.js processes share no Map. The claim moves to a store that both use.
+        // SET with NX writes only if the key is new, and says which case it was.
+        async function claim(redis: RedisClientType, key: string): Promise<boolean> {
+          const reply = await redis.set(`pay:${key}`, "started", { NX: true, EX: 86_400 });
+          return reply === "OK"; // null means that somebody else has the key
+        }
+    cost:
+      before: { text: "a retry at the wrong moment charges twice", value: 0.95 }
+      after: { text: "one charge per key", value: 0.06 }
+    lens:
+      need: 1
+      needLabel: Rarely
+      note: 'A `Map` cannot be shared between worker threads, so it needs no locks and no parts. The gap between two calls is still there when an `await` falls into it. Store the promise and not the result, and the gap closes. Decide what happens when the charge fails, because the rejected promise stays in the table.'
+      seenIn: 'The `dataloader` package keeps promises in its cache for this reason: two loads of one key share one request.'
+
+  rust:
+    before:
+      file: payments.rs
+      source: |
+        // payments.rs
+        /// May be used from many threads. Every call takes the lock.
+        pub struct SafeMap {
+            m: Mutex<HashMap<String, Status>>, // by idempotency key
+        }
+
+        impl SafeMap {
+            pub fn get(&self, key: &str) -> Option<Status> {
+                self.m.lock().unwrap().get(key).copied()
+            }
+            pub fn put(&self, key: &str, status: Status) {
+                self.m.lock().unwrap().insert(key.to_owned(), status);
+            }
+        }
+
+        impl Payments {
+            /// Charges once per key. The app sends the same key again when it retries.
+            pub fn pay(&self, key: &str, order: &Order) -> Result<Status, PayError> {
+                if let Some(status) = self.seen.get(key) {
+                    return Ok(status);
+                }
+                self.seen.put(key, Status::Started);
+                self.charge(key, order) // stores the outcome when it is known
+            }
+        }
+      roles: { requests: [16, 25], table: [2, 5], a: [8, 10], b: [11, 13] }
+      change:
+        - { line: 19, replace: "        if let Some(status) = self.seen.get(key) { // two requests can both get None" }
+        - { line: 22, replace: "        self.seen.put(key, Status::Started); // and both come here" }
+    after:
+      file: payments.rs
+      source: |
+        // payments.rs
+        /// Spreads the keys over 64 small maps, each with a lock of its own.
+        pub struct KeyMap {
+            hasher: RandomState,
+            parts: [Mutex<HashMap<String, Status>>; 64],
+        }
+
+        impl KeyMap {
+            /// Stores `status` if the key is new. If not, returns what is there.
+            pub fn claim(&self, key: &str, status: Status) -> Option<Status> {
+                let i = self.hasher.hash_one(key) as usize % self.parts.len();
+                let mut part = self.parts[i].lock().unwrap();
+                match part.entry(key.to_owned()) {
+                    Entry::Occupied(e) => Some(*e.get()),
+                    Entry::Vacant(e) => {
+                        e.insert(status); // may grow this part, and only this part
+                        None
+                    }
+                }
+            }
+        }
+
+        impl Payments {
+            pub fn pay(&self, key: &str, order: &Order) -> Result<Status, PayError> {
+                if let Some(status) = self.seen.claim(key, Status::Started) {
+                    return Ok(status);
+                }
+                self.charge(key, order) // stores the outcome when it is known
+            }
+        }
+      roles: { requests: [23, 30], table: [2, 6], claim: [9, 20], a: [5, 5], b: [5, 5], pick: [11, 11], look: [12, 14], grow: [15, 18], use: [25, 28] }
+    again:
+      file: with DashMap
+      source: |
+        // The same with the dashmap crate. Its entry holds the lock of the part.
+        use dashmap::{mapref::entry::Entry, DashMap};
+
+        pub fn claim(seen: &DashMap<String, Status>, key: &str) -> Option<Status> {
+            match seen.entry(key.to_owned()) {
+                Entry::Occupied(e) => Some(*e.get()),
+                Entry::Vacant(e) => {
+                    e.insert(Status::Started);
+                    None
+                }
+            }
+        }
+    cost:
+      before: { text: "a retry at the wrong moment charges twice", value: 0.95 }
+      after: { text: "one charge per key", value: 0.06 }
+    lens:
+      need: 3
+      needLabel: Often
+      note: 'The `Entry` type is the lookup and the put in one value, so the claim reads naturally. `DashMap` splits its keys over shards, four per core and rounded up to a power of two. Its references hold the lock of a shard. Calling the map again while you keep one can deadlock.'
+      seenIn: '`HashMap::entry` behind a `Mutex`, and `DashMap::entry`, which locks one shard.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The first request for pay_81 arrives, and at the same moment a retry with the same key. A request for pay_82 comes too.
+    nodes: [requests, claim]
+    edges: [requests>claim]
+    role: use
+  - text:
+      go: The hash of the key picks a part. pay_81 always leads to the same part, so its two requests meet at one lock. pay_82 has another part and passes by.
+      python: The hash of the key picks a part. pay_81 always leads to the same part, so its two requests meet at one lock. pay_82 has another part and passes by.
+      typescript: The key picks an entry. Both requests for pay_81 look at the same entry, and pay_82 has nothing to do with them.
+      rust: The hash of the key picks a part. pay_81 always leads to the same part, so its two requests meet at one lock. pay_82 has another part and passes by.
+    nodes: [claim, a, b]
+    edges: [claim>a, claim>b]
+    role: pick
+  - text:
+      go: One of the two gets the lock, looks, and finds nothing.
+      python: One of the two gets the lock, looks, and finds nothing.
+      typescript: One of the two runs first, looks, and finds nothing. No other code can run until it is done.
+      rust: One of the two gets the lock, looks, and finds nothing.
+    nodes: [claim, a]
+    edges: [claim>a]
+    role: look
+  - text:
+      go: It puts the key in before it lets go. If this fills the part, that part grows now. Its callers wait a little and the other 63 parts do not notice.
+      python: It puts the key in before it lets go. If this fills the part, that part grows now. Its callers wait a little and the other 63 parts do not notice.
+      typescript: It starts the charge and puts the promise in at once, before the bank has answered.
+      rust: It puts the key in before it lets go. If this fills the part, that part grows now. Its callers wait a little and the other 63 parts do not notice.
+    nodes: [claim, a]
+    edges: [claim>a]
+    role: grow
+  - text: The other request looks next and finds the key. It answers with what is there, and the card is charged once.
+    nodes: [requests, claim, a]
+    edges: [requests>claim, claim>a]
+    role: use
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A map is safe for use from many threads. Code calls contains, gets no, and then calls put. Can two threads both put?"
+    options:
+      - text: Yes. Both can get "no" before either has put.
+        correct: true
+        why: Right. The map protects each call, and nothing protects the time between them. Use the one call that does both.
+      - text: No, because the map is safe for use from many threads.
+        why: That promise covers one call at a time.
+      - text: Only if the map has a lock for each part.
+        why: The number of locks makes no difference. With a single lock there is a gap between the calls too.
+  engineer:
+    question: "You split a map into 64 parts with a lock each. Most of the traffic asks for one very popular key. What changes?"
+    options:
+      - text: "Almost nothing. All those requests need the same part and wait for the same lock."
+        correct: true
+        why: Right. Parts separate different keys. For one hot key you need a shorter critical section or a read that takes no lock.
+      - text: The wait gets up to 64 times shorter.
+        why: Only for keys that spread evenly over the parts.
+      - text: The popular key is spread over the parts.
+        why: A key has one hash and so one part. If it had several, a lookup would not know where to find it.
+  deep:
+    question: "A map moves its buckets to a bigger table one at a time while others read. What must it leave behind in a bucket that has moved?"
+    options:
+      - text: "A marker that sends callers to the new table, because an empty bucket would look like a missing key."
+        correct: true
+        why: Right. The marker makes "moved" different from "not there". A reader that finds it goes on in the new table.
+      - text: Nothing. Readers always start in the new table.
+        why: Then they would miss all keys whose bucket has not moved yet.
+      - text: A copy of the entries, so that reads and writes can go on in the old table.
+        why: A write to the copy would be lost when the old table goes away.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Part
+      example: { go: "part, with its own mutex", python: "Part, with its own lock", typescript: "one Map entry", rust: "Mutex<HashMap<..>>" }
+      job: Holds the keys whose hash leads to it. Others can work in other parts.
+    - role: Claim
+      example: { go: "Claim, LoadOrStore", python: "claim, dict.setdefault", typescript: "claim, without an await", rust: "claim, entry" }
+      job: Looks and puts as one step, and says which case it was.
+    - role: Growth
+      example: "part by part, or bucket by bucket"
+      job: Gives the keys more room without stopping everybody.
+  useWhen:
+    - Many threads read and write different keys of one table, and a profile shows them waiting for its lock.
+    - You need put-if-absent or an update of one key as a single step.
+  avoidWhen:
+    - One lock around a plain map has no line in front of it. Keep it.
+    - The table is built once and then only read. Then no lock is needed at all.
+    - An operation spans several keys. A per-key promise does not cover it, so use one lock around the operation.
+  tradeoffs:
+    - More parts mean fewer meetings, and more memory and work for anything that visits the whole map.
+    - The size and a walk over all entries are only roughly right while others write.
+    - The parts split different keys. They do nothing for one key that everybody wants.
+  lookalikes:
+    - name: Sharded database
+      how: The same split by a hash of the key, over machines. There, moving to more parts is a project of its own.
+    - name: Immutable snapshot
+      how: Readers use one fixed table, and a writer replaces it as a whole. Good when writes are rare.
+    - name: Cache library
+      how: Usually a concurrent map with limits and expiry on top. Most also offer "load once per key", which is the claim.
+---
+
+## [concept] Different keys, different places
+
+**Two keys that sit in different parts of a hash table do not disturb each other. A lock for each part lets their threads work at the same time. The map can then promise that each call is safe, and it promises nothing about the time between two calls.**
+
+A split like this is called <Term id="lock-sharding">lock striping</Term> or sharding. The hash of the key picks the part. So the same key always leads to the same lock, and different keys rarely meet.
+
+<Depth level={2}>
+Three questions decide how good a concurrent map is.
+
+- Do different keys wait for each other? Parts with their own locks solve this.
+- What happens when the table is full? All entries need a new place, and other threads are still using the old one.
+- Can you decide and change in one call? <Term id="put-if-absent">Put-if-absent</Term> and its relatives do that.
+</Depth>
+
+<Depth level={3}>
+There are two ways to cut a table. You can build many small maps, each with a lock, and let each grow alone. Or you can keep one table and use a fixed array of locks, where lock *i* guards every bucket whose number leaves *i* when divided by the number of locks. If the table size is always a multiple of that number, a key keeps its lock when the table doubles. The playground uses the second form.
+</Depth>
+
+## [problem] Pay once per key
+
+A payment service gets a key with each request. The app makes up the key and sends the same one when it retries. The service remembers the keys it has seen, so it can answer a retry without charging again.
+
+<Lang only="go">The keys are in a map with a lock around every call. It has been tested with many goroutines, and the race detector is quiet.</Lang>
+<Lang only="python">The keys are in a dict with a lock around every call. It has been tested with many threads.</Lang>
+<Lang only="typescript">The keys are in a `Map`. There is one thread, so no two calls on it can overlap.</Lang>
+<Lang only="rust">The keys are in a map with a lock around every call. The compiler accepts it, so there is no data race.</Lang>
+
+<Depth level={2}>
+The author reads the code like this: the map is safe, so the code that uses it is safe. [What thread-safe means](/concurrency/thread-safety/) shows why that does not follow. Here we look at the map itself, and at what it can offer to close the gap.
+</Depth>
+
+<Depth level={3}>
+Keys in memory protect against a retry that reaches the same process. They do not survive a restart, and a second server does not see them. A real payment service also puts the key into its database under a unique index. The claim has the same shape there: one insert that either works or reports a duplicate.
+</Depth>
+
+## [pain] Charged twice on busy days
+
+**What happened:** the app now retries after two seconds. Some customers are charged twice, and only when the service is slow.
+
+The marked lines show the gap. The first request looks, finds nothing, and is about to go on. The retry looks at that moment and finds nothing either. Both charge the card.
+
+<Depth level={2}>
+This is a <Term id="check-then-act">check-then-act</Term>. It took a slow day, because a retry comes two seconds later. The two requests must reach the lookup at almost the same time, for example because the first one was stuck in a queue.
+
+And why was the service slow? One lock guards the whole table. Every call for every customer goes through it, one at a time. When the table is full, it moves all of its entries to a bigger one, and it does that inside the same lock.
+</Depth>
+
+<Depth level={3}>
+How long is such a growth? We put four million integer keys one by one into the standard map of three languages, on one busy laptop. Nearly all calls were quick. The slowest single call took some hundreds of milliseconds in Python, Node.js and Rust, and it came exactly where the table doubled: at 2/3 of 2²² slots in Python and at 7/8 of 2²² in Rust. With one lock, every request waits for that call.
+
+A map that has the right capacity from the start does not grow at all. If you know the size, that is the cheapest fix.
+</Depth>
+
+## [morph] One call that decides
+
+Drag the slider. The one table falls into parts, and one new call stands in front of them: look, and put if there is nothing.
+
+<Lang only="go">`Claim` holds the lock of one part from the lookup to the store. So one of two equal requests gets there first, and the other finds its entry.</Lang>
+<Lang only="python">`claim` holds the lock of one part from the lookup to the store. So one of two equal requests gets there first, and the other finds its entry.</Lang>
+<Lang only="typescript">`claim` has no `await` between the lookup and the store. So one of two equal requests gets there first, and the other finds its promise. There are no parts and no locks to add on a single thread.</Lang>
+<Lang only="rust">`claim` holds the lock of one part from the lookup to the store. So one of two equal requests gets there first, and the other finds its entry.</Lang>
+
+<Depth level={2}>
+The two changes are independent. The claim fixes the double charge, with one lock or with 64. The parts fix the waiting. They also split the growth: each part has 1/64 of the keys and moves them alone, while the other 63 keep working.
+
+How many parts? More than the number of threads that are busy in the map at one moment, so that two of them rarely meet. Four times the number of cores is a common default. The exact number matters little.
+</Depth>
+
+<Depth level={3}>
+With *t* threads in *p* parts at the same moment, the chance that some two of them meet is the birthday problem. With 8 threads and 64 parts it is about 37%, and each such meeting involves two threads and not eight. The lesson on [the birthday principle](/math-for-cs/birthday-principle-and-collisions/) has the arithmetic.
+
+Keep the slow work outside the claim. The code here stores "started" and charges the card later. Some libraries offer a call that computes the missing value under the lock, such as `computeIfAbsent` in Java. It is convenient, and its documentation asks you to keep the function short, because others wait for it.
+</Depth>
+
+## [walk] Follow two equal requests
+
+A payment, its retry, and somebody else's payment, all at once. Step through who meets whom.
+
+<Depth level={3}>
+What does the second request answer? It may find "started", because the bank has not replied yet. Returning that status and letting the app ask again is honest. Waiting for the first request's result is friendlier and needs a promise or a condition to wait on. The TypeScript version does this for free.
+</Depth>
+
+## [again] The next busy day, again
+
+The same retries, the same slow bank. One request per key claims it, and every other one gets the answer that is there.
+
+The added code shows the claim in the tools you already have. Look for this call before you write a map of your own.
+
+<Depth level={2}>
+Other decisions need other calls. Look for "replace only if it is still this value", "remove only if it is still this value" and "remove and give me what was there". If your map lacks the one you need, put a lock around the two calls and use a plain map inside it.
+</Depth>
+
+<Depth level={3}>
+Be careful with the size and with loops over all entries. A count over parts visits them one after the other, so the sum need not have been true at any moment. A loop has <Term id="weakly-consistent-iteration">weak consistency</Term> at best: it runs while others write, and shows some of their changes. Go's documentation for `sync.Map.Range` says this in so many words. For an exact copy you have to hold all locks at once.
+</Depth>
+
+## [play] Grow the table while people pay
+
+The same 24 requests run against four ways to lock the table and two ways to call it. Predict what four locks leave unsolved, then play.
+
+Look at the table while it grows. Find the design where a retry looks into the wrong place, and the one that repairs it.
+
+## [lens] What the standard map gives you
+
+Go has a concurrent map in its library, Rust has one in a popular crate, and a Python dict protects each call. A Node.js `Map` lives on one thread. All of them offer a claim, or make it easy to write.
+
+<Depth level={3}>
+How can a single big table grow while others use it? Java's `ConcurrentHashMap` is the best known answer.
+
+- An empty bucket is filled with one <Term id="compare-and-swap">compare-and-swap</Term>. Other changes lock the first entry of their bucket. Reads take no lock.
+- When the table is full, buckets move one at a time to a table of twice the size. Each moved bucket gets a <Term id="forwarding-marker">forwarding marker</Term>, and whoever finds it goes on in the new table.
+- Threads that want to change something and find the marker help with the move.
+
+Go's `sync.Map` avoids the problem. It is a tree with small nodes, and it follows a few bits of the hash at each level. A full place gets one more node below it, and nothing else moves.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="concurrency-concurrent-hash-maps" />
+
+### Two calls, and the one that replaces them
+
+| Two calls with a gap | One call | Go `sync.Map` | Python `dict` | Rust `HashMap` under a lock, or `DashMap` |
+|---|---|---|---|---|
+| look, then put | put if absent | `LoadOrStore` | `setdefault` | `entry` |
+| get, then remove | take | `LoadAndDelete` | `pop(key, None)` | `remove` |
+| get, change, put | update if unchanged | `CompareAndSwap` | use a lock | `entry` |
