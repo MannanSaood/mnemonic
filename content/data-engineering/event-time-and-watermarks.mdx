@@ -1,0 +1,556 @@
+---
+title: "When is the hour finished?"
+track: data-engineering
+group: Streams
+order: 15
+summary: "Events arrive late and out of order; a watermark is a guess that no more will come."
+intent: "Count events in the hour in which they happened, and decide how long to wait before you call that hour complete."
+changeRequest: "Tills in trains now sell without a connection and send their sales when they are back online. The hourly totals must stay right."
+languages: [go, python, typescript, rust]
+glossary: [event-time, processing-time, stream-watermark, idle-input, late-arriving-row]
+
+prerequisites: [data-engineering/orchestration, distributed-systems/physical-clocks-and-skew, distributed-systems/event-logs-and-streams]
+skills: [streaming, clocks]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-event-time-and-watermarks
+  scenarios:
+    - try: "Predict, then start the stream."
+      notice: "The orange lines are sales that arrived after the hour was published. They happened between 10 and 11 and are not in its total."
+    - try: "Raise the wait until nothing is missing."
+      notice: "The total is right when the wait is as long as the delay, and it comes that much later. You choose between early and complete."
+    - try: "Count by time of arrival."
+      notice: "The total is there at eleven sharp. The missing sales are now in the next hour, so two hours are wrong."
+    - try: "Let the web shop go silent."
+      notice: "Nothing is published any more, though the tills go on selling. Then leave out silent inputs and see it move again."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: tills
+      kind: client
+      before: { x: 12, y: 24, w: 120, h: 56, title: tills, sub: some offline }
+      after:  { x: 12, y: 24, w: 120, h: 56, title: tills, sub: "up to 11:32" }
+    - id: web
+      kind: client
+      before: { x: 12, y: 184, w: 120, h: 56, title: web shop, sub: always online }
+      after:  { x: 12, y: 184, w: 120, h: 56, title: web shop, sub: "up to 11:40" }
+    - id: hours
+      kind: context
+      before: { x: 218, y: 74, w: 132, h: 116, title: hours, sub: by arrival }
+      after:  { x: 218, y: 24, w: 132, h: 56, title: open hours, sub: by time of sale }
+    - id: mark
+      kind: strategy
+      appears: after
+      before: { x: 218, y: 184, w: 132, h: 56, title: "" }
+      after:  { x: 218, y: 184, w: 132, h: 56, title: watermark, sub: "11:32 - 30 min" }
+    - id: result
+      kind: concrete
+      before: { x: 428, y: 104, w: 120, h: 56, title: total 10-11, sub: "at 11:00, wrong" }
+      after:  { x: 428, y: 24, w: 120, h: 56, title: total 10-11, sub: once and right }
+  edges:
+    - { from: tills, to: hours }
+    - { from: web, to: hours }
+    - { from: web, to: mark }
+    - { from: tills, to: mark }
+    - { from: mark, to: hours }
+    - { from: hours, to: result }
+
+code:
+  go:
+    before:
+      file: hours.go
+      source: |
+        // hours.go: revenue for each hour, from a stream of sales
+        type Sale struct {
+            At    int // minute of the day
+            Cents int
+        }
+
+        type Hours struct{ totals map[int]int }
+
+        func (h *Hours) Add(s Sale, now int) {
+            h.totals[now/60] += s.Cents
+        }
+      roles: { tills: [3, 3], web: [3, 3], hours: [10, 10], result: [10, 10] }
+      change:
+        - {"after": 9, "add": ["    // the sale was made at 10:54 and arrives at 11:24"]}
+    after:
+      file: hours.go
+      source: |
+        // hours.go: revenue for each hour, from a stream of sales
+        type Sale struct {
+            At    int // minute of the day
+            Cents int
+        }
+
+        type Hours struct {
+            wait   int            // minutes that a sale may be late
+            newest map[string]int // for each input, the latest sale seen
+            mark   int            // no more sales before this minute, we think
+            open   map[int]int    // hour to cents
+            Late   []Sale
+        }
+
+        // Add takes a sale and returns the hours that are now complete.
+        func (h *Hours) Add(input string, s Sale) map[int]int {
+            h.newest[input] = max(h.newest[input], s.At)
+            hour := s.At / 60
+            if (hour+1)*60 <= h.mark {
+                h.Late = append(h.Late, s) // its hour is already published
+                return nil
+            }
+            h.open[hour] += s.Cents
+            return h.close()
+        }
+
+        func (h *Hours) close() map[int]int {
+            slowest := slices.Min(slices.Collect(maps.Values(h.newest)))
+            h.mark = max(h.mark, slowest-h.wait)
+            done := map[int]int{}
+            for hour, cents := range h.open {
+                if (hour+1)*60 <= h.mark {
+                    done[hour] = cents
+                    delete(h.open, hour)
+                }
+            }
+            return done
+        }
+      roles: { tills: [3, 3], web: [3, 3], guess: [8, 29], mark: [9, 29], hours: [11, 23], place: [18, 23], late: [19, 22], publish: [30, 37], result: [30, 37] }
+    again:
+      file: idle.go
+      source: |
+        // idle.go: stop waiting for an input that has sent nothing for a while
+        func (h *Hours) DropIdle(lastSeen map[string]int, now, after int) map[int]int {
+            for input, seen := range lastSeen {
+                if now-seen > after && len(h.newest) > 1 {
+                    delete(h.newest, input) // it counts again as soon as it sends something
+                }
+            }
+            return h.close()
+        }
+    cost:
+      before: { text: "two wrong hours for each delay", value: 0.8 }
+      after: { text: "right, half an hour later", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: "In any consumer"
+      note: "The state is two small maps, and one goroutine owns them. Let that goroutine read from a channel, and you need no lock. Use a `time.Ticker` for `DropIdle`: if nothing arrives, `Add` is not called, and then nobody would notice that nothing arrives."
+      seenIn: "Apache Beam's Go SDK, `time.Ticker`, and consumers that read several partitions of a log."
+
+  python:
+    before:
+      file: hours.py
+      source: |
+        # hours.py: revenue for each hour, from a stream of sales
+        @dataclass
+        class Sale:
+            at: int  # minute of the day
+            cents: int
+
+
+        class Hours:
+            def __init__(self) -> None:
+                self.totals: Counter[int] = Counter()
+
+            def add(self, sale: Sale, now: int) -> None:
+                self.totals[now // 60] += sale.cents
+      roles: { tills: [4, 4], web: [4, 4], hours: [13, 13], result: [13, 13] }
+      change:
+        - {"after": 12, "add": ["        # the sale was made at 10:54 and arrives at 11:24"]}
+    after:
+      file: hours.py
+      source: |
+        # hours.py: revenue for each hour, from a stream of sales
+        @dataclass
+        class Sale:
+            at: int  # minute of the day
+            cents: int
+
+
+        class Hours:
+            def __init__(self, inputs: list[str], wait: int) -> None:
+                self.wait = wait  # minutes that a sale may be late
+                self.newest = dict.fromkeys(inputs, 0)  # for each input, the latest sale seen
+                self.mark = 0  # no more sales before this minute, we think
+                self.open: Counter[int] = Counter()  # hour to cents
+                self.late: list[Sale] = []
+
+            def add(self, source: str, sale: Sale) -> dict[int, int]:
+                """Takes a sale and returns the hours that are now complete."""
+                self.newest[source] = max(self.newest.get(source, 0), sale.at)
+                hour = sale.at // 60
+                if (hour + 1) * 60 <= self.mark:
+                    self.late.append(sale)  # its hour is already published
+                    return {}
+                self.open[hour] += sale.cents
+                return self.close()
+
+            def close(self) -> dict[int, int]:
+                slowest = min(self.newest.values())
+                self.mark = max(self.mark, slowest - self.wait)
+                ready = [hour for hour in self.open if (hour + 1) * 60 <= self.mark]
+                return {hour: self.open.pop(hour) for hour in ready}
+      roles: { tills: [4, 4], web: [4, 4], guess: [10, 28], mark: [11, 28], hours: [13, 23], place: [19, 23], late: [20, 22], publish: [29, 30], result: [29, 30] }
+    again:
+      file: idle.py
+      source: |
+        # idle.py: stop waiting for an input that has sent nothing for a while
+        def drop_idle(hours: Hours, last_seen: dict[str, int], now: int, after: int) -> dict[int, int]:
+            for source, seen in last_seen.items():
+                if now - seen > after and len(hours.newest) > 1:
+                    hours.newest.pop(source, None)  # it counts again as soon as it sends something
+            return hours.close()
+    cost:
+      before: { text: "two wrong hours for each delay", value: 0.8 }
+      after: { text: "right, half an hour later", value: 0.25 }
+    lens:
+      need: 3
+      needLabel: "In any consumer"
+      note: "In real code, use `datetime` with a time zone for the time of the sale, and convert to UTC at the door. A day with a change of the clocks has 23 or 25 hours in local time. In PyFlink the same wait is `WatermarkStrategy.for_bounded_out_of_orderness(Duration.of_minutes(30))`, and `with_idleness` takes care of silent inputs."
+      seenIn: "PyFlink, Apache Beam, and `withWatermark` in Spark Structured Streaming."
+
+  typescript:
+    before:
+      file: hours.ts
+      source: |
+        // hours.ts: revenue for each hour, from a stream of sales
+        interface Sale { at: number; cents: number } // `at` is a minute of the day
+
+        export class Hours {
+          readonly totals = new Map<number, number>();
+
+          add(sale: Sale, now: number): void {
+            const hour = Math.floor(now / 60);
+            this.totals.set(hour, (this.totals.get(hour) ?? 0) + sale.cents);
+          }
+        }
+      roles: { tills: [2, 2], web: [2, 2], hours: [8, 9], result: [9, 9] }
+      change:
+        - {"after": 8, "add": ["    // the sale was made at 10:54 and arrives at 11:24"]}
+    after:
+      file: hours.ts
+      source: |
+        // hours.ts: revenue for each hour, from a stream of sales
+        interface Sale { at: number; cents: number } // `at` is a minute of the day
+
+        export class Hours {
+          readonly newest = new Map<string, number>(); // for each input, the latest sale seen
+          readonly late: Sale[] = [];
+          private mark = 0; // no more sales before this minute, we think
+          private open = new Map<number, number>(); // hour to cents
+          private readonly wait: number; // minutes that a sale may be late
+
+          constructor(inputs: string[], wait: number) {
+            for (const input of inputs) this.newest.set(input, 0);
+            this.wait = wait;
+          }
+
+          /** Takes a sale and returns the hours that are now complete. */
+          add(input: string, sale: Sale): Map<number, number> {
+            this.newest.set(input, Math.max(this.newest.get(input) ?? 0, sale.at));
+            const hour = Math.floor(sale.at / 60);
+            if ((hour + 1) * 60 <= this.mark) {
+              this.late.push(sale); // its hour is already published
+              return new Map();
+            }
+            this.open.set(hour, (this.open.get(hour) ?? 0) + sale.cents);
+            return this.close();
+          }
+
+          close(): Map<number, number> {
+            const slowest = Math.min(...this.newest.values());
+            this.mark = Math.max(this.mark, slowest - this.wait);
+            const done = new Map([...this.open].filter(([hour]) => (hour + 1) * 60 <= this.mark));
+            for (const hour of done.keys()) this.open.delete(hour);
+            return done;
+          }
+        }
+      roles: { tills: [2, 2], web: [2, 2], mark: [5, 30], hours: [8, 24], guess: [9, 30], place: [19, 24], late: [20, 23], publish: [31, 33], result: [31, 33] }
+    again:
+      file: idle.ts
+      source: |
+        // idle.ts: stop waiting for an input that has sent nothing for a while
+        export function dropIdle(hours: Hours, lastSeen: Map<string, number>, now: number, after: number) {
+          for (const [input, seen] of lastSeen) {
+            // it counts again as soon as it sends something
+            if (now - seen > after && hours.newest.size > 1) hours.newest.delete(input);
+          }
+          return hours.close();
+        }
+    cost:
+      before: { text: "two wrong hours for each delay", value: 0.8 }
+      after: { text: "right, half an hour later", value: 0.25 }
+    lens:
+      need: 2
+      needLabel: "In consumers and in the browser"
+      note: "Events from browsers and phones carry the clock of the device, and that clock can be wrong by hours. Send the device time and stamp the arrival on the server. If the two differ by more than you accept, trust the server. `Math.min` of an empty list is `Infinity`, which would close every hour at once, so keep at least one input."
+      seenIn: "Analytics events that a phone stores while offline, and `kafkajs` consumers."
+
+  rust:
+    before:
+      file: hours.rs
+      source: |
+        // hours.rs: revenue for each hour, from a stream of sales
+        pub struct Sale { pub at: i32, pub cents: i64 } // `at` is a minute of the day
+
+        #[derive(Default)]
+        pub struct Hours { totals: BTreeMap<i32, i64> }
+
+        impl Hours {
+            pub fn add(&mut self, sale: &Sale, now: i32) {
+                *self.totals.entry(now / 60).or_default() += sale.cents;
+            }
+        }
+      roles: { tills: [2, 2], web: [2, 2], hours: [9, 9], result: [9, 9] }
+      change:
+        - {"after": 8, "add": ["        // the sale was made at 10:54 and arrives at 11:24"]}
+    after:
+      file: hours.rs
+      source: |
+        // hours.rs: revenue for each hour, from a stream of sales
+        pub struct Sale { pub at: i32, pub cents: i64 } // `at` is a minute of the day
+
+        pub struct Hours {
+            pub wait: i32,                   // minutes that a sale may be late
+            pub newest: HashMap<String, i32>, // for each input, the latest sale seen
+            pub mark: i32,                   // no more sales before this minute, we think
+            pub open: BTreeMap<i32, i64>,    // hour to cents
+            pub late: Vec<Sale>,
+        }
+
+        impl Hours {
+            /// Takes a sale and returns the hours that are now complete.
+            pub fn add(&mut self, input: &str, sale: Sale) -> BTreeMap<i32, i64> {
+                let newest = self.newest.entry(input.to_string()).or_default();
+                *newest = sale.at.max(*newest);
+                let hour = sale.at / 60;
+                if (hour + 1) * 60 <= self.mark {
+                    self.late.push(sale); // its hour is already published
+                    return BTreeMap::new();
+                }
+                *self.open.entry(hour).or_default() += sale.cents;
+                self.close()
+            }
+
+            pub fn close(&mut self) -> BTreeMap<i32, i64> {
+                let slowest = self.newest.values().min().copied().unwrap_or(0);
+                self.mark = self.mark.max(slowest - self.wait);
+                let still_open = self.open.split_off(&(self.mark / 60));
+                std::mem::replace(&mut self.open, still_open)
+            }
+        }
+      roles: { tills: [2, 2], web: [2, 2], guess: [5, 28], mark: [6, 28], hours: [8, 22], place: [17, 22], late: [18, 21], publish: [29, 30], result: [29, 30] }
+    again:
+      file: idle.rs
+      source: |
+        // idle.rs: stop waiting for an input that has sent nothing for a while
+        impl Hours {
+            pub fn drop_idle(&mut self, seen: &HashMap<String, i32>, now: i32, after: i32) -> BTreeMap<i32, i64> {
+                for (input, last) in seen {
+                    if now - last > after && self.newest.len() > 1 {
+                        self.newest.remove(input); // it counts again as soon as it sends something
+                    }
+                }
+                self.close()
+            }
+        }
+    cost:
+      before: { text: "two wrong hours for each delay", value: 0.8 }
+      after: { text: "right, half an hour later", value: 0.25 }
+    lens:
+      need: 2
+      needLabel: "In stream engines"
+      note: "The hours are kept in order in a `BTreeMap`, so closing them is one cut: `split_off` returns the hours from the watermark on, and what is left is complete. An hour counts as complete when its last minute lies before the watermark, and whole hours below `mark / 60` are exactly those."
+      seenIn: "`BTreeMap::split_off`, `tokio::time::interval` for the idle check, and stream processors such as Arroyo."
+
+walk:
+  - text: "A sale is put into the hour in which it was made. The time of arrival plays no part. So several hours can be open at once."
+    nodes: [tills, web, hours]
+    edges: [tills>hours, web>hours]
+    role: place
+  - text: "For each input the job knows the latest sale it has seen. It takes the slowest of them and subtracts the wait. That is the watermark: a guess that nothing older will come."
+    nodes: [tills, web, mark]
+    edges: [tills>mark, web>mark]
+    role: guess
+  - text: "When the watermark passes eleven o'clock, the hour from 10 to 11 is closed and its total is sent, once."
+    nodes: [mark, hours, result]
+    edges: [mark>hours, hours>result]
+    role: publish
+  - text: "A sale for an hour that is already closed is late. It is kept aside and counted, so that you can correct the total and see whether your wait is long enough."
+    nodes: [hours]
+    edges: []
+    role: late
+
+checks:
+  overview:
+    question: "A till sells something at 10:54 without a connection and sends it at 11:24. You count by time of arrival. Which totals are wrong?"
+    options:
+      - text: "Both, the hour from 10 to 11 and the next one"
+        correct: true
+        why: "Right. The first lacks the sale, and the second has one that does not belong to it."
+      - text: "Only the hour from 10 to 11"
+        why: "The money is not gone. It is in the wrong hour, so that one is too high."
+      - text: "None, since the total of the day is right"
+        why: "The day may be right. The two hours are not, and near midnight the day is wrong as well."
+  engineer:
+    question: "A stream job reads 12 partitions. Since last night it publishes nothing, though 11 of them are busy. What do you look at first?"
+    options:
+      - text: "Whether the twelfth has any events, since the watermark waits for the slowest"
+        correct: true
+        why: "Right. One input without events holds back every result. Tell the job to leave out inputs that are silent."
+      - text: "Whether the machine is large enough"
+        why: "A job that is too slow still publishes something, later and later."
+      - text: "Whether the wait is too short"
+        why: "A short wait makes results early and incomplete. It never stops them."
+  deep:
+    question: "Your wait is 30 minutes. What does a watermark of 11:00 tell you for certain?"
+    options:
+      - text: "Nothing certain. It says that sales before 11:00 are no longer expected"
+        correct: true
+        why: "Right. It is a rule about past delays. A till can be offline for two days, so you need a plan for late sales."
+      - text: "All sales before 11:00 have arrived"
+        why: "Nobody can know that. The sender may be switched off."
+      - text: "It is 11:00 now"
+        why: "The watermark follows the events and is behind the clock. When you read old events again, it can be last year's."
+
+reference:
+  roles:
+    - role: Time of the event
+      example: "sold at 10:54"
+      job: "Decides which hour an event belongs to."
+    - role: Watermark
+      example: "slowest input minus 30 minutes"
+      job: "Decides when an hour is treated as complete."
+    - role: Late events
+      example: "a list and a counter"
+      job: "Show how often the guess was wrong, and allow a correction."
+  useWhen:
+    - "Events come from phones, tills or machines that can be offline."
+    - "You count in windows of time and publish while events still come in."
+    - "You read old events again and want the same totals as the first time."
+  avoidWhen:
+    - "You ask what the system is doing now, such as requests in the last minute. Then arrival is what you want."
+    - "A nightly batch is early enough. It has the whole night to wait."
+  tradeoffs:
+    - "A longer wait makes totals complete and late. A shorter one makes them early and wrong."
+    - "Open hours take memory for as long as you wait."
+    - "Device clocks are wrong now and then, and one date in the future can push the watermark too far."
+  lookalikes:
+    - name: "High-water mark"
+      how: "The largest value a batch job has loaded so far. A watermark is the smallest time that is still expected."
+    - name: "Look-back window"
+      how: "The same wait in a batch job: read the last days again, since rows come late."
+    - name: "Timeout"
+      how: "Measures the clock on the wall. A watermark moves only when events move it."
+---
+
+## [concept] Two clocks for every event
+
+**An event has a time at which it happened and a time at which it arrived. Count by the first, and use a watermark to decide when a period is complete.**
+
+Most of the time the two are a second apart, and nobody notices the difference. Then a phone is offline for half an hour.
+
+The time on the event is its <Term id="event-time">event time</Term>. The time at which you see it is the <Term id="processing-time">processing time</Term>. If you count by event time, there is a new question: when may you say that ten o'clock is done?
+
+<Depth level={2}>
+A <Term id="stream-watermark">watermark</Term> is the answer that stream processors use. It is a moving mark in event time that says: I do not expect anything older than this. When it passes the end of an hour, the hour is published.
+</Depth>
+
+<Depth level={3}>
+The mark travels through the job together with the events. Each step passes it on after it has published what the mark completes. A step with several inputs takes the smallest of their marks. This makes the result independent of how fast the job runs: read last year's log at full speed, and the hours close at the same points in the data as they did then.
+</Depth>
+
+## [problem] An hourly total
+
+A job reads sales and keeps a sum for each hour. When a sale comes in, it looks at the clock and adds the amount to the current hour.
+
+Every till is online, so a sale arrives in the second in which it is made. The totals agree with the tills.
+
+<Depth level={2}>
+There is one more hidden assumption: that the job is always running. When it stops for 20 minutes and then catches up, all sales of the pause are counted in the hour in which it catches up. No till was offline for that.
+</Depth>
+
+## [pain] Tills in trains
+
+**Change request:** tills in trains now sell without a connection and send their sales when they are back online. The hourly totals must stay right.
+
+A coffee sold at 10:54 arrives at 11:24. The job adds it to the hour from 11 to 12. The hour from 10 to 11 is too low and the next one is too high.
+
+No sale is lost, so the sum of the day looks right. Then someone plans staff by the hourly numbers, and the trains look busy in the wrong hours.
+
+<Depth level={2}>
+The first repair is to use the time on the sale. Then the question of the end comes up at once. If you publish the hour at 11:00, the coffee is missing. If you wait for all sales, you never publish, because you cannot know whether another till is still in a tunnel.
+</Depth>
+
+## [morph] Wait, but not for ever
+
+Drag the slider. Sales now go into the hour in which they were made, and hours stay open for a while. A new part keeps the watermark.
+
+It is the newest sale that every input has reached, minus a wait of 30 minutes. When it passes 11:00, the hour is complete as far as we can tell, and its total goes out.
+
+<Depth level={2}>
+How long should the wait be? Measure it. For a week, note for every event how late it came. If 99.5% arrive within 20 minutes and some take two days, choose about 20 minutes and handle the rest separately. A wait of two days for the last few sales would make every total two days old.
+</Depth>
+
+<Depth level={3}>
+You can also publish more than once: a first number at 11:00, marked as early, a second when the watermark passes, and a corrected one if a late sale comes in. This is the most useful form for people and the hardest for the systems behind you. Everything that reads the totals must replace the old number by the new one and must not add them up. See [runs that are safe to repeat](/data-engineering/idempotent-loads/).
+</Depth>
+
+## [walk] Follow one sale
+
+Its hour, the watermark, the end of the hour, and a sale that comes too late. Use the numbered buttons.
+
+<Depth level={2}>
+What happens to late events is a setting that you should look up and not guess. In Flink, an event for a closed window is dropped unless you allow lateness or ask for the late events as a separate output. If you do neither, money disappears and no error tells you. At the very least, count them.
+</Depth>
+
+## [again] The silent input
+
+At night the web shop sells nothing for an hour. The tills in the station go on. In the morning there are no hourly totals since midnight.
+
+The watermark takes the slowest input, and the web shop has stopped at 23:50. As far as the job knows, a sale from 23:51 may still come. It is right to wait, and it would wait for ever.
+
+So an <Term id="idle-input">input without events</Term> is left out after some minutes. When it sends again, it counts again.
+
+<Depth level={2}>
+This is common in practice. A topic gets more partitions than there are keys, and some never see an event. A test site is connected and never used. Give every job an idle limit from the first day, and watch how far the watermark is behind the clock. This one number shows a stuck job, a silent input and a slow job.
+</Depth>
+
+<Depth level={3}>
+Leaving out an input has a price. If it was silent because its network was down, its events come later, and by then they are late. You decide again between early and complete. Some systems send an empty message, a heartbeat, from each source every few seconds. It says "I am here and it is 23:58", which is better than guessing from silence.
+</Depth>
+
+## [play] When is ten to eleven done?
+
+Each line is one sale. It leaves the upper axis when it is made and reaches the lower one when it arrives. Trains send later, by as much as you say.
+
+Predict first. Then set the wait, and look for lines that end after the total went out.
+
+## [lens] How each language does it
+
+The rule is a few lines long: a map of the newest time for each input, a smallest value and a subtraction. Stream processors give you this as a setting, and add the hard part, which is to survive a crash without losing the open hours.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-event-time-and-watermarks" />
+
+### Symptoms and what they point to
+
+| What you see | Look at |
+|---|---|
+| No results at all, inputs are busy | An input that is silent |
+| Results come later and later | The job is slower than its input, or one input is far behind |
+| Totals a little lower than in the shop | The wait is too short, and late events are dropped |
+| All open hours close at once | An event with a date in the future |
+| Totals change when old events are read again | Something still uses the clock on the wall |
