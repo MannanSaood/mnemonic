@@ -1,0 +1,677 @@
+---
+title: "eBPF on a Kubernetes node"
+track: performance
+group: eBPF
+order: 30
+summary: The kernel has never heard of pods. It knows processes and cgroups. An eBPF agent on each node records the cgroup of an event and turns that number into a pod name itself. If it looks too late, the process or the pod is gone, and the name with it.
+intent: Name the pod behind every event, also for processes that lived for a few milliseconds and for pods that no longer exist.
+changeRequest: Something on this node connects to an unknown address every night. Name the pod.
+languages: [go, python, typescript, rust]
+glossary: [cgroup-id, container-cgroup, bpf-node-agent, ebpf-hook, procfs, bpf-tracepoint]
+
+prerequisites: [performance/ebpf-hooks, performance/ebpf-maps-and-buffers, kubernetes/pods-and-sandbox]
+skills: [ebpf, kubernetes, linux]
+depths: [overview, engineer, deep]
+
+playground:
+  model: performance-ebpf-in-kubernetes
+  scenarios:
+    - try: "Predict, then look up the process number after 100 ms."
+      notice: "Two of six events have no name. Both came from processes that lived 40 ms or less, and one of them is the connection you are looking for."
+    - try: "Record the cgroup instead. Then let the agent read only every 10 seconds."
+      notice: "All six have a name, until the agent is slow. By then the nightly pod has been removed, and so has its cgroup."
+    - try: "Let the agent remember the cgroups it has seen."
+      notice: "All six have a name again, even after 10 seconds."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: "Pod", sub: "dig, 20 ms" }
+      after:  { x: 12, y: 30, w: 104, h: 52, title: "Pod", sub: "dig, 20 ms" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "Node", sub: "one kernel for all pods" }
+      after:  { x: 164, y: 30, w: 116, h: 52, title: "Kernel hook", sub: "knows no pods" }
+    - id: event
+      kind: strategy
+      before: { x: 170, y: 68, w: 220, h: 44, title: "Event", sub: "pid 4182" }
+      after:  { x: 324, y: 30, w: 104, h: 52, title: "Event", sub: "cgroup 9104" }
+    - id: proc
+      kind: concrete
+      before: { x: 170, y: 128, w: 220, h: 44, title: "/proc/4182/cgroup", sub: "looked up later" }
+      after:  { x: 12, y: 200, w: 104, h: 48, title: "/proc", sub: "not used" }
+    - id: retry
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 188, w: 220, h: 44, title: "unknown", sub: "process has ended" }
+      after:  { x: 164, y: 200, w: 116, h: 48, title: "unknown", sub: "none left" }
+    - id: index
+      kind: concrete
+      appears: after
+      before: { x: 164, y: 115, w: 116, h: 52, title: "" }
+      after:  { x: 164, y: 115, w: 116, h: 52, title: "Index", sub: "cgroup to pod" }
+    - id: agent
+      kind: concrete
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Agent", sub: "no name" }
+      after:  { x: 448, y: 115, w: 100, h: 52, title: "Agent", sub: "nightly-export" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: event }
+    - { from: event, to: agent }
+    - { from: index, to: agent }
+
+code:
+  go:
+    before:
+      file: whose.go
+      source: |
+        // whose.go: which pod opened this connection? Runs on every node, with the host's /proc.
+        type Event struct {
+            PID uint32
+            To  netip.AddrPort
+        }
+
+        var podInPath = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f_-]{27})`)
+
+        // PodOf returns the uid of the pod that the process belongs to.
+        func PodOf(pid uint32) (string, error) {
+            data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+            if err != nil {
+                return "", err // the process has already ended
+            }
+            m := podInPath.FindSubmatch(data)
+            if m == nil {
+                return "host", nil
+            }
+            return strings.ReplaceAll(string(m[1]), "_", "-"), nil
+        }
+
+        func Report(events <-chan Event) {
+            for e := range events {
+                pod, err := PodOf(e.PID)
+                if err != nil {
+                    pod = "unknown"
+                }
+                fmt.Println(pod, e.To)
+            }
+        }
+      roles: { event: [2, 5], proc: [10, 20], client: [10, 20], context: [10, 20], agent: [22, 30] }
+      change:
+        - { line: 13, replace: "        return \"process ended: \" + strconv.Itoa(int(pid)), nil // now the log at least says why" }
+    after:
+      file: whose.go
+      source: |
+        // whose.go: which pod opened this connection? Runs on every node, with the host's /sys/fs/cgroup.
+        type Event struct {
+            Cgroup uint64 // bpf_get_current_cgroup_id(), taken in the kernel at that moment
+            To     netip.AddrPort
+        }
+
+        var podInPath = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f_-]{27})`)
+
+        type seen struct {
+            pod string
+            at  time.Time
+        }
+
+        // Index knows the pod of each cgroup, also of those that were removed a while ago.
+        type Index map[uint64]seen
+
+        // Refresh runs once a second. The number of a cgroup is the inode of its directory.
+        func (ix Index) Refresh(now time.Time) error {
+            err := filepath.WalkDir("/sys/fs/cgroup", func(path string, d fs.DirEntry, err error) error {
+                if err != nil || !d.IsDir() {
+                    return nil // a directory may go away while we walk
+                }
+                m := podInPath.FindStringSubmatch(path)
+                info, err := d.Info()
+                if m == nil || err != nil {
+                    return nil
+                }
+                uid := strings.ReplaceAll(m[1], "_", "-")
+                ix[info.Sys().(*syscall.Stat_t).Ino] = seen{uid, now}
+                return nil
+            })
+            maps.DeleteFunc(ix, func(_ uint64, s seen) bool { return now.Sub(s.at) > 10*time.Minute })
+            return err
+        }
+
+        func (ix Index) PodOf(e Event) string {
+            if s, ok := ix[e.Cgroup]; ok {
+                return s.pod
+            }
+            return "host"
+        }
+      roles: { event: [2, 5], client: [2, 5], context: [2, 5], index: [18, 34], agent: [36, 41] }
+    again:
+      file: whose_test.go
+      source: |
+        // whose_test.go: needs root on Linux with cgroup v2
+        func TestNamesAPodThatIsGone(t *testing.T) {
+            const uid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+            dir := "/sys/fs/cgroup/kubepods-pod" + uid
+            if err := os.Mkdir(dir, 0o755); err != nil {
+                t.Fatal(err)
+            }
+            info, err := os.Stat(dir)
+            if err != nil {
+                t.Fatal(err)
+            }
+            e := Event{Cgroup: info.Sys().(*syscall.Stat_t).Ino}
+
+            ix := Index{}
+            if err := ix.Refresh(time.Now()); err != nil {
+                t.Fatal(err)
+            }
+            os.Remove(dir) // the pod ends before the agent reads the event
+
+            if got := ix.PodOf(e); got != uid {
+                t.Fatalf("pod is %q, want %q", got, uid)
+            }
+        }
+    cost:
+      before: { text: "2 of 6 events without a name", value: 0.7 }
+      after: { text: "every event has a pod", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: The usual choice
+      note: 'Most agents for Kubernetes nodes are written in Go. `cilium/ebpf` handles the kernel side, and `client-go` has informers that keep a list of the pods of this node in memory. The index here gives you a pod uid. The informer turns it into a namespace and a name.'
+      seenIn: '`cilium/ebpf`, `k8s.io/client-go/informers`. Tetragon and Inspektor Gadget are Go agents.'
+
+  python:
+    before:
+      file: whose.py
+      source: |
+        # whose.py: which pod opened this connection? Runs on every node, with the host's /proc.
+        @dataclass
+        class Event:
+            pid: int
+            to: str
+
+        POD_IN_PATH = re.compile(r"pod([0-9a-f]{8}[-_][0-9a-f_-]{27})")
+
+        def pod_of(pid: int) -> str:
+            """The uid of the pod that the process belongs to."""
+            path = Path(f"/proc/{pid}/cgroup").read_text()  # fails when the process has ended
+            found = POD_IN_PATH.search(path)
+            return found[1].replace("_", "-") if found else "host"
+
+        def report(events: Iterable[Event]) -> None:
+            for e in events:
+                try:
+                    pod = pod_of(e.pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    pod = "unknown"
+                print(pod, e.to)
+      roles: { event: [3, 5], proc: [9, 13], client: [9, 13], context: [9, 13], agent: [15, 21] }
+      change:
+        - { line: 20, replace: "            pod = f\"process ended: {e.pid}\"  # now the log at least says why" }
+    after:
+      file: whose.py
+      source: |
+        # whose.py: which pod opened this connection? Runs on every node, with the host's /sys/fs/cgroup.
+        @dataclass
+        class Event:
+            cgroup: int  # bpf_get_current_cgroup_id(), taken in the kernel at that moment
+            to: str
+
+        POD_IN_PATH = re.compile(r"pod([0-9a-f]{8}[-_][0-9a-f_-]{27})")
+        KEEP = 600  # seconds
+
+        class Index:
+            """Knows the pod of each cgroup, also of those that were removed a while ago."""
+
+            def __init__(self) -> None:
+                self._seen: dict[int, tuple[str, float]] = {}
+
+            def refresh(self, now: float) -> None:
+                """Runs once a second. The number of a cgroup is the inode of its directory."""
+                for path, _, _ in os.walk("/sys/fs/cgroup"):
+                    found = POD_IN_PATH.search(path)
+                    if not found:
+                        continue
+                    with suppress(FileNotFoundError):  # it may go away while we walk
+                        self._seen[os.stat(path).st_ino] = (found[1].replace("_", "-"), now)
+                self._seen = {k: v for k, v in self._seen.items() if now - v[1] <= KEEP}
+
+            def pod_of(self, e: Event) -> str:
+                return self._seen.get(e.cgroup, ("host", 0.0))[0]
+      roles: { event: [3, 5], client: [3, 5], context: [3, 5], index: [16, 24], agent: [26, 27] }
+    again:
+      file: test_whose.py
+      source: |
+        # test_whose.py: needs root on Linux with cgroup v2
+        def test_names_a_pod_that_is_gone():
+            uid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+            directory = Path(f"/sys/fs/cgroup/kubepods-pod{uid}")
+            directory.mkdir()
+            event = Event(cgroup=directory.stat().st_ino, to="203.0.113.7:443")
+
+            index = Index()
+            index.refresh(now=0.0)
+            directory.rmdir()  # the pod ends before the agent reads the event
+
+            assert index.pod_of(event) == uid
+    cost:
+      before: { text: "2 of 6 events without a name", value: 0.7 }
+      after: { text: "every event has a pod", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: For a closer look
+      note: 'Python is handy for a one-time search on one node, with BCC in a debug container. As an agent on every node it needs an image with compiler and headers. For the names of the pods there is the official `kubernetes` client with a `watch`.'
+      seenIn: '`bcc` tools with `--cgroupmap`. The package `kubernetes`.'
+
+  typescript:
+    before:
+      file: whose.ts
+      source: |
+        // whose.ts: which pod opened this connection? Runs on every node, with the host's /proc.
+        interface Event { pid: number; to: string }
+
+        const POD_IN_PATH = /pod([0-9a-f]{8}[-_][0-9a-f_-]{27})/;
+
+        /** The uid of the pod that the process belongs to. */
+        export function podOf(pid: number): string {
+          const path = readFileSync(`/proc/${pid}/cgroup`, "utf8"); // throws when the process has ended
+          const found = POD_IN_PATH.exec(path);
+          return found ? found[1].replaceAll("_", "-") : "host";
+        }
+
+        export async function report(events: AsyncIterable<Event>): Promise<void> {
+          for await (const e of events) {
+            let pod = "unknown";
+            try {
+              pod = podOf(e.pid);
+            } catch {}
+            console.log(pod, e.to);
+          }
+        }
+      roles: { event: [2, 2], proc: [7, 11], client: [7, 11], context: [7, 11], agent: [13, 21] }
+      change:
+        - { line: 15, replace: "    let pod = `process ended: ${e.pid}`; // now the log at least says why" }
+    after:
+      file: whose.ts
+      source: |
+        // whose.ts: which pod opened this connection? Runs on every node, with the host's /sys/fs/cgroup.
+        interface Event {
+          cgroup: bigint; // `cgroup` in bpftrace, taken in the kernel at that moment
+          to: string;
+        }
+
+        const POD_IN_PATH = /pod([0-9a-f]{8}[-_][0-9a-f_-]{27})/;
+        const KEEP_MS = 600_000;
+
+        /** Knows the pod of each cgroup, also of those that were removed a while ago. */
+        export class Index {
+          #seen = new Map<bigint, { pod: string; at: number }>();
+
+          /** Runs once a second. The number of a cgroup is the inode of its directory. */
+          refresh(now = Date.now()): void {
+            for (const path of readdirSync("/sys/fs/cgroup", { recursive: true, encoding: "utf8" })) {
+              const found = POD_IN_PATH.exec(path);
+              if (!found) continue;
+              const info = statSync(`/sys/fs/cgroup/${path}`, { bigint: true, throwIfNoEntry: false });
+              if (info?.isDirectory()) this.#seen.set(info.ino, { pod: found[1].replaceAll("_", "-"), at: now });
+            }
+            for (const [id, s] of this.#seen) if (now - s.at > KEEP_MS) this.#seen.delete(id);
+          }
+
+          podOf(e: Event): string {
+            return this.#seen.get(e.cgroup)?.pod ?? "host";
+          }
+        }
+      roles: { event: [2, 5], client: [2, 5], context: [2, 5], index: [15, 23], agent: [25, 27] }
+    again:
+      file: whose.test.ts
+      source: |
+        // whose.test.ts: needs root on Linux with cgroup v2
+        test("names a pod that is gone", () => {
+          const uid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+          const dir = `/sys/fs/cgroup/kubepods-pod${uid}`;
+          mkdirSync(dir);
+          const event = { cgroup: statSync(dir, { bigint: true }).ino, to: "203.0.113.7:443" };
+
+          const index = new Index();
+          index.refresh();
+          rmdirSync(dir); // the pod ends before the agent reads the event
+
+          assert.equal(index.podOf(event), uid);
+        });
+    cost:
+      before: { text: "2 of 6 events without a name", value: 0.7 }
+      after: { text: "every event has a pod", value: 0.05 }
+    lens:
+      need: 1
+      needLabel: Use bigint
+      note: 'A cgroup number is a 64-bit value, and a JavaScript number is exact only up to 2^53. Read the inode with `bigint: true`, and take care with `JSON.parse`, which turns large numbers into inexact ones. Print the number as text in the `bpftrace` script.'
+      seenIn: '`fs.statSync(path, { bigint: true })`. The package `@kubernetes/client-node`.'
+
+  rust:
+    before:
+      file: whose.rs
+      source: |
+        // whose.rs: which pod opened this connection? Runs on every node, with the host's /proc.
+        pub struct Event {
+            pub pid: u32,
+            pub to: SocketAddr,
+        }
+
+        /// The pod uid in a cgroup path, if there is one.
+        fn uid_in(path: &str) -> Option<String> {
+            let start = path.find("pod").filter(|_| path.contains("kubepods"))?;
+            let uid = path[start..].split("pod").find(|part| part.len() >= 36)?;
+            Some(uid.get(..36)?.replace('_', "-"))
+        }
+
+        pub fn pod_of(pid: u32) -> io::Result<String> {
+            let path = fs::read_to_string(format!("/proc/{pid}/cgroup"))?; // fails when the process has ended
+            Ok(uid_in(&path).unwrap_or_else(|| "host".into()))
+        }
+
+        pub fn report(events: impl Iterator<Item = Event>) {
+            for e in events {
+                let pod = pod_of(e.pid).unwrap_or_else(|_| "unknown".into());
+                println!("{pod} {}", e.to);
+            }
+        }
+      roles: { event: [2, 5], proc: [14, 17], client: [14, 17], context: [14, 17], agent: [19, 24] }
+      change:
+        - { line: 21, replace: "        let pod = pod_of(e.pid).unwrap_or_else(|_| format!(\"process ended: {}\", e.pid));" }
+    after:
+      file: whose.rs
+      source: |
+        // whose.rs: which pod opened this connection? Runs on every node, with the host's /sys/fs/cgroup.
+        pub struct Event {
+            pub cgroup: u64, // bpf_get_current_cgroup_id(), taken in the kernel at that moment
+            pub to: SocketAddr,
+        }
+
+        /// The pod uid in a cgroup path, if there is one.
+        fn uid_in(path: &str) -> Option<String> {
+            let start = path.find("pod").filter(|_| path.contains("kubepods"))?;
+            let uid = path[start..].split("pod").find(|part| part.len() >= 36)?;
+            Some(uid.get(..36)?.replace('_', "-"))
+        }
+
+        /// Knows the pod of each cgroup, also of those that were removed a while ago.
+        #[derive(Default)]
+        pub struct Index(HashMap<u64, (String, Option<Instant>)>);
+
+        impl Index {
+            /// Runs once a second. The number of a cgroup is the inode of its directory.
+            pub fn refresh(&mut self, now: Instant) {
+                self.walk(Path::new("/sys/fs/cgroup"), now);
+                self.0.retain(|_, (_, at)| at.is_some_and(|at| now - at < Duration::from_secs(600)));
+            }
+
+            fn walk(&mut self, dir: &Path, now: Instant) {
+                if let (Some(uid), Ok(info)) = (uid_in(&dir.to_string_lossy()), fs::metadata(dir)) {
+                    self.0.insert(info.ino(), (uid, Some(now)));
+                }
+                // A directory may go away while we walk, so errors only end this branch.
+                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        self.walk(&entry.path(), now);
+                    }
+                }
+            }
+
+            pub fn pod_of(&self, e: &Event) -> &str {
+                self.0.get(&e.cgroup).map_or("host", |(pod, _)| pod)
+            }
+        }
+      roles: { event: [2, 5], client: [2, 5], context: [2, 5], index: [20, 35], agent: [37, 39] }
+    again:
+      file: whose_test.rs
+      source: |
+        // whose_test.rs: needs root on Linux with cgroup v2
+        #[test]
+        fn names_a_pod_that_is_gone() -> io::Result<()> {
+            let uid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+            let dir = PathBuf::from(format!("/sys/fs/cgroup/kubepods-pod{uid}"));
+            fs::create_dir(&dir)?;
+            let event = Event { cgroup: fs::metadata(&dir)?.ino(), to: "203.0.113.7:443".parse().unwrap() };
+
+            let mut index = Index::default();
+            index.refresh(Instant::now());
+            fs::remove_dir(&dir)?; // the pod ends before the agent reads the event
+
+            assert_eq!(index.pod_of(&event), uid);
+            Ok(())
+        }
+    cost:
+      before: { text: "2 of 6 events without a name", value: 0.7 }
+      after: { text: "every event has a pod", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Small agent
+      note: 'A Rust agent with aya has a small binary and no garbage collector, which counts when it runs on every node. For the names of the pods there is `kube` with a `reflector` that keeps a local copy of the pods on this node.'
+      seenIn: '`aya`, `kube::runtime::reflector`, `MetadataExt::ino`.'
+
+walk:
+  - text: "A process in a pod calls connect(). The hook runs in the kernel of the node, which is shared by all pods. Pods, namespaces and labels do not exist there."
+    nodes: [client, context]
+    edges: [client>context]
+    role: context
+  - text: "The program asks for the cgroup of the current process and writes that number into the event. Nothing has to be looked up later for this, so it does not matter how long the process lives."
+    nodes: [context, event]
+    edges: [context>event]
+    role: event
+  - text: "Once a second the agent walks the cgroup directories. The path contains the uid of the pod, and the inode of the directory is the number in the event. Old entries stay for ten minutes."
+    nodes: [index]
+    edges: []
+    role: index
+  - text: "The event arrives. The agent finds the number in its index and has the pod, even if that pod has been gone for a while."
+    nodes: [event, index, agent]
+    edges: [event>agent, index>agent]
+    role: agent
+
+checks:
+  overview:
+    question: Why does an eBPF agent have to run on every node?
+    options:
+      - text: Each node has its own kernel, and a program sees only what passes the hooks of that kernel.
+        correct: true
+        why: Right. That is why such agents are deployed as a DaemonSet.
+      - text: The API server does not allow remote connections.
+        why: It does. But the events are in the kernels of the nodes, and nowhere else.
+      - text: Each pod needs an agent of its own.
+        why: One per node is enough, because all pods of a node share its kernel.
+  engineer:
+    question: Your agent reads events once a second and finds the pod through /proc/<pid>. Which events does it fail to name?
+    options:
+      - text: Those of processes that have ended by the time it looks, such as short commands in scripts.
+        correct: true
+        why: Right. Such commands are common in attacks and in broken jobs, so exactly the interesting ones are missing.
+      - text: Those of pods with several containers.
+        why: Each container has a cgroup below the one of the pod, so the path still names the pod.
+      - text: None. The kernel keeps /proc entries for a minute.
+        why: The entry goes as soon as the process has been collected by its parent. The number can even be given to a new process.
+  deep:
+    question: Pods that live for less than a second still have no name, although the agent refreshes its index every second. What closes this gap?
+    options:
+      - text: An event for each new cgroup, for example the tracepoint cgroup_mkdir, which carries its number and its path.
+        correct: true
+        why: Right. The kernel tells you when a cgroup appears. A walk can only find what is still there.
+      - text: A larger ring buffer.
+        why: No event is lost here. What is missing is the link between number and pod.
+      - text: Asking the API server for the cgroup number.
+        why: It knows nothing of cgroup numbers. They exist only on the node.
+
+reference:
+  roles:
+    - role: Kernel program
+      example: { go: "Event.Cgroup", python: "Event.cgroup", typescript: "Event.cgroup", rust: "Event::cgroup" }
+      job: Notes the cgroup number at the moment of the event.
+    - role: Index
+      example: { go: "Index.Refresh", python: "Index.refresh", typescript: "Index.refresh", rust: "Index::refresh" }
+      job: Connects cgroup numbers with pod uids, and remembers them for a while.
+    - role: Pod list
+      example: { go: "client-go informer", python: "kubernetes watch", typescript: "@kubernetes/client-node", rust: "kube reflector" }
+      job: Turns the uid into namespace, name and labels. Comes from the API server.
+  useWhen:
+    - You want to see connections, file access or program starts of all pods without changing an image.
+    - Events have to be charged to teams or namespaces.
+    - A pod is under suspicion, and you cannot trust what runs inside it.
+  avoidWhen:
+    - The question is about one application, and its own metrics or traces answer it.
+    - You have no control over the nodes. Some managed offers do not allow privileged pods.
+  tradeoffs:
+    - The agent sees everything on the node. Whoever takes it over sees everything too, so keep it small and restrict who can deploy to its namespace.
+    - Each event costs time in the pod that causes it. An agent on all nodes multiplies every wasteful hook.
+    - Hooks and fields must exist on all kernels in the cluster, also after the next node update.
+  lookalikes:
+    - name: Sidecar
+      how: One helper per pod. It sees one pod and has to be added to each. The agent sees all pods and is added once per node.
+    - name: Metrics from the kubelet
+      how: Totals per container, ready to use. They do not say which address a pod connected to.
+    - name: Service mesh
+      how: Knows requests and identities at the level of HTTP. eBPF hooks see system calls and packets, also of programs that avoid the proxy.
+---
+
+## [concept] Pods are a story the kernel does not know
+
+**The kernel gives you a cgroup number. Turning it into a pod is the agent's job, and it has to be done in time.**
+
+All pods on a node share one kernel. An eBPF program there sees every pod, and that is its great advantage. But the kernel knows only processes and <Term id="container-cgroup">cgroups</Term>. Names, namespaces and labels live in the API server.
+
+A <Term id="bpf-node-agent">node agent</Term> brings the two together. It runs on each node, collects the events, and looks up which pod is behind them.
+
+<Depth level={2}>
+The link between the two worlds is the cgroup path. The kubelet creates a directory for each pod, and the uid of the pod is part of its name. Below it, each container has a directory of its own. The <Term id="cgroup-id">cgroup id</Term> is a number that stands for one of these directories.
+</Depth>
+
+<Depth level={3}>
+The helper `bpf_get_current_cgroup_id()` returns the id of the cgroup in the v2 hierarchy to which the current process belongs. In user space you find the same number as the inode of the directory under `/sys/fs/cgroup`. On nodes that still use cgroup v1, all processes may share one v2 cgroup, and the number tells you nothing.
+</Depth>
+
+## [problem] An agent that looks later
+
+An agent records outgoing connections on each node. The kernel sends it the process number. The agent opens `/proc/<pid>/cgroup`, finds the uid of the pod in the path, and prints the line.
+
+For services that run for days, this works very well.
+
+<Depth level={2}>
+<Term id="procfs">/proc</Term> shows the present. The event describes the past. Between the two lie the ring buffer, the scheduler and the agent's own work, so a few milliseconds up to seconds.
+</Depth>
+
+<Depth level={3}>
+The agent runs in a pod too. To see the processes of the host it needs `hostPID: true` or a mount of the host's `/proc`. Without that, the numbers in the events refer to processes that do not exist in its own view.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** something on this node connects to an unknown address every night. Name the pod.
+
+The connection is in the log, five times. The pod is `unknown` each time. A script in some pod calls `dig`, which runs for 20 milliseconds. When the agent looks, the process is gone. The marked line makes the log more honest and does not find the pod.
+
+<Depth level={2}>
+Unknown is still the lucky case. Process numbers are used again. On a busy node a new process can have got the same number, and then the agent names the wrong pod.
+</Depth>
+
+<Depth level={3}>
+A faster agent makes the gap smaller and never closes it. Even an agent that looks within a millisecond loses to a process that has already ended when the event leaves the ring buffer.
+</Depth>
+
+## [morph] Take the number at the moment of the event
+
+Drag the slider. The event now carries the cgroup, which the program in the kernel asks for right then. The agent keeps an index from cgroup number to pod, and does not forget an entry as soon as the directory is gone.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+A cgroup lives as long as its container, which is far longer than a single command in it. That already solves most cases. The memory of ten minutes covers the rest: pods that end before the agent gets to their events.
+</Depth>
+
+<Depth level={3}>
+The index may also be filled from the other side. The container runtime knows the cgroup path of each container, and the API server knows the pods of this node. Agents often listen to all of these, because each is sometimes late.
+</Depth>
+
+## [walk] From a system call to a pod name
+
+Follow one connection with the numbered buttons.
+
+<Depth level={2}>
+The last step is missing in the code here: from the uid to a name. Ask the API server for the pods of this node only, with the field selector `spec.nodeName`, and keep them in memory with a watch. One request per event would bring the API server down.
+</Depth>
+
+<Depth level={3}>
+You can also do the filtering in the kernel. Put the cgroup numbers of interest into a map, and let the program return at once for all others. Programs of the cgroup type go further. They are attached to one directory and run only for the processes in it, for example at `connect()`.
+</Depth>
+
+## [again] The same search again
+
+The night passes. The log has the address and next to it the uid of the pod `nightly-export`, which had been deleted two minutes before anyone looked.
+
+<Depth level={2}>
+Give the agent what it needs and no more. It needs the capabilities `CAP_BPF` and `CAP_PERFMON`, plus `CAP_NET_ADMIN` if it handles packets. It needs mounts of `/sys/fs/bpf` for pins, `/sys/kernel/btf` for type information, and the host's `/sys/fs/cgroup`. Many agents simply run as privileged, which is easier and riskier.
+</Depth>
+
+<Depth level={3}>
+These capabilities exist since Linux 5.8. They are still a lot of power. A program that may read kernel memory can read the secrets of every pod on the node. Loading eBPF programs without any privilege is switched off on most distributions through `kernel.unprivileged_bpf_disabled`.
+</Depth>
+
+## [play] Whose connection is it?
+
+Six connections on one node. Choose what the kernel records and how the agent looks it up, then see which ones it can name.
+
+## [lens] How each language does it
+
+The kernel half is the same as in the earlier lessons. The agent around it is an ordinary program, and here the languages differ mostly in their Kubernetes libraries.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="performance-ebpf-in-kubernetes" />
+
+### The kernel half, in C
+
+```c
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+
+struct event { __u64 cgroup; __u32 pid; char comm[16]; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} events SEC(".maps");
+
+SEC("tracepoint/syscalls/sys_enter_connect")
+int on_connect(struct trace_event_raw_sys_enter *ctx) {
+    struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e)
+        return 0; // count this, as in the lesson on ring buffers
+
+    e->cgroup = bpf_get_current_cgroup_id();
+    e->pid = bpf_get_current_pid_tgid() >> 32;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
+```
+
+The address of the other side is left out here. It is in the memory of the process, behind the second argument, and `bpf_probe_read_user` copies it.
+
+### What else eBPF does on a node
+
+| Job | Usual way | With eBPF |
+|---|---|---|
+| Services | [kube-proxy writes rules](/kubernetes/services-and-kube-proxy/) for netfilter | a lookup in a map, at `connect()` or for each packet |
+| Network policy | rules per pod in netfilter | a program per pod at the tc hook |
+| Watching | an agent or a sidecar in each application | one agent for each node |
+| Stopping a process | a filter on system calls, fixed at the start | a program at a security hook, see [eBPF for security](/performance/ebpf-security/) |
+
+Cilium covers the first two and can replace kube-proxy.
