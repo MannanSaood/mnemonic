@@ -1,0 +1,532 @@
+---
+title: "Application patterns: ORM, N+1, pooling"
+track: databases
+group: Queries
+order: 26
+summary: A request occupies a database connection from the moment it takes one until it gives it back. That includes every round trip and every wait for something else. Shorten this time before you enlarge the pool.
+intent: Work out from two numbers whether a service will run out of connections, and fix the cause instead of the setting.
+changeRequest: Show each order in the customer's own currency. The rates service knows the exchange rates.
+languages: [go, python, typescript, rust]
+glossary: [db-hold-time, db-connection-pool, n-plus-one-queries, db-eager-loading, db-transaction-pooling, littles-law]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [databases/explain-plans-and-pagination, databases/isolation-levels-and-anomalies]
+skills: [databases, query-performance]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: databases-app-patterns-orm-pooling
+  scenarios:
+    - try: "Look at the start. Then raise the pool to 20."
+      notice: "100 requests a second at 76.5 ms each keep 7.7 connections busy. Five are too few and 20 are enough."
+    - try: "Predict, then double the traffic and raise the pool to 40."
+      notice: "Requests still fail. Now the database has no CPU left, and more connections cannot add any."
+    - try: "Load the lines with one query for all, and go back to a pool of 5."
+      notice: "The hold drops to 4.5 ms. Five connections are plenty."
+    - try: "Ask the rates service while holding the connection. Then after giving it back."
+      notice: "One call to a slow neighbour costs more than all 51 queries did. Moving it by a few lines makes it free."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: request
+      kind: client
+      before: { x: 10, y: 110, w: 110, h: 50, title: Request, sub: one page }
+      after:  { x: 10, y: 110, w: 110, h: 50, title: Request, sub: one page }
+    - id: hold
+      kind: context
+      before: { x: 160, y: 20, w: 390, h: 230, title: Connection, sub: held the whole time }
+      after:  { x: 180, y: 110, w: 140, h: 50, title: Connection, sub: held 4.5 ms }
+    - id: list
+      kind: concrete
+      before: { x: 180, y: 75, w: 160, h: 46, title: Orders, sub: 1 query }
+      after:  { x: 410, y: 80, w: 140, h: 46, title: Orders, sub: 1 query }
+    - id: lines
+      kind: concrete
+      before: { x: 365, y: 75, w: 165, h: 46, title: Lines, sub: 50 queries }
+      after:  { x: 410, y: 145, w: 140, h: 46, title: Lines, sub: 1 query for all }
+    - id: pool
+      kind: strategy
+      appears: after
+      before: { x: 180, y: 15, w: 140, h: 48, title: "" }
+      after:  { x: 180, y: 15, w: 140, h: 48, title: Pool, sub: "10, wait 2 s" }
+    - id: rates
+      kind: concrete
+      appears: change
+      before: { x: 180, y: 165, w: 350, h: 46, title: Rates, sub: another service while the connection waits }
+      after:  { x: 180, y: 210, w: 140, h: 46, title: Rates, sub: no connection }
+  edges:
+    - { from: request, to: pool }
+    - { from: request, to: hold }
+    - { from: hold, to: pool }
+    - { from: hold, to: list }
+    - { from: hold, to: lines }
+    - { from: request, to: rates }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: orders.go
+      source: |
+        func ListOrders(ctx context.Context, db *sql.DB, customer string) ([]Order, error) {
+        	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+        	if err != nil {
+        		return nil, err
+        	}
+        	defer tx.Rollback()
+
+        	orders, err := queryOrders(ctx, tx, customer) // LIMIT 50
+        	if err != nil {
+        		return nil, err
+        	}
+        	for i := range orders {
+        		orders[i].Lines, err = queryLines(ctx, tx, orders[i].ID)
+        		if err != nil {
+        			return nil, err
+        		}
+        	}
+        	return orders, nil
+        }
+      roles: { request: [1, 1], hold: [2, 6], list: [8, 11], lines: [12, 17] }
+      change:
+        - { after: 17, add: ["	if err := rates.Convert(ctx, orders); err != nil { // HTTP call", "		return nil, err", "	}"] }
+    after:
+      file: orders.go
+      source: |
+        db.SetMaxOpenConns(10)
+        db.SetMaxIdleConns(10)
+
+        func ListOrders(ctx context.Context, db *sql.DB, customer string) ([]Order, error) {
+        	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+        	defer cancel()
+
+        	orders, err := queryOrders(ctx, db, customer) // LIMIT 50
+        	if err != nil {
+        		return nil, err
+        	}
+        	// SELECT … FROM lines WHERE order_id = ANY($1)
+        	lines, err := queryLinesOf(ctx, db, ids(orders))
+        	if err != nil {
+        		return nil, err
+        	}
+        	attach(orders, lines)
+        	return orders, nil
+        }
+      roles: { request: [4, 6], hold: [8, 13], list: [8, 11], lines: [12, 17], pool: [1, 2], rates: [18, 18], take: [1, 6], first: [8, 11], second: [12, 16], give: [17, 18] }
+    again:
+      file: page.go
+      source: |
+        func OrdersPage(ctx context.Context, db *sql.DB, customer string) ([]Order, error) {
+        	orders, err := ListOrders(ctx, db, customer)
+        	if err != nil {
+        		return nil, err
+        	}
+        	// No connection is held here.
+        	if err := rates.Convert(ctx, orders); err != nil {
+        		log.Printf("rates: %v", err) // show the original currency
+        	}
+        	return orders, nil
+        }
+    cost:
+      before: { text: "held 276 ms · pool of 10 serves 36/s", value: 0.9 }
+      after: { text: held 4.5 ms · rates cost none, value: 0.12 }
+    lens:
+      need: 5
+      needLabel: Set the limits
+      note: '`sql.DB` is the pool. It opens as many connections as it likes unless you call `SetMaxOpenConns`, and it keeps only two idle ones by default, so set both. Waiting for a connection ends when the context does. A `Rows` value holds its connection until it is closed or read to the end.'
+      seenIn: '`db.Stats()` reports `WaitCount` and `WaitDuration`, which show how often and how long requests waited for a connection.'
+
+  python:
+    before:
+      file: orders.py
+      source: |
+        engine = create_engine(DATABASE_URL)
+
+        def list_orders(customer: str) -> list[OrderView]:
+            with Session(engine) as session:
+                orders = session.scalars(
+                    select(Order).where(Order.customer == customer).limit(50)
+                ).all()
+                views = [
+                    # reading o.lines runs a query for each order
+                    OrderView(o.id, o.cents, [line.sku for line in o.lines])
+                    for o in orders
+                ]
+                return views
+      roles: { request: [3, 3], hold: [4, 4], list: [5, 7], lines: [8, 12] }
+      change:
+        - { after: 12, add: ["        rates.convert(views)  # HTTP call"] }
+    after:
+      file: orders.py
+      source: |
+        engine = create_engine(DATABASE_URL, pool_size=10, max_overflow=0, pool_timeout=2)
+
+        def list_orders(customer: str) -> list[OrderView]:
+            with Session(engine) as session:
+                orders = session.scalars(
+                    select(Order)
+                    .where(Order.customer == customer)
+                    .options(selectinload(Order.lines))
+                    .limit(50)
+                ).all()
+                return [
+                    OrderView(o.id, o.cents, [line.sku for line in o.lines])
+                    for o in orders
+                ]
+      roles: { request: [3, 3], hold: [4, 4], list: [5, 7], lines: [8, 8], pool: [1, 1], rates: [11, 14], take: [1, 4], first: [5, 7], second: [8, 8], give: [11, 14] }
+    again:
+      file: page.py
+      source: |
+        def orders_page(customer: str) -> list[OrderView]:
+            views = list_orders(customer)
+            # The session is closed. No connection is held here.
+            try:
+                rates.convert(views)
+            except RatesUnavailable:
+                log.warning("rates unavailable, showing the original currency")
+            return views
+    cost:
+      before: { text: "held 276 ms · pool of 10 serves 36/s", value: 0.9 }
+      after: { text: held 4.5 ms · rates cost none, value: 0.12 }
+    lens:
+      need: 5
+      needLabel: Watch the ORM
+      note: 'In SQLAlchemy, reading `o.lines` runs a query when the lines are not loaded yet. `selectinload` fetches them for all orders at once. The engine has a pool of 5 with 10 more as overflow by default, and it waits 30 seconds for one. A session keeps its connection from the first query until the transaction ends.'
+      seenIn: 'Django has `select_related` for a join and `prefetch_related` for a second query. In SQLAlchemy, `lazy="raise"` on a relationship turns every hidden query into an error.'
+
+  typescript:
+    before:
+      file: orders.ts
+      source: |
+        const pool = new Pool();
+
+        export async function listOrders(customer: string): Promise<Order[]> {
+          const client = await pool.connect();
+          try {
+            const { rows: orders } = await client.query<Order>(
+              "SELECT id, cents FROM orders WHERE customer = $1 LIMIT 50", [customer]);
+            for (const o of orders) {
+              const { rows } = await client.query<Line>(
+                "SELECT order_id, sku FROM lines WHERE order_id = $1", [o.id]);
+              o.lines = rows;
+            }
+            return orders;
+          } finally {
+            client.release();
+          }
+        }
+      roles: { request: [3, 3], hold: [4, 5], list: [6, 7], lines: [8, 12] }
+      change:
+        - { after: 12, add: ["    await rates.convert(orders); // HTTP call"] }
+    after:
+      file: orders.ts
+      source: |
+        const pool = new Pool({ max: 10, connectionTimeoutMillis: 2000 });
+
+        export async function listOrders(customer: string): Promise<Order[]> {
+          const { rows: orders } = await pool.query<Order>(
+            "SELECT id, cents FROM orders WHERE customer = $1 LIMIT 50", [customer]);
+
+          const { rows: lines } = await pool.query<Line>(
+            "SELECT order_id, sku FROM lines WHERE order_id = ANY($1)", [orders.map((o) => o.id)]);
+
+          const byOrder = Map.groupBy(lines, (l) => l.order_id);
+          return orders.map((o) => ({ ...o, lines: byOrder.get(o.id) ?? [] }));
+        }
+      roles: { request: [3, 3], hold: [4, 8], list: [4, 5], lines: [7, 8], pool: [1, 1], rates: [11, 11], take: [1, 4], first: [4, 5], second: [7, 8], give: [10, 11] }
+    again:
+      file: page.ts
+      source: |
+        export async function ordersPage(customer: string): Promise<Order[]> {
+          const orders = await listOrders(customer);
+          // No connection is held here.
+          try {
+            await rates.convert(orders);
+          } catch (e) {
+            console.warn("rates unavailable, showing the original currency", e);
+          }
+          return orders;
+        }
+    cost:
+      before: { text: "held 276 ms · pool of 10 serves 36/s", value: 0.9 }
+      after: { text: held 4.5 ms · rates cost none, value: 0.12 }
+    lens:
+      need: 5
+      needLabel: Set the limits
+      note: 'With node-postgres, `pool.query` takes a connection for one query and returns it. Use `pool.connect` only for transactions, and always release in `finally`. The pool has 10 connections by default and waits for one forever, so set `connectionTimeoutMillis`. Each process has its own pool, and the database sees the sum.'
+      seenIn: 'Prisma has `include` for eager loading. The `dataloader` package collects single lookups made in one turn of the event loop into one query, which suits GraphQL resolvers.'
+
+  rust:
+    before:
+      file: orders.rs
+      source: |
+        pub async fn list_orders(pool: &PgPool, customer: &str) -> sqlx::Result<Vec<Order>> {
+            let mut conn = pool.acquire().await?;
+
+            let mut orders: Vec<Order> =
+                sqlx::query_as("SELECT id, cents FROM orders WHERE customer = $1 LIMIT 50")
+                    .bind(customer)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            for o in &mut orders {
+                o.lines = sqlx::query_as("SELECT order_id, sku FROM lines WHERE order_id = $1")
+                    .bind(o.id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            }
+            Ok(orders)
+        }
+      roles: { request: [1, 1], hold: [2, 2], list: [4, 8], lines: [9, 14] }
+      change:
+        - { after: 14, add: ["    rates::convert(&mut orders).await; // HTTP call"] }
+    after:
+      file: orders.rs
+      source: |
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect(&url)
+            .await?;
+
+        pub async fn list_orders(pool: &PgPool, customer: &str) -> sqlx::Result<Vec<Order>> {
+            let mut orders: Vec<Order> =
+                sqlx::query_as("SELECT id, cents FROM orders WHERE customer = $1 LIMIT 50")
+                    .bind(customer)
+                    .fetch_all(pool)
+                    .await?;
+            let ids: Vec<i64> = orders.iter().map(|o| o.id).collect();
+            let lines: Vec<Line> =
+                sqlx::query_as("SELECT order_id, sku FROM lines WHERE order_id = ANY($1)")
+                    .bind(&ids)
+                    .fetch_all(pool)
+                    .await?;
+            attach(&mut orders, lines);
+            Ok(orders)
+        }
+      roles: { request: [7, 7], hold: [8, 18], list: [8, 12], lines: [13, 18], pool: [1, 5], rates: [20, 20], take: [1, 7], first: [8, 12], second: [13, 18], give: [19, 20] }
+    again:
+      file: page.rs
+      source: |
+        pub async fn orders_page(pool: &PgPool, customer: &str) -> sqlx::Result<Vec<Order>> {
+            let mut orders = list_orders(pool, customer).await?;
+            // No connection is held here.
+            if let Err(e) = rates::convert(&mut orders).await {
+                tracing::warn!("rates unavailable, showing the original currency: {e}");
+            }
+            Ok(orders)
+        }
+    cost:
+      before: { text: "held 276 ms · pool of 10 serves 36/s", value: 0.9 }
+      after: { text: held 4.5 ms · rates cost none, value: 0.12 }
+    lens:
+      need: 4
+      needLabel: Mind the scope
+      note: 'A connection from `pool.acquire()` goes back when the variable is dropped, so its scope is its hold time. Passing `&PgPool` to a query borrows a connection for that query only. sqlx allows 10 connections and waits 30 seconds by default.'
+      seenIn: 'sqlx, `deadpool` and `bb8` are common pools. An `.await` on something other than the database, between `acquire` and the end of the scope, is the line to look for.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "The request asks the pool for a connection. If all are out it waits, for two seconds at most. Without that limit it might wait for ever."
+    nodes: [request, pool]
+    edges: [request>pool]
+    role: take
+  - text: "One query gets the 50 orders. One round trip."
+    nodes: [hold, list]
+    edges: [hold>list]
+    role: first
+  - text: "One more query gets the lines of all 50. The database does the same work it did for 50 queries, minus the overhead of starting each, and there is one round trip instead of 50."
+    nodes: [hold, lines]
+    edges: [hold>lines]
+    role: second
+  - text: "The connection is free again after a few milliseconds, and the next request can have it. What still needs doing, such as asking another service, happens without it."
+    nodes: [request, rates]
+    edges: [request>rates]
+    role: give
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "A service handles 200 requests a second. Each holds a database connection for 50 ms. How many connections are in use on average?"
+    options:
+      - text: "10"
+        correct: true
+        why: "Right. 200 × 0.05 = 10. Traffic comes in bursts, so the pool needs some more."
+      - text: "200, one for each request"
+        why: Each request needs one for only a twentieth of a second. Then the next request can have it.
+      - text: "4"
+        why: That is 200 divided by 50. Multiply the rate by the time in seconds.
+  engineer:
+    question: "Requests fail while waiting for a connection. The database is nearly idle. What do you look for first?"
+    options:
+      - text: Code that does something slow while it holds a connection, such as calling another service inside a transaction.
+        correct: true
+        why: Right. All connections are out and none of them is working. Something other than the database is taking the time.
+      - text: A missing index.
+        why: A slow query keeps the database busy. Here it has nothing to do.
+      - text: The pool is too small, so I double it.
+        why: That helps until the slow part gets slower. The connections would still be waiting for something else.
+  deep:
+    question: "Eight application servers share one PostgreSQL behind PgBouncer in transaction mode. A request runs SET statement_timeout = 500 outside a transaction, then a query. What can go wrong?"
+    options:
+      - text: The two statements may run on different server connections, and the setting stays on the first one for whoever comes next.
+        correct: true
+        why: Right. Use SET LOCAL inside the same transaction as the query. It ends with the transaction.
+      - text: Nothing. The setting belongs to the client connection.
+        why: The client is connected to the pooler. The setting lives in the server process behind it, and that one changes from transaction to transaction.
+      - text: PgBouncer rejects every SET.
+        why: It passes them on. That is what makes the mistake easy to miss.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Pool
+      example: "max 10, wait 2 s"
+      job: Lends out open connections, and makes the rest wait or fail.
+    - role: Hold
+      example: "take, 2 queries, give back"
+      job: The time a request keeps a connection. The number you want to be small.
+    - role: Loading strategy
+      example: "selectinload, include"
+      job: Decides whether related rows come with one query or with one for each row.
+  useWhen:
+    - "A pool: always, when a process serves more than one request at a time."
+    - "Loading related rows together: when a list shows something from each row's relations."
+    - "A pooler such as PgBouncer: when many processes, each with a pool of its own, add up to more than the database can take."
+  avoidWhen:
+    - "Eager loading by default for every relation. A page that shows only totals would then fetch every line."
+    - "A join over two lists at once. An order with 10 lines and 10 payments comes back as 100 rows."
+  tradeoffs:
+    - "A small pool makes requests wait in the application, where you can see it and set a limit. A large one makes queries wait inside the database, where they compete for CPU and memory."
+    - "A short wait limit turns a slow moment into errors. A long one lets requests pile up until callers have given up."
+    - "Reading outside one transaction can show the orders from one moment and the lines from a slightly later one. For a page that is fine. For an invoice, use one transaction and keep it short."
+  lookalikes:
+    - name: Pool deadlock
+      how: A request that holds one connection asks for a second. If all requests do that at once, nobody gets one.
+    - name: Slow query
+      how: Fills the pool too, and the database is busy meanwhile. Start with its plan.
+---
+
+## [concept] Application patterns: ORM, N+1, pooling
+
+**A request occupies a database connection from the moment it takes one until it gives it back. That includes every round trip and every wait for something else. Shorten this time before you enlarge the pool.**
+
+Opening a connection is slow, so a service keeps a few open and shares them. This is the <Term id="db-connection-pool">pool</Term>. When all are out, the next request waits.
+
+How many are out depends on two numbers. Multiply the requests per second by the seconds each one holds a connection. The second number is made in the application, by the way the code is written.
+
+<Depth level={2}>
+That product is <Term id="littles-law">Little's law</Term>. At 100 requests a second and a <Term id="db-hold-time">hold time</Term> of 80 ms, eight connections are busy on average.
+
+Two habits make the hold long. One is <Term id="n-plus-one-queries">N+1 queries</Term>, where a list of 50 costs 51 round trips. The other is doing something else while holding the connection, such as calling another service.
+</Depth>
+
+<Depth level={3}>
+In PostgreSQL each connection is a process on the server, with memory of its own. Past the number of queries that the cores and disks can really work on, more connections add switching and competition for locks, and no speed. That is why a small pool often gives a higher throughput than a big one.
+</Depth>
+
+## [problem] A page with fifty orders
+
+A shop shows customers their last orders, each with its lines. The code takes a connection, loads the orders, then goes through them and loads the lines of each.
+
+<Lang only="python">The loop is hidden. `o.lines` looks like an attribute, and the ORM runs a query when it is read for the first time.</Lang>
+
+On a laptop the page takes a few milliseconds. In production, with 1 ms to the database, it takes about 76 ms. That still feels fast.
+
+<Depth level={2}>
+Nobody feels 76 ms, but the connection does. It is held for all of that time, and it spends most of it waiting for the network. A pool of 10 can serve about 130 such pages a second.
+
+The lesson [Data access patterns](/software-architecture/data-access-patterns/) shows where such loops come from. Here the question is what they cost the other requests.
+</Depth>
+
+<Depth level={3}>
+The numbers of this lesson assume 1 ms for a round trip, 0.5 ms of database CPU for a small query and 2 ms for the one that gets all the lines. Measure your own. The proportions matter more than the values.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** show each order in the customer's own currency. The rates service knows the exchange rates.
+
+The developer adds the call at the end of the function, before the orders are returned. It takes 200 ms. The page becomes a bit slower and everybody accepts that.
+
+At lunchtime every page of the shop fails, including pages without orders. The message is a timeout while waiting for a connection. The database is nearly idle.
+
+<Depth level={2}>
+The call runs while the connection is still held. Each request now holds one for 276 ms, and a pool of 10 serves 36 requests a second. All pages share the pool, so all of them wait.
+</Depth>
+
+<Depth level={3}>
+If the rates service gets slower, the shop goes down with it. The same line in a transaction that has changed rows is worse. The row locks are held for just as long, and other transactions wait for them.
+</Depth>
+
+## [morph] Take it late, give it back early
+
+Drag the slider. The 50 queries become one, and the call to the rates service moves to where no connection is held.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+<Term id="db-eager-loading">Eager loading</Term> comes in two forms. A join returns everything in one query and repeats the order on each line. A second query with a list of ids repeats nothing and costs one more round trip. For lists, the second form is usually the better choice.
+
+Give the pool an upper limit and a limit for waiting. A clear error after two seconds is easier to live with than requests that pile up.
+</Depth>
+
+<Depth level={3}>
+The database sees the pools of all processes together. Eight servers with four processes and 10 connections each can open 320. PostgreSQL allows 100 by default. A pooler such as PgBouncer sits in between and lends out server connections per transaction, which is called <Term id="db-transaction-pooling">transaction pooling</Term>. Session features such as `SET`, advisory locks held by the session and `LISTEN` do not work reliably through it.
+</Depth>
+
+## [walk] Follow one request
+
+One page, from taking the connection to the work after giving it back. Step through it.
+
+<Depth level={3}>
+<Lang only="go">The two queries may use two different connections, because each is a call on `db`. If they must see the same moment, use a transaction with repeatable read around exactly these two.</Lang>
+<Lang only="python">The session commits nothing here. Closing it ends the transaction and returns the connection. Reading an unloaded attribute after that raises `DetachedInstanceError`, which is a useful alarm.</Lang>
+<Lang only="typescript">`Map.groupBy` needs Node.js 21 or newer. The two queries may use two different connections, because each is a call on `pool`.</Lang>
+<Lang only="rust">The two queries may use two different connections, because each gets the pool. To use one for both, begin a transaction and pass `&mut *tx`.</Lang>
+</Depth>
+
+## [again] Exchange rates, the second time
+
+The same call to the same service. It takes 200 ms again, and no connection waits for it.
+
+<Depth level={2}>
+If the rates service is down, the page shows the original currency. Pages that need no rates do not notice anything.
+</Depth>
+
+<Depth level={3}>
+Two hundred requests per second still mean 40 calls to the rates service at the same time. Those need a limit and a timeout of their own. A request that waits there costs little memory. One that waits with a connection takes something scarce away from everybody.
+</Depth>
+
+## [play] Run out of connections
+
+Fifty orders, four CPU cores, and a pool you can resize. Choose how the page loads its data and what it does while it holds a connection.
+
+## [lens] How each language holds a connection
+
+What differs is when the connection goes back: at the end of a transaction, a session, a call or a scope. Find that place first, then look at what happens before it.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="databases-app-patterns-orm-pooling" />
+
+### When requests wait for a connection
+
+| What you see | What it means | What to do |
+|---|---|---|
+| Connections all out, database idle | They are held while something else happens | Find the calls inside the hold, and move them out |
+| Connections all out, very many small queries | One query per row | Load the related rows together |
+| Connections all out, a few long queries | Slow queries | Read the plan, see [EXPLAIN and pagination](/databases/explain-plans-and-pagination/) |
+| Database at full CPU | The work itself is too much | Fewer or cheaper queries. A bigger pool makes it worse |
+| Connections all out, sessions "idle in transaction" | A transaction was begun and forgotten | End it in every path, and set `idle_in_transaction_session_timeout` |
