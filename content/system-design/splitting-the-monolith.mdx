@@ -1,0 +1,619 @@
+---
+title: "Splitting a monolith without stopping the business"
+track: system-design
+group: Building blocks
+order: 19
+summary: Move one capability at a time behind a router, and compare the new answers with the old ones before anyone depends on them. Sending requests back to the old code takes a second. The data written meanwhile does not come back by itself, so keep copying it to the old side until you are sure.
+intent: Every step of the move can be taken back within minutes, and you decide yourself when that ends.
+changeRequest: The new invoice service cannot take the load at month-end. Go back to the shop until it is fixed. No invoice may be missing.
+languages: [go, python, typescript, rust]
+glossary: [strangler-fig, parallel-run, reverse-sync, migration-point-of-no-return, dual-write, backfill, canary-release, transactional-outbox]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/microservice-boundaries]
+skills: [microservices, databases]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: system-design-splitting-the-monolith
+  scenarios:
+    - try: "Predict, then set both choices to New service and press Next day until something breaks. Switch back."
+      notice: "The requests are back at once. Three days of invoices are not, because only the new service has them."
+    - try: "Press Reset and do the same with New service, copied back."
+      notice: "The same failure on the same day, and nothing is missing."
+    - try: "Start again with Shop, and compare."
+      notice: "The rounding fault shows up on the first day, and no customer has seen a wrong amount."
+    - try: "Reach the button Delete the old code with 0 missing and 0 wrong amounts."
+      notice: "Compare, fix, move, copy back, and go back once. The month-end fault cannot be found by comparing. It needs the way back."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: pages
+      kind: client
+      before: { x: 8, y: 30, w: 100, h: 52, title: Shop pages, sub: open and save }
+      after:  { x: 8, y: 30, w: 100, h: 52, title: Shop pages, sub: open and save }
+    - id: route
+      kind: context
+      before: { x: 146, y: 14, w: 300, h: 244, title: Invoice route, sub: one switch for all }
+      after:  { x: 150, y: 30, w: 126, h: 52, title: Route, sub: two switches }
+    - id: shop
+      kind: concrete
+      before: { x: 168, y: 66, w: 256, h: 36, title: switch off · shop }
+      after:  { x: 420, y: 10, w: 130, h: 48, title: Shop, sub: stays complete }
+    - id: service
+      kind: concrete
+      before: { x: 168, y: 110, w: 256, h: 36, title: switch on · new service }
+      after:  { x: 420, y: 164, w: 130, h: 48, title: New service, sub: takes the writes }
+    - id: compare
+      kind: concrete
+      before: { x: 168, y: 154, w: 256, h: 36, title: nobody compares }
+      after:  { x: 150, y: 160, w: 126, h: 52, title: Compare, sub: tells the team }
+    - id: copy
+      kind: strategy
+      appears: after
+      before: { x: 420, y: 88, w: 130, h: 46, title: "" }
+      after:  { x: 420, y: 88, w: 130, h: 46, title: Copy back, sub: every new row }
+    - id: missing
+      kind: concrete
+      appears: change
+      before: { x: 168, y: 206, w: 256, h: 36, title: 600 invoices missing }
+      after:  { x: 420, y: 226, w: 130, h: 36, title: 0 missing }
+  edges:
+    - { from: pages, to: route }
+    - { from: route, to: shop }
+    - { from: route, to: service }
+    - { from: route, to: compare }
+    - { from: service, to: copy }
+    - { from: copy, to: shop }
+
+# ---------------------------------------------------------------- code
+
+code:
+  go:
+    before:
+      file: "invoices_route.go"
+      source: |
+        // invoices_route.go
+        // InvoicesRoute decides who serves invoices while they move out of the shop.
+        type InvoicesRoute struct {
+            shop, service Invoices
+            flags         Flags
+        }
+
+        func (r *InvoicesRoute) Create(ctx context.Context, inv Invoice) error {
+            if r.flags.On("invoices-service") {
+                return r.service.Create(ctx, inv)
+            }
+            return r.shop.Create(ctx, inv)
+        }
+
+        func (r *InvoicesRoute) Get(ctx context.Context, id string) (Invoice, error) {
+            if r.flags.On("invoices-service") {
+                return r.service.Get(ctx, id)
+            }
+            return r.shop.Get(ctx, id)
+        }
+      roles: { route: [8, 20], pages: [8, 15], missing: [8, 10], service: [10, 10], shop: [12, 12], compare: [17, 19] }
+      change:
+        - { line: 19, replace: "    inv, err := r.shop.Get(ctx, id)" }
+        - { after: 19, add: ["    if errors.Is(err, ErrNotFound) {", "        return r.service.Get(ctx, id) // asks the service that is down", "    }", "    return inv, err"] }
+    after:
+      file: "invoices_route.go"
+      source: |
+        // invoices_route.go
+        func (r *InvoicesRoute) Create(ctx context.Context, inv Invoice) error {
+            if r.flags.Value("invoices-writes") == "service" {
+                // saves the invoice and the message for CopyBack in one commit
+                return r.service.Create(ctx, inv)
+            }
+            return r.shop.Create(ctx, inv) // the service gets a copy the same way
+        }
+
+        func (r *InvoicesRoute) Get(ctx context.Context, id string) (Invoice, error) {
+            switch r.flags.Value("invoices-reads") {
+            case "service":
+                return r.service.Get(ctx, id)
+            case "compare":
+                go r.compare(context.WithoutCancel(ctx), id)
+            }
+            return r.shop.Get(ctx, id) // also while comparing
+        }
+
+        // compare runs after the customer has the old answer.
+        func (r *InvoicesRoute) compare(ctx context.Context, id string) {
+            old, oldErr := r.shop.Get(ctx, id)
+            now, nowErr := r.service.Get(ctx, id)
+            if old != now || (oldErr == nil) != (nowErr == nil) {
+                r.report.Mismatch(id, old, now)
+            }
+        }
+
+        // CopyBack keeps the shop complete. Put uses the invoice's ID as the key, so a
+        // repeat changes nothing, and it sends no message of its own.
+        func (r *InvoicesRoute) CopyBack(ctx context.Context, inv Invoice) error {
+            return r.shop.Put(ctx, inv)
+        }
+      roles: { route: [2, 18], pages: [2, 18], writes: [2, 8], service: [5, 5], shop: [7, 7], reads: [10, 18], compare: [14, 27], cmp: [21, 27], copy: [31, 33], missing: [31, 33], back: [31, 33] }
+    again:
+      file: "month-end · the log"
+      source: |
+        // month-end, the invoice service answers nothing
+        09:14  invoices-reads   service -> shop
+        09:14  invoices-writes  service -> shop
+        09:15  shop opens inv_7731, written yesterday by the service: found
+        09:16  copies still waiting: 0
+        invoices missing: 0     time to go back: 1 minute
+    cost:
+      before: { text: "600 invoices missing after going back", value: 0.9 }
+      after: { text: "0 missing · back in 1 minute · 1 copy job", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "Two values of the same small interface make the route easy to write. Start the comparison with `context.WithoutCancel`, because `net/http` cancels the request's context when the handler returns. Put a limit on the number of comparisons that run at once, or a slow new service fills the old process with goroutines."
+      seenIn: "`httputil.ReverseProxy` as the router in front of the old system. A feature flag client for the two switches."
+
+  python:
+    before:
+      file: "invoices_route.py"
+      source: |
+        # invoices_route.py
+        class InvoicesRoute:
+            """Decides who serves invoices while they move out of the shop."""
+
+            def __init__(self, shop: Invoices, service: Invoices, flags: Flags) -> None:
+                self.shop, self.service, self.flags = shop, service, flags
+
+            async def create(self, inv: Invoice) -> None:
+                if self.flags.on("invoices-service"):
+                    await self.service.create(inv)
+                else:
+                    await self.shop.create(inv)
+
+            async def get(self, invoice_id: str) -> Invoice:
+                if self.flags.on("invoices-service"):
+                    return await self.service.get(invoice_id)
+                return await self.shop.get(invoice_id)
+      roles: { route: [8, 17], pages: [8, 14], missing: [8, 10], service: [10, 10], shop: [12, 12], compare: [16, 17] }
+      change:
+        - { line: 17, replace: "        try:" }
+        - { after: 17, add: ["            return await self.shop.get(invoice_id)", "        except NotFound:", "            return await self.service.get(invoice_id)  # asks the service that is down"] }
+    after:
+      file: "invoices_route.py"
+      source: |
+        # invoices_route.py
+        class InvoicesRoute:
+            async def create(self, inv: Invoice) -> None:
+                if self.flags.value("invoices-writes") == "service":
+                    # saves the invoice and the message for copy_back in one commit
+                    await self.service.create(inv)
+                else:
+                    await self.shop.create(inv)  # the service gets a copy the same way
+
+            async def get(self, invoice_id: str) -> Invoice:
+                reads = self.flags.value("invoices-reads")
+                if reads == "service":
+                    return await self.service.get(invoice_id)
+                if reads == "compare":
+                    task = asyncio.create_task(self.compare(invoice_id))
+                    self.running.add(task)  # keep a reference until it is done
+                    task.add_done_callback(self.running.discard)
+                return await self.shop.get(invoice_id)  # also while comparing
+
+            async def compare(self, invoice_id: str) -> None:
+                """Runs beside the request. The customer gets the old answer."""
+                old, now = await asyncio.gather(
+                    self.shop.get(invoice_id), self.service.get(invoice_id), return_exceptions=True
+                )
+                if old != now:
+                    self.report.mismatch(invoice_id, old, now)
+
+            async def copy_back(self, inv: Invoice) -> None:
+                """Keeps the shop complete. The invoice's ID is the key, so a repeat
+                changes nothing, and put sends no message of its own."""
+                await self.shop.put(inv)
+      roles: { route: [3, 18], pages: [3, 18], writes: [3, 8], service: [6, 6], shop: [8, 8], reads: [10, 18], compare: [14, 26], cmp: [20, 26], copy: [28, 31], missing: [28, 31], back: [28, 31] }
+    again:
+      file: "month-end · the log"
+      source: |
+        # month-end, the invoice service answers nothing
+        09:14  invoices-reads   service -> shop
+        09:14  invoices-writes  service -> shop
+        09:15  shop opens inv_7731, written yesterday by the service: found
+        09:16  copies still waiting: 0
+        invoices missing: 0     time to go back: 1 minute
+    cost:
+      before: { text: "600 invoices missing after going back", value: 0.9 }
+      after: { text: "0 missing · back in 1 minute · 1 copy job", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "With `return_exceptions=True` a failure of the new service becomes a value that can be compared and reported, and no customer sees it. The event loop keeps only a weak reference to a task, so hold one yourself until the comparison has run. In Django, a database router can send single models to another database, which helps with the step before the split."
+      seenIn: "`asyncio.gather` for the comparison. `DATABASE_ROUTERS` in Django. Alembic migrations that move tables into their own schema first."
+
+  typescript:
+    before:
+      file: "invoicesRoute.ts"
+      source: |
+        // invoicesRoute.ts
+        /** Decides who serves invoices while they move out of the shop. */
+        export class InvoicesRoute {
+          constructor(
+            private readonly shop: Invoices,
+            private readonly service: Invoices,
+            private readonly flags: Flags,
+          ) {}
+
+          async create(inv: Invoice): Promise<void> {
+            const to = this.flags.on("invoices-service") ? this.service : this.shop;
+            await to.create(inv);
+          }
+
+          async get(id: string): Promise<Invoice | undefined> {
+            if (this.flags.on("invoices-service")) return this.service.get(id);
+            return this.shop.get(id);
+          }
+        }
+      roles: { route: [10, 18], pages: [10, 15], missing: [10, 12], service: [11, 11], shop: [11, 11], compare: [16, 17] }
+      change:
+        - { line: 17, replace: "    const found = await this.shop.get(id);" }
+        - { after: 17, add: ["    return found ?? this.service.get(id); // asks the service that is down"] }
+    after:
+      file: "invoicesRoute.ts"
+      source: |
+        // invoicesRoute.ts
+        export class InvoicesRoute {
+          constructor(private readonly deps: Deps) {}
+
+          async create(inv: Invoice): Promise<void> {
+            const { shop, service, flags } = this.deps;
+            // saves the invoice and the message for copyBack in one commit
+            if (flags.value("invoices-writes") === "service") return service.create(inv);
+            return shop.create(inv); // the service gets a copy the same way
+          }
+
+          async get(id: string): Promise<Invoice | undefined> {
+            const { shop, service, flags } = this.deps;
+            const reads = flags.value("invoices-reads");
+            if (reads === "service") return service.get(id);
+            if (reads === "compare") void this.compare(id); // not awaited, and it never rejects
+            return shop.get(id); // also while comparing
+          }
+
+          /** Runs beside the request. The customer gets the old answer. */
+          private async compare(id: string): Promise<void> {
+            const { shop, service, report } = this.deps;
+            const [old, now] = await Promise.allSettled([shop.get(id), service.get(id)]);
+            if (!isDeepStrictEqual(old, now)) report.mismatch(id, old, now);
+          }
+
+          /** Keeps the shop complete. The invoice's ID is the key, so a repeat changes nothing. */
+          async copyBack(inv: Invoice): Promise<void> {
+            await this.deps.shop.put(inv); // sends no message of its own
+          }
+        }
+      roles: { route: [5, 18], pages: [5, 18], writes: [5, 10], service: [8, 8], shop: [9, 9], reads: [12, 18], compare: [16, 25], cmp: [21, 25], copy: [28, 30], missing: [28, 30], back: [28, 30] }
+    again:
+      file: "month-end · the log"
+      source: |
+        // month-end, the invoice service answers nothing
+        09:14  invoices-reads   service -> shop
+        09:14  invoices-writes  service -> shop
+        09:15  shop opens inv_7731, written yesterday by the service: found
+        09:16  copies still waiting: 0
+        invoices missing: 0     time to go back: 1 minute
+    cost:
+      before: { text: "600 invoices missing after going back", value: 0.9 }
+      after: { text: "0 missing · back in 1 minute · 1 copy job", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "`Promise.allSettled` never rejects, so a broken new service cannot turn into an unhandled rejection in the old process. Compare with `isDeepStrictEqual` from `node:util`. The operator `===` on two objects from two sources is always false. Dates and amounts often differ only in form, a number here and a string there, so bring both answers into one shape first."
+      seenIn: "`isDeepStrictEqual` in `node:util`. Rewrites in a Next.js config or a proxy rule as the router, one path at a time."
+
+  rust:
+    before:
+      file: "invoices_route.rs"
+      source: |
+        // invoices_route.rs
+        /// Decides who serves invoices while they move out of the shop.
+        pub struct InvoicesRoute {
+            shop: Shop,
+            service: InvoiceService,
+            flags: Flags,
+        }
+
+        impl InvoicesRoute {
+            pub async fn create(&self, inv: &Invoice) -> Result<(), InvoiceError> {
+                if self.flags.on("invoices-service") {
+                    return self.service.create(inv).await;
+                }
+                self.shop.create(inv).await
+            }
+
+            pub async fn get(&self, id: &str) -> Result<Invoice, InvoiceError> {
+                if self.flags.on("invoices-service") {
+                    return self.service.get(id).await;
+                }
+                self.shop.get(id).await
+            }
+        }
+      roles: { route: [10, 22], pages: [10, 17], missing: [10, 12], service: [12, 12], shop: [14, 14], compare: [19, 21] }
+      change:
+        - { line: 21, replace: "        match self.shop.get(id).await {" }
+        - { after: 21, add: ["            // asks the service that is down", "            Err(InvoiceError::NotFound) => self.service.get(id).await,", "            found => found,", "        }"] }
+    after:
+      file: "invoices_route.rs"
+      source: |
+        // invoices_route.rs
+        impl InvoicesRoute {
+            pub async fn create(&self, inv: &Invoice) -> Result<(), InvoiceError> {
+                match self.flags.writes() {
+                    // saves the invoice and the message for copy_back in one commit
+                    Writes::Service => self.service.create(inv).await,
+                    // the service gets a copy the same way
+                    Writes::Shop => self.shop.create(inv).await,
+                }
+            }
+
+            pub async fn get(self: &Arc<Self>, id: &str) -> Result<Invoice, InvoiceError> {
+                match self.flags.reads() {
+                    Reads::Service => return self.service.get(id).await,
+                    Reads::Compare => {
+                        tokio::spawn(Arc::clone(self).compare(id.to_owned()));
+                    }
+                    Reads::Shop => {}
+                }
+                self.shop.get(id).await // also while comparing
+            }
+
+            /// Runs beside the request. The customer gets the old answer.
+            async fn compare(self: Arc<Self>, id: String) {
+                let old = self.shop.get(&id).await.ok();
+                let now = self.service.get(&id).await.ok();
+                if old != now {
+                    self.report.mismatch(&id, old, now);
+                }
+            }
+
+            /// Keeps the shop complete. The invoice's ID is the key, so a repeat
+            /// changes nothing, and `put` sends no message of its own.
+            pub async fn copy_back(&self, inv: &Invoice) -> Result<(), InvoiceError> {
+                self.shop.put(inv).await
+            }
+        }
+      roles: { route: [3, 21], pages: [3, 21], writes: [3, 10], service: [6, 6], shop: [8, 8], reads: [12, 21], compare: [15, 30], cmp: [24, 30], copy: [34, 36], missing: [34, 36], back: [34, 36] }
+    again:
+      file: "month-end · the log"
+      source: |
+        // month-end, the invoice service answers nothing
+        09:14  invoices-reads   service -> shop
+        09:14  invoices-writes  service -> shop
+        09:15  shop opens inv_7731, written yesterday by the service: found
+        09:16  copies still waiting: 0
+        invoices missing: 0     time to go back: 1 minute
+    cost:
+      before: { text: "600 invoices missing after going back", value: 0.9 }
+      after: { text: "0 missing · back in 1 minute · 1 copy job", value: 0.12 }
+    lens:
+      need: 3
+      needLabel: "Common"
+      note: "An enum for each switch says which stages exist, and `match` makes you handle all of them. When the last stage is reached, delete the variant `Shop` and the compiler lists every place that still knows the old way. `#[derive(PartialEq)]` is all the comparison needs. A spawned task has to own its data, hence the `Arc`."
+      seenIn: "`tokio::spawn` for the comparison. `tower::Service` layers as a router in front of old and new. `sqlx` migrations."
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: The pages keep calling the same route. It has one switch for reading and one for writing, so the two can move on different days.
+    nodes: [pages, route]
+    edges: [pages>route]
+    role: reads
+  - text: First the new service only shadows. The shop answers the customer, and beside the request both answers are fetched and compared. Differences go to the team.
+    nodes: [route, shop, compare]
+    edges: [route>shop, route>compare]
+    role: cmp
+  - text: When the answers agree, reads move to the new service, a few customers at first. Nothing is written there yet, so the switch can be turned back at any time.
+    nodes: [route, service]
+    edges: [route>service]
+    role: reads
+  - text: Then the writes move. The new service saves each invoice together with a message that it must be copied.
+    nodes: [route, service]
+    edges: [route>service]
+    role: writes
+  - text: The copy job brings each new invoice into the shop's database. The shop stays complete, and both switches can still go back. The move ends when you stop this job on purpose.
+    nodes: [service, copy, shop, missing]
+    edges: [service>copy, copy>shop]
+    role: back
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: A new service has taken all new invoices for a week. It fails, and the team points the router back at the old system. What does that not bring back?
+    options:
+      - text: The invoices of that week, unless they were copied to the old system all along.
+        correct: true
+        why: Right. The router moves requests. The data stays where it was written.
+      - text: The requests. A router cannot be turned back once customers use the new service.
+        why: That is the easy half. Changing the route takes seconds and works at any time.
+      - text: The old code, because it was replaced.
+        why: In a step-by-step move the old code stays in place until you delete it, and it still works.
+  engineer:
+    question: You compare old and new answers for two weeks, and they agree. You move reads and writes. A day later the new service breaks under the write load. What did the comparison miss, and why?
+    options:
+      - text: It checked answers to reads. How the new service behaves when it has to take every write was never tried.
+        correct: true
+        why: Right. A comparison proves what it compares. Move writes in small shares and keep the way back open for the rest.
+      - text: Two weeks are too short. A longer comparison would have found it.
+        why: The comparison sends no real writes to the new service, however long it runs. Time does not add the missing load.
+      - text: The comparison was wrong, since the answers should have differed.
+        why: The answers were right. The service failed for a different reason, the load of the writes.
+  deep:
+    question: During the move, some route instances already send writes to the new service and others still send them to the shop. Each side hands out the next invoice number from its own sequence. What goes wrong?
+    options:
+      - text: Both sides can give out the same number, and copying then overwrites one invoice with the other. Take numbers from one place, or give each side its own range.
+        correct: true
+        why: Right. A switch never flips everywhere at the same instant, so for a while there are two writers.
+      - text: Nothing. The copy job sorts it out, because it uses the invoice's ID as the key.
+        why: That is how the damage happens. Two different invoices with one ID look like a repeat of the same one.
+      - text: The numbers are unique, since each database guarantees it.
+        why: Each database guarantees it for its own rows. Neither knows what the other has given out.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Route
+      example: "InvoicesRoute, or a proxy rule"
+      job: The one place where a request is sent to old or new. The callers do not notice the move.
+    - role: Comparison
+      example: "compare(id)"
+      job: Asks both sides and reports differences. The customer always gets the old answer.
+    - role: Copy back
+      example: "CopyBack(inv)"
+      job: Keeps the old side complete after the writes have moved, so that it can take over again.
+    - role: Last step
+      example: "delete the shop's invoice code"
+      job: Ends the move. Until then you run and pay for both.
+  useWhen:
+    - An old system earns money every day, and one part of it needs its own releases, its own scaling or its own team.
+    - The part can be reached through a few calls, URLs or functions, so that a router fits in front of it.
+    - You can say what the split should improve, and how you will see it.
+  avoidWhen:
+    - The boundary is still a guess. Try it as a module inside the monolith first. Moving it is far cheaper there.
+    - The old system is small enough to replace in a few weeks, and a short pause is acceptable.
+    - Nobody has time to finish. A move that stops halfway leaves two systems and a copy job for good.
+  tradeoffs:
+    - Small steps take longer in total than a rewrite promises to. Each one is useful alone and can be taken back.
+    - For the length of the move you run two systems, one router and one or two copy jobs.
+    - The copy back costs work for code you will throw away. It is insurance against one bad day.
+    - Joins and transactions across the new line stop working. Each needs its own replacement.
+  lookalikes:
+    - name: Canary release
+      how: Also moves a small share first. Both versions use the same database, so going back needs no copy.
+    - name: Big rewrite
+      how: Builds everything, then switches once. The first real test comes on the last day.
+    - name: Online schema change
+      how: Uses the same order (write both, fill in, read new, drop old) for a column inside one database.
+    - name: Blue-green deployment
+      how: Two complete environments and a switch. If both share the data, going back is easy. If not, it has the same hole.
+---
+
+## [concept] Splitting a monolith without stopping the business
+
+**Put a router in front of the old system and move one capability at a time to new code. Requests can be sent back at any moment. Data cannot, so from the first write that only the new side has, keep a copy flowing back.**
+
+The old system earns money all through the move. So the question for every step is how you get out of it again. While the new service only answers reads, the way out is a switch. Once it also takes the writes, the switch alone brings customers back to a database that has stood still since that day.
+
+<Depth level={2}>
+Growing the new system around the old one, until little of the old one is left, is known as the <Term id="strangler-fig">strangler fig</Term>. The order is always similar. Copy the existing data. Let the new code answer in the shadow and compare, which is a <Term id="parallel-run">parallel run</Term>. Move the reads. Move the writes, with <Term id="reverse-sync">copying back</Term>. Delete the old code. Each step has its own test of success and its own way back.
+</Depth>
+
+<Depth level={3}>
+The day the copy back stops is the <Term id="migration-point-of-no-return">point of no return</Term>. Every move has one. If you do not plan the copy, it comes unnoticed with the first write. Then the team learns about it on the day it wants to go back. It is worth a date in the calendar and a sentence about what must be true before it.
+</Depth>
+
+## [problem] One switch for everything
+
+A shop moves its invoices into a service of their own. The team has copied the old invoices, written the service, and put a route in front with a feature flag. Flag on, the new service does it. Flag off, the shop does it. It looks careful, and the team has tried the flag in both directions on the test system.
+
+<Depth level={2}>
+On a test system nobody writes 200 invoices a day. The flag was tried with an empty week between on and off. Reading and writing also sit on the same flag, so the first day with real traffic tests the answers, the load and the data all at once.
+</Depth>
+
+<Depth level={3}>
+The choice of what to move first is sound. Invoices have few callers, a clear owner and a table that mostly receives new rows. How to find such a part is the subject of [Where to cut a service boundary](/system-design/microservice-boundaries/). This lesson starts when the line is drawn.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the new invoice service cannot take the load at month-end. Go back to the shop until it is fixed. No invoice may be missing.
+
+The flag goes off, and requests reach the shop a second later. Support calls ten minutes after that. The invoices of the last three days are not there, 600 of them. The marked lines are the quick answer. If the shop does not have the invoice, ask the service. That service is the one that has just broken down.
+
+<Depth level={2}>
+The team can now copy three days by hand under pressure, or leave the broken service on. Both are bad, and both come from a decision nobody noticed. On the day the flag went on, the shop stopped being a system you could return to.
+</Depth>
+
+<Depth level={3}>
+The fallback also hides the damage in normal operation. Every list, report and export in the shop that reads the table directly still lacks the 600 rows, because only this one lookup knows the trick.
+</Depth>
+
+## [morph] Two switches and a way back
+
+Drag the slider. The single switch becomes two, one for reading and one for writing. A comparison appears beside the route. The new piece in the middle is the copy job, from the new service back to the shop. The arrow into the shop is what makes going back possible.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Writing to both sides from the route looks simpler than a copy job. It is a <Term id="dual-write">dual write</Term>, and when the second write fails, the two sides differ and nothing remembers it. Let one side own the write, and pass it on through an [outbox](/distributed-systems/sagas-and-outbox/). The copy may be a few seconds late. None is lost.
+</Depth>
+
+<Depth level={3}>
+Two copy jobs, one in each direction, can feed each other. The copy that arrives must be stored without being announced as a new change, which is why the code uses `put` and not `create`. If invoices can also change, send a version along and ignore a copy that is older than what is there, because messages can arrive out of order.
+</Depth>
+
+## [walk] Follow the move from start to end
+
+Five steps, spread over weeks. Step through them with the numbered buttons.
+
+<Depth level={2}>
+Moving reads to "a few customers at first" is a [canary](/reliability/release-engineering-and-canarying/), chosen by customer and not by request. Otherwise one customer sees the old and the new answer in turn. A comparison also finds false alarms. The copy is a little late, so an invoice written a second ago exists on one side only. Compare only rows that are older than the delay.
+</Depth>
+
+## [again] The same bad day, one month later
+
+The new service breaks down at month-end. The team turns both switches back. The shop has every invoice, including the ones the service took this morning, because the copy job has brought them over. The team fixes the overload in peace and goes forward again the week after.
+
+<Depth level={2}>
+Look at the copy job before you turn the switch. If copies are still waiting, stop the writes for a minute and let the job finish. Its delay is the one number that says whether the way back is open, so put it on the dashboard of the move and raise an alert when it grows.
+</Depth>
+
+<Depth level={3}>
+If the new service is completely down, waiting copies may be stuck in its outbox. Those invoices come back when its database does. Keep the outbox readable without the service, for example by letting the copy job read the table directly. Then a broken program does not close the way back.
+</Depth>
+
+## [play] Move the invoices
+
+The new service has two faults, and you do not know them yet. Decide each day who shows invoices and who saves them. The rows show which database holds which day, and what your customers find.
+
+## [lens] How each language does it
+
+The route is ordinary code in every language. The part that differs is running the comparison beside the request, so that a slow or broken new service cannot harm the customer who gets the old answer.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Old and new are often written in different languages. Then the route moves into a proxy in front of both, and it switches on the URL. The rule stays the same, one switch for reads (GET) and one for writes.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-splitting-the-monolith" />
+
+### What does each step prove, and how do you get back?
+
+| Step | What it proves | Way back |
+|---|---|---|
+| Copy the old data | Every row fits into the new model | Delete the copy |
+| Compare in the shadow | The new answers are right | Switch the comparison off |
+| Move the reads | It handles the read load | Turn one switch |
+| Move the writes, copy back | It handles the writes | Turn both switches |
+| Stop the copy, delete the old code | The move is over | None |
+
+### Do the split inside the monolith first
+
+The data is the hard part, and you can practise without a network. Give the invoices their own schema, with their own database user, inside the old database. Everything that reaches across the line now fails in a test and not in production. You will usually find these four.
+
+| What crosses the line | What replaces it |
+|---|---|
+| A join with customers | A call for the customer's name, or [a copy of it](/software-architecture/data-ownership/) |
+| A foreign key to orders | The order's ID as a plain value, and a rule for deleted orders |
+| One transaction for order and invoice | Two steps and [a plan for undoing the first](/software-architecture/workflows-and-sagas/) |
+| A report over all tables | A reporting database that both sides feed |
