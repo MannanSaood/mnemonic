@@ -1,0 +1,631 @@
+---
+title: Reconciliation loops
+track: distributed-systems
+group: Failure and retries
+order: 27
+summary: A controller that compares what should exist with what does exist, and acts on the difference, needs no memory of its own work. It survives lost messages and restarts, if its list includes unfinished work and its actions are safe to repeat.
+intent: Keep a group of outside resources right by comparing and correcting, so that a crash or a lost message costs one pass.
+changeRequest: Twice last month a stopped machine was never replaced. Check the fleet every minute. The new machine image takes four minutes to boot.
+languages: [go, python, typescript, rust]
+glossary: [desired-state, reconcile-loop, level-triggered, edge-triggered, idempotent-operation, exponential-backoff, ds-actuation-delay, ds-drift]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [distributed-systems/reliable-links-and-idempotency]
+skills: [distributed-systems, operations]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground
+playground:
+  model: distributed-systems-reconciliation-loops
+  scenarios:
+    - try: "Predict, then kill two machines and run five minutes."
+      notice: "The controller that counts ready machines orders two more every minute until the first ones have booted. It orders eight to replace two, and then deletes the surplus."
+    - try: "Reset. Switch the messages off, kill two and run five minutes."
+      notice: "The controller with a count in memory still believes that it has six. It will stay at four until somebody looks."
+    - try: "Reset. Kill two, run one minute, restart the controllers and run five more."
+      notice: "The one with a memory counts four ready machines when it starts, and orders two that were already on their way. It ends with eight and keeps paying for them."
+    - try: "Reset. Let the provider's list be two minutes old, kill two and run five minutes."
+      notice: "The comparing controller does not see its own orders yet and repeats them. The names are taken, so the provider refuses, and nothing is bought twice."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 8, y: 104, w: 112, h: 56, title: Message, sub: machine lost }
+      after:  { x: 8, y: 104, w: 112, h: 56, title: Wake-up, sub: timer, message }
+    - id: context
+      kind: context
+      before: { x: 190, y: 14, w: 358, h: 244, title: Fleet, sub: acts on messages }
+      after:  { x: 200, y: 104, w: 146, h: 56, title: Reconcile, sub: compare and act }
+    - id: strategy
+      kind: strategy
+      appears: after
+      before: { x: 200, y: 14, w: 146, h: 52, title: "" }
+      after:  { x: 200, y: 14, w: 146, h: 52, title: Wanted, sub: render-0 to 5 }
+    - id: observed
+      kind: concrete
+      before: { x: 216, y: 78, w: 306, h: 44, title: count = 6, sub: kept in memory }
+      after:  { x: 430, y: 104, w: 120, h: 56, title: Provider, sub: all machines }
+    - id: act
+      kind: concrete
+      before: { x: 216, y: 138, w: 306, h: 44, title: create, sub: a new random name }
+      after:  { x: 200, y: 202, w: 146, h: 52, title: Create, sub: by fixed name }
+    - id: change
+      kind: concrete
+      appears: change
+      before: { x: 216, y: 198, w: 306, h: 44, title: recount, sub: ready ones each minute }
+      after:  { x: 430, y: 202, w: 120, h: 52, title: Repeat, sub: name is taken }
+  edges:
+    - { from: client, to: context, label: wakes }
+    - { from: strategy, to: context }
+    - { from: observed, to: context, label: list }
+    - { from: context, to: act }
+    - { from: act, to: change }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: fleet.go
+      source: |
+        // fleet.go: replace render machines that stop
+        type Fleet struct {
+            cloud Cloud
+            want  int
+            count int // the machines we think we have
+        }
+
+        func (f *Fleet) Start(ctx context.Context) error {
+            machines, err := f.cloud.List(ctx, "render-")
+            if err != nil {
+                return err
+            }
+            f.count = countReady(machines)
+            return f.fill(ctx)
+        }
+
+        // OnStopped runs once for each "machine stopped" message.
+        func (f *Fleet) OnStopped(ctx context.Context) error {
+            f.count--
+            return f.fill(ctx)
+        }
+
+        func (f *Fleet) fill(ctx context.Context) error {
+            for ; f.count < f.want; f.count++ {
+                if err := f.cloud.Create(ctx, "render-"+uuid.NewString()); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }
+      roles: { client: [17, 21], context: [2, 6], observed: [5, 5], act: [23, 29], change: [8, 14] }
+      change:
+        - { after: 17, add: ['// Check runs every minute, in case a message was lost.', 'func (f *Fleet) Check(ctx context.Context) error {', '    machines, err := f.cloud.List(ctx, "render-")', '    if err != nil {', '        return err', '    }', '    f.count = countReady(machines)', '    return f.fill(ctx)', '}', ''] }
+    after:
+      file: controller.go
+      source: |
+        // controller.go: make the provider's list match the names we want
+        func (c *Controller) Reconcile(ctx context.Context) error {
+            want, err := c.config.Machines(ctx)
+            if err != nil {
+                return err
+            }
+            machines, err := c.cloud.List(ctx, "render-") // starting ones too
+            if err != nil {
+                return err
+            }
+            extra := map[string]bool{}
+            for _, m := range machines {
+                extra[m.Name] = true
+            }
+            for i := range want {
+                name := fmt.Sprintf("render-%d", i)
+                if extra[name] {
+                    delete(extra, name) // wanted and present
+                    continue
+                }
+                if err := c.cloud.Create(ctx, name); err != nil && !errors.Is(err, ErrExists) {
+                    return err
+                }
+            }
+            for name := range extra {
+                if err := c.cloud.Delete(ctx, name); err != nil && !errors.Is(err, ErrNotFound) {
+                    return err
+                }
+            }
+            return nil
+        }
+
+        // Run makes a pass at the start, on every message, and at least once a minute.
+        func (c *Controller) Run(ctx context.Context, wake <-chan struct{}) {
+            for ctx.Err() == nil {
+                if err := c.Reconcile(ctx); err != nil {
+                    slog.Error("reconcile", "err", err) // the next pass tries again
+                }
+                select {
+                case <-ctx.Done():
+                case <-wake:
+                case <-time.After(time.Minute):
+                }
+            }
+        }
+      roles: { client: [33, 42], context: [2, 30], strategy: [3, 6], observed: [7, 13], act: [15, 30], wake: [33, 42], create: [15, 22], remove: [25, 27] }
+    again:
+      file: controller_test.go
+      source: |
+        // controller_test.go: two machines stop, nobody is told, and the controller restarts
+        func TestOrdersOnlyWhatIsMissing(t *testing.T) {
+            cloud := newFakeCloud("render-0", "render-1", "render-2", "render-3")
+            for range 4 { // four minutes, while the new ones boot
+                c := &Controller{cloud: cloud, config: fixed(6)} // new each time: no memory
+                if err := c.Reconcile(t.Context()); err != nil {
+                    t.Fatal(err)
+                }
+            }
+            if cloud.created != 2 {
+                t.Fatalf("created %d machines, want 2", cloud.created)
+            }
+        }
+    cost:
+      before: { text: 8 machines ordered to replace 2, value: 0.85 }
+      after: { text: 2 machines ordered to replace 2, value: 0.15 }
+    lens:
+      need: 4
+      needLabel: Common
+      note: 'Many controllers are written in Go. A `select` over a wake-up channel and a timer is the whole scheduler. Give the wake-up channel a buffer of one and send without blocking, so that a burst of messages becomes one pass. For objects in Kubernetes, use controller-runtime.'
+      seenIn: '`reconcile.Reconciler` in controller-runtime, the interface that Kubernetes operators written in Go implement.'
+
+  python:
+    before:
+      file: fleet.py
+      source: |
+        # fleet.py: replace render machines that stop
+        class Fleet:
+            def __init__(self, cloud: Cloud, want: int) -> None:
+                self.cloud = cloud
+                self.want = want
+                self.count = 0  # the machines we think we have
+
+            def start(self) -> None:
+                self.count = count_ready(self.cloud.list("render-"))
+                self.fill()
+
+            def on_stopped(self) -> None:
+                """Runs once for each "machine stopped" message."""
+                self.count -= 1
+                self.fill()
+
+            def fill(self) -> None:
+                while self.count < self.want:
+                    self.cloud.create(f"render-{uuid.uuid4()}")
+                    self.count += 1
+      roles: { client: [12, 15], context: [2, 6], observed: [6, 6], act: [17, 20], change: [8, 10] }
+      change:
+        - { after: 10, add: ['', '    def check(self) -> None:', '        """Runs every minute, in case a message was lost."""', '        self.count = count_ready(self.cloud.list("render-"))', '        self.fill()'] }
+    after:
+      file: controller.py
+      source: |
+        # controller.py: make the provider's list match the names we want
+        def reconcile(cloud: Cloud, config: Config) -> None:
+            want = {f"render-{i}" for i in range(config.machines())}
+            have = {m.name for m in cloud.list("render-")}  # starting ones too
+            for name in sorted(want - have):
+                with suppress(AlreadyExists):
+                    cloud.create(name)
+            for name in sorted(have - want):
+                with suppress(NotFound):
+                    cloud.delete(name)
+
+
+        def run(cloud: Cloud, config: Config, wake: threading.Event) -> None:
+            """A pass at the start, on every message, and at least once a minute."""
+            while True:
+                wake.clear()
+                try:
+                    reconcile(cloud, config)
+                except CloudError:
+                    log.exception("reconcile")  # the next pass tries again
+                wake.wait(timeout=60)
+      roles: { client: [13, 21], context: [2, 10], strategy: [3, 3], observed: [4, 4], act: [5, 10], wake: [13, 21], create: [5, 7], remove: [8, 10] }
+    again:
+      file: test_controller.py
+      source: |
+        # test_controller.py: two machines stop, nobody is told, and the controller restarts
+        def test_orders_only_what_is_missing():
+            cloud = FakeCloud("render-0", "render-1", "render-2", "render-3")
+            for _ in range(4):  # four minutes, while the new ones boot
+                reconcile(cloud, FixedConfig(machines=6))  # carries nothing over
+            assert cloud.created == ["render-4", "render-5"]
+    cost:
+      before: { text: 8 machines ordered to replace 2, value: 0.85 }
+      after: { text: 2 machines ordered to replace 2, value: 0.15 }
+    lens:
+      need: 3
+      needLabel: Useful
+      note: 'Two sets and two subtractions are the comparison. `threading.Event` works as the wake-up: `wait(timeout=60)` returns on a message or after a minute. Clear it before the pass. If you cleared it after, a message that came during the pass would be lost until the timer.'
+      seenIn: '`kopf`, a framework for Kubernetes operators in Python, whose timers call a handler for an object at a fixed interval.'
+
+  typescript:
+    before:
+      file: fleet.ts
+      source: |
+        // fleet.ts: replace render machines that stop
+        export class Fleet {
+          private count = 0; // the machines we think we have
+
+          constructor(private cloud: Cloud, private want: number) {}
+
+          async start(): Promise<void> {
+            this.count = countReady(await this.cloud.list("render-"));
+            await this.fill();
+          }
+
+          /** Runs once for each "machine stopped" message. */
+          async onStopped(): Promise<void> {
+            this.count--;
+            await this.fill();
+          }
+
+          private async fill(): Promise<void> {
+            while (this.count < this.want) {
+              this.count++;
+              await this.cloud.create(`render-${crypto.randomUUID()}`);
+            }
+          }
+        }
+      roles: { client: [12, 16], context: [2, 5], observed: [3, 3], act: [18, 21], change: [7, 10] }
+      change:
+        - { after: 12, add: ['  async check(): Promise<void> { // every minute, in case a message was lost', '    this.count = countReady(await this.cloud.list("render-"));', '    await this.fill();', '  }', ''] }
+    after:
+      file: controller.ts
+      source: |
+        // controller.ts: make the provider's list match the names we want
+        export async function reconcile(cloud: Cloud, config: Config): Promise<void> {
+          const machines = await config.machines();
+          const want = new Set(Array.from({ length: machines }, (_, i) => `render-${i}`));
+          const have = new Set((await cloud.list("render-")).map((m) => m.name)); // starting ones too
+          for (const name of want) {
+            if (!have.has(name)) await cloud.create(name).catch(ignore("AlreadyExists"));
+          }
+          for (const name of have) {
+            if (!want.has(name)) await cloud.delete(name).catch(ignore("NotFound"));
+          }
+        }
+
+        /** Swallows one expected error code and passes on every other error. */
+        const ignore = (code: string) => (err: unknown): void => {
+          if (!(err instanceof CloudError) || err.code !== code) throw err;
+        };
+
+        /** A pass at the start, on every message, and at least once a minute. */
+        export async function run(cloud: Cloud, config: Config, wake: EventEmitter, signal: AbortSignal) {
+          while (!signal.aborted) {
+            const done = new AbortController();
+            const opts = { signal: AbortSignal.any([signal, done.signal]) };
+            const next = Promise.race([once(wake, "wake", opts), sleep(60_000, undefined, opts)]).catch(() => {});
+            await reconcile(cloud, config).catch((err) => console.error("reconcile", err));
+            await next;
+            done.abort(); // stop the one that lost the race
+          }
+        }
+      roles: { client: [19, 26], context: [2, 10], strategy: [3, 4], observed: [5, 5], act: [6, 10], wake: [19, 26], create: [6, 7], remove: [9, 10] }
+    again:
+      file: controller.test.ts
+      source: |
+        // controller.test.ts: two machines stop, nobody is told, and the controller restarts
+        test("orders only what is missing", async () => {
+          const cloud = new FakeCloud(["render-0", "render-1", "render-2", "render-3"]);
+          for (let minute = 0; minute < 4; minute++) { // while the new ones boot
+            await reconcile(cloud, { machines: async () => 6 }); // carries nothing over
+          }
+          assert.deepEqual(cloud.created, ["render-4", "render-5"]);
+        });
+    cost:
+      before: { text: 8 machines ordered to replace 2, value: 0.85 }
+      after: { text: 2 machines ordered to replace 2, value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'Avoid `setInterval` with an async function. It starts the next pass even if the last one is still running, and two passes then act on the same old list. Await the pass and then sleep, as here. The wait is set up before the pass, so a message that arrives during the pass is kept.'
+      seenIn: '`events.once` and the promise version of `setTimeout` in `node:timers/promises`, both of which accept an `AbortSignal`.'
+
+  rust:
+    before:
+      file: fleet.rs
+      source: |
+        // fleet.rs: replace render machines that stop
+        pub struct Fleet<C: Cloud> {
+            cloud: C,
+            want: usize,
+            count: usize, // the machines we think we have
+        }
+
+        impl<C: Cloud> Fleet<C> {
+            pub async fn start(&mut self) -> Result<(), CloudError> {
+                self.count = count_ready(&self.cloud.list("render-").await?);
+                self.fill().await
+            }
+
+            /// Runs once for each "machine stopped" message.
+            pub async fn on_stopped(&mut self) -> Result<(), CloudError> {
+                self.count = self.count.saturating_sub(1);
+                self.fill().await
+            }
+
+            async fn fill(&mut self) -> Result<(), CloudError> {
+                while self.count < self.want {
+                    self.cloud.create(&format!("render-{}", Uuid::new_v4())).await?;
+                    self.count += 1;
+                }
+                Ok(())
+            }
+        }
+      roles: { client: [14, 17], context: [2, 6], observed: [5, 5], act: [20, 25], change: [9, 11] }
+      change:
+        - { after: 14, add: ['    pub async fn check(&mut self) -> Result<(), CloudError> { // every minute', '        self.count = count_ready(&self.cloud.list("render-").await?);', '        self.fill().await', '    }', ''] }
+    after:
+      file: controller.rs
+      source: |
+        // controller.rs: make the provider's list match the names we want
+        pub async fn reconcile(cloud: &impl Cloud, config: &impl Config) -> Result<(), CloudError> {
+            let machines = config.machines().await?;
+            let want: BTreeSet<String> = (0..machines).map(|i| format!("render-{i}")).collect();
+            let listed = cloud.list("render-").await?; // starting ones too
+            let have: BTreeSet<String> = listed.into_iter().map(|m| m.name).collect();
+            for name in want.difference(&have) {
+                match cloud.create(name).await {
+                    Ok(()) | Err(CloudError::AlreadyExists) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for name in have.difference(&want) {
+                match cloud.delete(name).await {
+                    Ok(()) | Err(CloudError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        /// A pass at the start, on every message, and at least once a minute.
+        pub async fn run(cloud: impl Cloud, config: impl Config, wake: Arc<Notify>) {
+            loop {
+                if let Err(e) = reconcile(&cloud, &config).await {
+                    tracing::error!("reconcile: {e}"); // the next pass tries again
+                }
+                let _ = timeout(Duration::from_secs(60), wake.notified()).await;
+            }
+        }
+      roles: { client: [22, 28], context: [2, 9], strategy: [3, 4], observed: [5, 6], act: [7, 13], wake: [22, 28], create: [7, 10], remove: [13, 16] }
+    again:
+      file: tests/controller.rs
+      source: |
+        // tests/controller.rs: two machines stop, nobody is told, and the controller restarts
+        #[tokio::test]
+        async fn orders_only_what_is_missing() {
+            let cloud = FakeCloud::with(["render-0", "render-1", "render-2", "render-3"]);
+            for _ in 0..4 { // four minutes, while the new ones boot
+                reconcile(&cloud, &Fixed { machines: 6 }).await.unwrap(); // carries nothing over
+            }
+            assert_eq!(cloud.created(), ["render-4", "render-5"]);
+        }
+    cost:
+      before: { text: 8 machines ordered to replace 2, value: 0.85 }
+      after: { text: 2 machines ordered to replace 2, value: 0.15 }
+    lens:
+      need: 2
+      needLabel: Sometimes
+      note: 'The two loops are `BTreeSet::difference` in both directions. `tokio::sync::Notify` fits the wake-up: `notify_one` stores one permit if nobody is waiting, so a message that comes during a pass starts the next one, and a hundred messages start one pass.'
+      seenIn: '`kube::runtime::Controller`, which calls your `reconcile` function and runs it again after the time in the `Action` it returns.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: Something wakes the controller. It may be a message, the timer or its own start. The pass does not ask which one it was, because every pass does the same work.
+    nodes: [client, context]
+    edges: [client>context]
+    role: wake
+  - text: It reads what should exist. Six machines means the six names render-0 to render-5.
+    nodes: [strategy, context]
+    edges: [strategy>context]
+    role: strategy
+  - text: It asks the provider for every machine it has, including the ones that are still starting. Machines ordered by an earlier pass are in this list, even if the controller has crashed since.
+    nodes: [observed, context]
+    edges: [observed>context]
+    role: observed
+  - text: Two names are wanted and missing, so it creates those two. If a name turns out to exist after all, the provider refuses and the goal is reached anyway.
+    nodes: [context, act]
+    edges: [context>act]
+    role: create
+  - text: Machines whose names nobody wants are deleted. Then the pass forgets everything. The next one starts from the provider's list again.
+    nodes: [context, act]
+    edges: []
+    role: remove
+
+# ---------------------------------------------------------------- checks
+checks:
+  overview:
+    question: "A reconciling controller crashes right after it ordered two machines, and starts again. Why does it not order them a second time?"
+    options:
+      - text: It asks the provider what exists, and the two machines are in the list.
+        correct: true
+        why: Right. Its earlier work can be seen from outside, so it does not have to remember it.
+      - text: It wrote the order to its own disk before the crash.
+        why: Such a note could be missing or wrong after a crash. The loop does not use one.
+      - text: The provider sends the unfinished message again.
+        why: No message is needed. The first pass after the start looks at everything.
+  engineer:
+    question: "A loop runs every minute and orders machines that need four minutes to boot. It keeps ordering too many. What is wrong?"
+    options:
+      - text: It counts only the ready machines, so it does not see its own orders that are still under way.
+        correct: true
+        why: Right. Unfinished work has to be part of what the loop observes. Otherwise each pass fixes the same gap again.
+      - text: It should run more often, to notice sooner that the machines are ready.
+        why: It would then order even more. Each extra pass during the four minutes sees the same gap.
+      - text: It should react to messages, and not run on a timer.
+        why: Then a lost message leaves a gap for good. The timer is fine once the list is complete.
+  deep:
+    question: "The provider's list can lag behind by a few seconds. What makes a second create for the same gap harmless?"
+    options:
+      - text: The name is worked out from what is wanted, so both creates ask for the same machine and the provider accepts one.
+        correct: true
+        why: Right. The provider's check on the name is made against its current state, and not against the late list.
+      - text: Each create uses a fresh random ID, so the two cannot collide.
+        why: That is what makes it harmful. Two different IDs are two machines.
+      - text: The controller sleeps for a few seconds between passes.
+        why: It makes the case rarer. There is no upper limit on the delay you can rely on, and a restart skips the sleep.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Desired state
+      example: a machine count in a config table, or records in a repository
+      job: Says what should exist. People and other programs change it, and never the resources themselves.
+    - role: Observed state
+      example: the provider's list, including machines that are starting or stopping
+      job: Says what exists. It is read again on every pass.
+    - role: Reconcile function
+      example: reconcile
+      job: Compares the two and takes the steps that close the gap. It has no inputs from earlier passes.
+    - role: Wake-up
+      example: a message, a timer, a restart
+      job: Decides when to look. It carries no instruction.
+  useWhen:
+    - You keep things outside your process in a wanted state, such as machines, DNS records, certificates, or users in another system.
+    - Messages can be lost, or people change the resources by hand.
+    - The controller is restarted often, and may stop in the middle of its work.
+  avoidWhen:
+    - The step must happen exactly once and leaves nothing you could list afterwards, such as sending an email. Record it under a key first.
+    - The number of steps matters and not only the end, such as entries in a ledger.
+    - Reading the whole state is too expensive to do regularly, and it cannot be split into parts.
+  tradeoffs:
+    - Every pass reads everything, even if nothing changed. You pay for calls to the provider, and watch its rate limits.
+    - A problem is noticed by the next pass, so repair can take as long as the interval between passes.
+    - A wrong desired state is carried out faithfully. An empty config read as "zero machines" deletes the fleet.
+    - Changes made by hand are undone. That is useful, and it surprises people during an incident.
+  lookalikes:
+    - name: Workflow with saved steps
+      how: Remembers which step it has reached and goes on from there. It suits work with a clear beginning and end, such as an order.
+    - name: Anti-entropy between replicas
+      how: Also compares two states and repairs the difference. Neither side is the wanted one, so the two copies are merged.
+    - name: Retry
+      how: Repeats one action until it succeeds. It cannot notice that the machine it created died an hour later.
+---
+
+## [concept] Reconciliation loops
+
+**A <Term id="reconcile-loop">reconcile loop</Term> compares what should exist with what does exist, and acts on the difference. It does not remember what it did before, because the result of its work is there to be looked at.**
+
+That makes it hard to break. A lost message, a crash, a change made by hand and a new requirement all end in the same way: the two sides differ, and the next pass closes the gap.
+
+<Depth level={2}>
+Two conditions come with it. The controller must see its unfinished work, or it will do that work again. And each action must be an <Term id="idempotent-operation">idempotent operation</Term>, because sooner or later one will be repeated.
+
+The lesson on [desired state in Kubernetes](/kubernetes/desired-state-and-reconcile/) shows the loop inside a cluster, where the platform does much of this for you. Here you are on your own, with a provider's API that is slow and sometimes out of date.
+</Depth>
+
+<Depth level={3}>
+A thermostat is the same construction, and control engineering has a name for the trouble in this lesson. The time between an order and its effect is the <Term id="ds-actuation-delay">actuation delay</Term>. A controller that corrects again before the effect of its last correction is visible will overshoot. The cure is also the same: include what is already under way in what you measure.
+</Depth>
+
+## [problem] A fleet that is kept by counting
+
+Six machines turn invoices into PDF files. A small service keeps the fleet at six. It counts the machines when it starts. When a message says that a machine stopped, it lowers the count and orders another one.
+
+<Depth level={2}>
+The service is <Term id="edge-triggered">edge-triggered</Term>. It is right as long as every message arrives once and its own count is right. Nothing in it would ever notice that one of the two is wrong.
+</Depth>
+
+<Depth level={3}>
+The names are random, which is a sensible habit for things that must not collide. It also means that a machine cannot be matched to the order that created it. After a crash between the order and the count, the service has no way to tell its new machine from an old one.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** twice last month a stopped machine was never replaced. Check the fleet every minute. The new machine image takes four minutes to boot.
+
+The marked lines add the check. It counts the ready machines and orders the rest. Two machines stop, and the next check orders two. A minute later those are still booting, so the check counts four again, and orders two more. By the time the first ones are ready it has ordered eight.
+
+<Depth level={2}>
+This looks like the right idea, and half of it is. The code compares now. But it compares with a list that leaves out its own work in progress. The surplus then has to be deleted, and if a check for "too many" does that a little too eagerly, the fleet swings up and down without anyone touching it.
+</Depth>
+
+<Depth level={3}>
+Call the time to boot B and the interval between passes P. The first machines are ready after about B/P passes, and each pass before that orders the whole gap again. With B at four minutes and P at one, a gap of two becomes eight. With the old image, which booted within the minute, the same code would have been fine. Bugs of this kind come with a slower day, and no line of code has changed.
+</Depth>
+
+## [morph] Compare names, not a count
+
+Drag the slider. The count is gone, and nothing takes its place. Each pass reads the wanted names and the provider's full list, and works out what is missing and what is extra.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+Fixed names do two jobs. They let a machine that is still starting fill its place, so the gap is closed the moment the order is accepted. And they make the order safe to repeat, because the provider will not create `render-4` twice.
+
+If the provider has no unique names, look for a token that it checks. Amazon EC2 takes a client token with an order for machines. The same token with the same parameters does not create a second machine.
+</Depth>
+
+<Depth level={3}>
+Reading the wrong list is the dangerous failure. If the config cannot be read, stop the pass with an error, and never treat it as zero. The same goes for a list that is cut off after the first page. Many controllers add a limit as well, such as refusing to delete more than a fifth of the fleet in one pass without a person's approval.
+
+Run one copy at a time. Two copies with fixed names cannot create too much, but during a change of the wanted number they may work against each other. [Leader election](/distributed-systems/leader-election-and-fencing/) picks the active one. Because the loop is safe to repeat, a short overlap between two leaders does little harm.
+</Depth>
+
+## [walk] Follow one pass
+
+Two of six machines have stopped, and nobody has been told. Follow the pass that the timer starts. Step through it with the numbered buttons.
+
+<Depth level={3}>
+<Lang only="go">`time.After` creates a new timer on each turn. Since Go 1.23 the garbage collector can free one that is no longer used, even if it has not fired, so the select does not leak timers when messages come often.</Lang>
+<Lang only="python">`suppress` covers only the one call inside it. A failed create for any other reason ends the pass, and the next pass starts again from a fresh list.</Lang>
+<Lang only="typescript">The loser of `Promise.race` keeps going unless you stop it. Without `done.abort()`, each quiet minute would leave one more listener on `wake`, and Node.js prints a warning about a possible leak after ten.</Lang>
+<Lang only="rust">`timeout` drops the `notified()` future when the minute is over. A permit stored by `notify_one` stays in the `Notify`, so a message that arrives just then is not lost.</Lang>
+</Depth>
+
+## [again] The same two machines
+
+Two machines stop again and the message is lost again. The timer starts a pass, which finds two names missing and orders them. The three passes after it find the names in the list and do nothing. The test above builds the controller anew for every pass, so it could not remember anything if it wanted to.
+
+<Depth level={2}>
+Messages are still useful. With them a gap is noticed in seconds, and the timer only catches what they missed. That is the usual arrangement: messages for speed, and a regular full pass for correctness.
+</Depth>
+
+<Depth level={3}>
+A change made by hand is repaired in the same way. The difference between what is written down and what runs is often called <Term id="ds-drift">drift</Term>. Terraform compares in the same manner, but only when somebody runs it, so drift can build up between runs. A loop that never stops keeps it short.
+</Depth>
+
+## [play] Three controllers, the same bad day
+
+Three controllers keep six machines each, and all of them get the same trouble. Kill machines, lose the messages, restart the controllers in the middle of their work. Then see how many machines each one ordered, and how many it ends up with.
+
+## [lens] How each language does it
+
+The comparison is a difference of two sets in any language. The part that needs care is waiting: a message that arrives during a pass must cause another pass, and a hundred messages should not cause a hundred.
+
+Switch the language at the top of the page; the code, the diagram labels and the note follow.
+
+<Depth level={2}>
+Provider calls fail and have rate limits. If a pass keeps failing, wait longer between tries, with <Term id="exponential-backoff">exponential backoff</Term>, and raise an alarm when the last successful pass is too long ago. A controller that has stopped working makes no noise of its own.
+</Depth>
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="distributed-systems-reconciliation-loops" />
+
+### Questions to ask about a loop
+
+| Question | If the answer is no |
+|---|---|
+| Does the list include work that has started and is not finished? | It orders the same thing again on every pass. |
+| Can the provider tell a repeated order from a new one? | A late list or a lost answer creates duplicates. |
+| Does a failed read stop the pass? | An empty answer looks like "nothing is wanted", and it deletes everything. |
+| Can it find what it created and no longer wants? | Old resources stay, and you keep paying for them. |
