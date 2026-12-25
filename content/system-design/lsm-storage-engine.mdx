@@ -1,0 +1,578 @@
+---
+title: "Inside a key-value store node: write path and read path"
+track: system-design
+group: Building blocks
+order: 9
+summary: A node says "saved" when a write is in its log and in memory. What a crash can take back depends on when the log was forced to the disk. With copies on other machines that may happen later, as long as they cannot lose power together.
+intent: Know what "saved" means on one node, and what a crash of a program, a machine or a whole room takes back.
+changeRequest: The power went out in our server room, and orders that customers saw as saved are gone.
+languages: [go, python, typescript, rust]
+glossary: [sd-sync-policy, sd-tombstone-grace-period, fsync, group-commit, write-ahead-log, lsm-memtable, sstable, lsm-tombstone, bloom-filter]
+
+# ---------------------------------------------------------------- roadmap metadata
+prerequisites: [system-design/replicated-kv-quorums]
+skills: [databases, os]
+depths: [overview, engineer, deep]
+
+# ---------------------------------------------------------------- playground (lesson step "Try it")
+playground:
+  model: system-design-lsm-storage-engine
+  scenarios:
+    - try: "Predict, then crash the program on one node."
+      notice: "Nothing is gone. The operating system had the log lines and writes them out."
+    - try: "Cut the power of one node, then of all three."
+      notice: "One node can fetch what it lost from the others. If all three go dark at once, 7,000 confirmed writes are gone for good."
+    - try: "Sync every write, at 1,000 a second. Then sync in groups."
+      notice: "One sync for each write does not keep up. One sync for a group does, and the customer waits a few milliseconds longer."
+
+# ---------------------------------------------------------------- diagram
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 10, y: 110, w: 120, h: 50, title: Checkout, sub: waits for saved }
+      after:  { x: 10, y: 110, w: 120, h: 50, title: Checkout, sub: waits for saved }
+    - id: node
+      kind: context
+      before: { x: 190, y: 110, w: 140, h: 50, title: Node, sub: answers at once }
+      after:  { x: 190, y: 110, w: 140, h: 50, title: Node, sub: answers after sync }
+    - id: sync
+      kind: strategy
+      appears: after
+      before: { x: 190, y: 15, w: 140, h: 48, title: "" }
+      after:  { x: 190, y: 15, w: 140, h: 48, title: Group sync, sub: one for many }
+    - id: log
+      kind: concrete
+      before: { x: 400, y: 60, w: 150, h: 46, title: Log, sub: synced every 10 s }
+      after:  { x: 400, y: 16, w: 150, h: 46, title: Log, sub: on disk }
+    - id: table
+      kind: concrete
+      before: { x: 400, y: 165, w: 150, h: 46, title: Table in memory, sub: sorted by key }
+      after:  { x: 400, y: 111, w: 150, h: 46, title: Table in memory, sub: sorted by key }
+    - id: files
+      kind: concrete
+      appears: change
+      before: { x: 180, y: 208, w: 160, h: 46, title: Power cut, sub: 10 s of orders gone }
+      after:  { x: 400, y: 208, w: 150, h: 46, title: Sorted files, sub: filled in the back }
+  edges:
+    - { from: client, to: node }
+    - { from: node, to: sync }
+    - { from: sync, to: log }
+    - { from: node, to: log }
+    - { from: node, to: table }
+    - { from: table, to: files }
+
+# ---------------------------------------------------------------- code
+code:
+  go:
+    before:
+      file: node.go
+      source: |
+        func (n *Node) Put(key string, value []byte) error {
+        	n.mu.Lock()
+        	defer n.mu.Unlock()
+
+        	if _, err := n.log.Write(encode(key, value)); err != nil {
+        		return err
+        	}
+        	n.table.Set(key, value)
+        	return nil // "saved"
+        }
+
+        // In the background, every ten seconds.
+        func (n *Node) syncLoop() {
+        	for range time.Tick(10 * time.Second) {
+        		n.log.Sync()
+        	}
+        }
+      roles: { client: [1, 1], node: [1, 10], log: [5, 7], table: [8, 8] }
+      change:
+        - { after: 17, add: ["// 14:02:07 power lost in the room. Last sync 14:02:00.", "// 7 seconds of orders were confirmed and are on no disk."] }
+    after:
+      file: node.go
+      source: |
+        func (n *Node) Put(key string, value []byte) error {
+        	n.mu.Lock()
+        	if _, err := n.log.Write(encode(key, value)); err != nil {
+        		n.mu.Unlock()
+        		return err
+        	}
+        	n.table.Set(key, value)
+        	group := n.group // everybody who writes now waits for the same sync
+        	n.mu.Unlock()
+
+        	<-group.done
+        	return group.err // nil means: on the disk
+        }
+
+        func (n *Node) syncLoop() {
+        	for range time.Tick(5 * time.Millisecond) {
+        		n.mu.Lock()
+        		group := n.group
+        		n.group = &syncGroup{done: make(chan struct{})}
+        		n.mu.Unlock()
+
+        		group.err = n.log.Sync()
+        		close(group.done)
+        	}
+        }
+      roles: { client: [1, 1], node: [1, 13], sync: [15, 25], log: [3, 6], table: [7, 7], files: [7, 7], append: [3, 7], wait: [8, 11], force: [16, 23], tell: [11, 12] }
+    again:
+      file: open.go
+      source: |
+        // Open brings a node back after a crash. The table in memory is gone,
+        // and the log has every write since the last sorted file.
+        func Open(dir string) (*Node, error) {
+        	n, err := openFiles(dir)
+        	if err != nil {
+        		return nil, err
+        	}
+        	for {
+        		key, value, err := readEntry(n.log) // checks a sum on each entry
+        		if errors.Is(err, io.EOF) || errors.Is(err, errTorn) {
+        			return n, n.log.CutHere() // a half-written last entry was never confirmed
+        		}
+        		if err != nil {
+        			return nil, err
+        		}
+        		n.table.Set(key, value)
+        	}
+        }
+    cost:
+      before: { text: up to 10 s of confirmed orders lost, value: 0.95 }
+      after: { text: nothing confirmed is lost, value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Say Sync yourself
+      note: '`Write` on an `os.File` hands the bytes to the operating system and returns. `Sync` is what waits for the disk. A `bufio.Writer` in front adds a third place where bytes can sit, so it needs a `Flush` first. Closing a channel wakes everybody who waits on it, which fits a group.'
+      seenIn: 'Pebble, the storage engine of CockroachDB, is written in Go. It lets each write choose between `Sync` and `NoSync`.'
+
+  python:
+    before:
+      file: node.py
+      source: |
+        class Node:
+            def put(self, key: str, value: bytes) -> None:
+                with self._lock:
+                    self._log.write(encode(key, value))
+                    self._log.flush()  # out of Python, into the operating system
+                    self._table[key] = value
+                # "saved"
+
+            def _sync_loop(self) -> None:
+                while True:
+                    time.sleep(10)
+                    os.fsync(self._log.fileno())
+      roles: { client: [2, 2], node: [1, 7], log: [4, 5], table: [6, 6] }
+      change:
+        - { after: 12, add: ["# 14:02:07 power lost in the room. Last sync 14:02:00.", "# 7 seconds of orders were confirmed and are on no disk."] }
+    after:
+      file: node.py
+      source: |
+        class Node:
+            def put(self, key: str, value: bytes) -> None:
+                with self._lock:
+                    self._log.write(encode(key, value))
+                    self._log.flush()  # out of Python, into the operating system
+                    self._table[key] = value
+                    group = self._group  # everybody who writes now waits for the same sync
+
+                group.result()  # returns when on the disk, raises if the sync failed
+
+            def _sync_loop(self) -> None:
+                while True:
+                    time.sleep(0.005)
+                    with self._lock:
+                        group, self._group = self._group, Future()
+                    try:
+                        os.fsync(self._log.fileno())
+                        group.set_result(None)
+                    except OSError as err:
+                        group.set_exception(err)
+      roles: { client: [2, 2], node: [1, 9], sync: [11, 20], log: [4, 5], table: [6, 6], files: [6, 6], append: [4, 6], wait: [7, 9], force: [13, 18], tell: [9, 9] }
+    again:
+      file: node.py
+      source: |
+        def open_node(directory: Path) -> Node:
+            """Brings a node back after a crash. The table in memory is gone,
+            and the log has every write since the last sorted file."""
+            node = Node(directory)
+            with open(directory / "log", "rb+") as log:
+                while True:
+                    good = log.tell()
+                    try:
+                        entry = read_entry(log)  # checks a sum on each entry
+                    except TornEntry:
+                        log.truncate(good)  # a half-written last entry was never confirmed
+                        break
+                    if entry is None:
+                        break
+                    node._table[entry.key] = entry.value
+            return node
+    cost:
+      before: { text: up to 10 s of confirmed orders lost, value: 0.95 }
+      after: { text: nothing confirmed is lost, value: 0.2 }
+    lens:
+      need: 4
+      needLabel: Two steps to the disk
+      note: 'A Python file has a buffer of its own. `flush()` moves it to the operating system, and `os.fsync()` moves it from there to the disk. Leaving out the first makes the second useless. If the program dies before `flush()`, the lines are gone even though the machine runs on.'
+      seenIn: '`sqlite3` in the standard library does all this for you. Its `PRAGMA synchronous` is the sync policy.'
+
+  typescript:
+    before:
+      file: node.ts
+      source: |
+        export class StoreNode {
+          async put(key: string, value: Buffer): Promise<void> {
+            await this.log.appendFile(encode(key, value));
+            this.table.set(key, value);
+            // "saved"
+          }
+
+          startSync(): void {
+            setInterval(() => void this.log.sync(), 10_000);
+          }
+        }
+      roles: { client: [2, 2], node: [1, 6], log: [3, 3], table: [4, 4] }
+      change:
+        - { after: 11, add: ["// 14:02:07 power lost in the room. Last sync 14:02:00.", "// 7 seconds of orders were confirmed and are on no disk."] }
+    after:
+      file: node.ts
+      source: |
+        export class StoreNode {
+          #waiting: { entry: Buffer; done: PromiseWithResolvers<void> }[] = [];
+
+          async put(key: string, value: Buffer): Promise<void> {
+            const done = Promise.withResolvers<void>();
+            this.#waiting.push({ entry: encode(key, value), done });
+            await done.promise; // on the disk, or it throws
+            this.table.set(key, value);
+          }
+
+          async syncLoop(): Promise<never> {
+            for (;;) {
+              await sleep(5);
+              const group = this.#waiting.splice(0); // everybody who came in the last 5 ms
+              if (group.length === 0) continue;
+              try {
+                await this.log.appendFile(Buffer.concat(group.map((w) => w.entry)));
+                await this.log.sync();
+                group.forEach((w) => w.done.resolve());
+              } catch (err) {
+                group.forEach((w) => w.done.reject(err));
+              }
+            }
+          }
+        }
+      roles: { client: [4, 4], node: [1, 9], sync: [11, 25], log: [17, 18], table: [8, 8], files: [8, 8], append: [5, 6], wait: [7, 7], force: [13, 18], tell: [19, 19] }
+    again:
+      file: node.ts
+      source: |
+        /** Brings a node back after a crash. The table in memory is gone,
+         *  and the log has every write since the last sorted file. */
+        export async function openNode(dir: string): Promise<StoreNode> {
+          const node = await StoreNode.fromFiles(dir);
+          const bytes = await readFile(join(dir, "log"));
+
+          let at = 0;
+          for (;;) {
+            const entry = readEntry(bytes, at); // checks a sum on each entry
+            if (!entry) break; // the end, or a half-written entry that was never confirmed
+            node.table.set(entry.key, entry.value);
+            at = entry.end;
+          }
+          await node.log.truncate(at);
+          return node;
+        }
+    cost:
+      before: { text: up to 10 s of confirmed orders lost, value: 0.95 }
+      after: { text: nothing confirmed is lost, value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Say sync yourself
+      note: 'A `FileHandle` has `sync()` and `datasync()`. A promise from `appendFile` only says that the operating system has the bytes. All writes run through one thread, so collecting a group is an array and a timer, without locks.'
+      seenIn: 'Node.js programs mostly use a store written in another language, such as RocksDB or LevelDB through `classic-level`, whose `put` has a `sync` option.'
+
+  rust:
+    before:
+      file: node.rs
+      source: |
+        impl Node {
+            pub fn put(&self, key: &str, value: &[u8]) -> io::Result<()> {
+                let mut inner = self.inner.lock().unwrap();
+                inner.log.write_all(&encode(key, value))?;
+                inner.table.insert(key.into(), value.into());
+                Ok(()) // "saved"
+            }
+
+            fn sync_loop(&self) {
+                loop {
+                    thread::sleep(Duration::from_secs(10));
+                    let _ = self.inner.lock().unwrap().log.sync_data();
+                }
+            }
+        }
+      roles: { client: [2, 2], node: [1, 7], log: [4, 4], table: [5, 5] }
+      change:
+        - { after: 15, add: ["// 14:02:07 power lost in the room. Last sync 14:02:00.", "// 7 seconds of orders were confirmed and are on no disk."] }
+    after:
+      file: node.rs
+      source: |
+        impl Node {
+            pub fn put(&self, key: &str, value: &[u8]) -> io::Result<()> {
+                let (done, on_disk) = mpsc::channel();
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.log.write_all(&encode(key, value))?;
+                    inner.table.insert(key.into(), value.into());
+                    inner.waiting.push(done); // everybody in here waits for the same sync
+                }
+                on_disk.recv().map_err(|_| io::Error::other("sync failed"))
+            }
+
+            fn sync_loop(&self, log: File) -> io::Result<()> {
+                loop {
+                    thread::sleep(Duration::from_millis(5));
+                    let group = mem::take(&mut self.inner.lock().unwrap().waiting);
+                    if group.is_empty() { continue; }
+                    log.sync_data()?; // on an error the group is dropped, and all of them hear it
+                    for done in group { let _ = done.send(()); }
+                }
+            }
+        }
+      roles: { client: [2, 2], node: [1, 11], sync: [13, 21], log: [6, 6], table: [7, 7], files: [7, 7], append: [5, 7], wait: [8, 10], force: [15, 18], tell: [19, 19] }
+    again:
+      file: node.rs
+      source: |
+        /// Brings a node back after a crash. The table in memory is gone,
+        /// and the log has every write since the last sorted file.
+        pub fn open(dir: &Path) -> io::Result<Node> {
+            let node = Node::from_files(dir)?;
+            {
+                let mut inner = node.inner.lock().unwrap();
+                let bytes = fs::read(dir.join("log"))?;
+                let mut at = 0;
+                // Checks a sum on each entry. Stops at the end, or at a half-written
+                // entry that was never confirmed.
+                while let Some(entry) = read_entry(&bytes[at..]) {
+                    inner.table.insert(entry.key, entry.value);
+                    at += entry.len;
+                }
+                inner.log.set_len(at as u64)?;
+            }
+            Ok(node)
+        }
+    cost:
+      before: { text: up to 10 s of confirmed orders lost, value: 0.95 }
+      after: { text: nothing confirmed is lost, value: 0.2 }
+    lens:
+      need: 3
+      needLabel: Say sync yourself
+      note: '`sync_data` waits for the content of the file, and `sync_all` for its metadata as well. Dropping a `File` closes it and does not sync. Errors on close are ignored, so call sync where the result counts. Dropping a sender wakes the receiver with an error, which makes a failed sync hard to miss.'
+      seenIn: 'The crate `fjall` is a storage engine of this kind in Rust. TiKV builds on RocksDB.'
+
+# ---------------------------------------------------------------- how it works
+walk:
+  - text: "An order arrives. The node adds a line to the end of its log and puts the order in the table in memory. Both are quick, since nothing has to be looked up on the disk."
+    nodes: [client, node, table]
+    edges: [client>node, node>table]
+    role: append
+  - text: "The log line is still in the memory of the operating system. The order joins the group of all writes from the last few milliseconds, and waits."
+    nodes: [node, sync]
+    edges: [node>sync]
+    role: wait
+  - text: "One sync forces the whole group to the disk. It takes about as long for a hundred lines as for one."
+    nodes: [sync, log]
+    edges: [sync>log]
+    role: force
+  - text: "Now everybody in the group hears that the order is saved. After a power cut, the node reads the log and fills the table again."
+    nodes: [client, node]
+    edges: [client>node]
+    role: tell
+
+# ---------------------------------------------------------------- checks, one per depth
+checks:
+  overview:
+    question: "Why does the node write to a log, when it also puts the order in a table in memory?"
+    options:
+      - text: The table is gone after a crash. The log on the disk is what fills it again.
+        correct: true
+        why: Right. The table is there for quick reads, and the log for the return after a crash.
+      - text: The log is quicker to read.
+        why: Finding one key in it would mean reading all of it. That is what the table is for.
+      - text: So that two customers can write at the same time.
+        why: Locks take care of that. The log is about crashes.
+  engineer:
+    question: "Three nodes in one rack confirm writes at once and sync their logs every ten seconds. Which failure loses confirmed orders for good?"
+    options:
+      - text: A power cut in the rack, because all three have the last seconds only in memory.
+        correct: true
+        why: Right. Three copies help when they fail one at a time. A shared cause takes all of them.
+      - text: A crash of the program on one node.
+        why: The operating system still has its log lines and writes them out.
+      - text: A dead disk in one node.
+        why: The other two have the orders and can fill a new disk.
+  deep:
+    question: "A key was deleted while one of three copies was offline. The other two later cleaned up the delete marker. The third comes back. What happens?"
+    options:
+      - text: The key returns. The third copy has a value, the others have nothing, and nothing looks like something they missed.
+        correct: true
+        why: Right. That is why markers are kept for some time, and why a copy that was away longer must be filled from scratch.
+      - text: The third copy deletes the key, since two of three do not have it.
+        why: A store does not count votes on what is missing. A copy without the key may simply have missed the write.
+      - text: The store reports a conflict.
+        why: It sees one value and no other version. There is nothing to compare it with.
+
+# ---------------------------------------------------------------- reference page
+reference:
+  roles:
+    - role: Log
+      example: "one file, only added to"
+      job: Brings back what was in memory. Can be thrown away once the table is in a file.
+    - role: Table in memory
+      example: "sorted by key"
+      job: Takes all writes and answers for new keys. Becomes a sorted file when it is full.
+    - role: Sorted files
+      example: "never changed, merged later"
+      job: Hold everything older.
+  useWhen:
+    - "Sync before the answer: one node, or copies that share a room, a rack or a power line."
+    - "Sync in groups: many writes at the same time. This is the usual choice."
+    - "Sync later: copies in separate places, or data you can afford to lose a few seconds of."
+  avoidWhen:
+    - "Counting on copies without asking what they have in common."
+    - "Building this yourself. RocksDB and others have had years of crashes to learn from."
+  tradeoffs:
+    - "A group sync makes one customer wait a little, and lets thousands through."
+    - "A later sync is the fastest, and \"saved\" then means \"saved unless the room goes dark\"."
+    - "A delete takes up space until all copies have heard of it."
+  lookalikes:
+    - name: LSM tree
+      how: The structure of table, files and merging that this node uses. See [LSM trees](/databases/lsm-trees/).
+    - name: Log of a leader
+      how: Also a list of writes, sent to followers to keep copies equal. One file can serve both, and often does not.
+---
+
+## [concept] Inside a key-value store node: write path and read path
+
+**A node says "saved" when a write is in its log and in memory. What a crash can take back depends on when the log was forced to the disk. With copies on other machines that may happen later, as long as they cannot lose power together.**
+
+A write goes to two places. It is added to the end of a <Term id="write-ahead-log">log</Term>, and it goes into a sorted <Term id="lsm-memtable">table in memory</Term>. The log is for the return after a crash, and the table is for reading.
+
+A file you write to is not on the disk yet. The operating system keeps the bytes in its own memory and writes them out when it suits. To be sure, a program has to ask for a <Term id="fsync">sync</Term> and wait.
+
+<Depth level={2}>
+So there are three places, and each failure wipes some of them. If the program dies, the table is gone and the log lines are safe with the operating system. If the power goes, only what was synced is left.
+
+When to sync is the <Term id="sd-sync-policy">sync policy</Term>. It is a setting in most stores, and few people know what theirs says.
+</Depth>
+
+<Depth level={3}>
+Cassandra confirms at once by default and syncs its log every ten seconds. That fits its design, with copies meant to stand in different racks and sites. PostgreSQL syncs before it answers, since it may be alone. Neither is wrong. They assume different neighbours.
+</Depth>
+
+## [problem] Three nodes that answer at once
+
+A shop keeps its orders in a store with three nodes. A write is confirmed when two of them have it. Each node adds to its log, updates its table and answers without waiting for the disk. The log is synced every ten seconds.
+
+It is fast, and it has survived everything so far. Programs crashed, a machine died, and no order was lost.
+
+<Depth level={2}>
+Each of these failures left something standing. When the program crashed, the operating system had the log. When the machine died, two others had the orders and sent them over when it was replaced.
+</Depth>
+
+<Depth level={3}>
+Reading works from new to old: first the table in memory, then the <Term id="sstable">sorted files</Term>, the newest first. A small <Term id="bloom-filter">Bloom filter</Term> for each file says when a key is certainly not in it. [LSM trees](/databases/lsm-trees/) explains this part, and [Compaction](/databases/compaction-and-amplification/) how the files are merged.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the power went out in our server room, and orders that customers saw as saved are gone.
+
+All three nodes stood in one room. The last sync was seven seconds before. At 1,000 orders a second, 7,000 orders were confirmed and on no disk.
+
+After the start, all three nodes agree with each other. No error appears anywhere. The orders are missing, and only the customers know.
+
+<Depth level={2}>
+Copies multiply safety only when their failures have nothing to do with each other. A room, a rack, a power line, a bad update and a wrong command are all things that three nodes can share.
+</Depth>
+
+<Depth level={3}>
+The obvious repair is a sync for each write. With 2 ms for a sync, as assumed in the playground, that ends at 500 writes a second, and the shop has 1,000. Disks with a battery or a capacitor behind their cache are much faster here. On cheap ones a sync can take several milliseconds.
+</Depth>
+
+## [morph] One sync for a group
+
+Drag the slider. Between the node and the log there is now somebody who collects.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+This is called <Term id="group-commit">group commit</Term>. A sync costs nearly the same for one line as for a hundred, so the busier the node, the less each write pays. A single customer waits a few milliseconds longer than with a sync of their own.
+</Depth>
+
+<Depth level={3}>
+Two details decide whether it is right. The answer must come after the sync, and an error from the sync must reach everybody in the group. After a failed sync the state of the file is uncertain, and trying again can report success for data that is gone. Stop the node, and let it start again from what is on the disk.
+
+In three of the samples the table is updated before the sync. Another reader may then see an order that a power cut takes back. If that matters, update the table after the sync, as the TypeScript version does.
+</Depth>
+
+## [walk] Follow one order
+
+From the checkout to the disk and back. Step through it.
+
+<Depth level={3}>
+When the table is full, it is written out as a sorted file, and that file is synced. Only then may the part of the log that covers it be deleted. In the other order, a crash between the two steps would lose the whole table.
+</Depth>
+
+## [again] The power is back
+
+A node starts after the crash. Its table is empty. It reads the log from the last sorted file on and puts every write in the table again.
+
+The last line may be cut in half. Each line carries a checksum, so the node notices, drops it and goes on. That write was never confirmed.
+
+<Depth level={2}>
+The longer the log, the longer the start. Writing the table out more often keeps the log short, and makes more small files to merge. Most stores limit the size of the log for this reason.
+</Depth>
+
+<Depth level={3}>
+A node that was away has another problem, and it concerns deletes. A delete is written as a <Term id="lsm-tombstone">marker</Term>, since files are never changed. The markers have to go some day. If a copy missed the delete and returns after the markers are gone, it still has the old value, and it hands that value to the others.
+
+The time in between is the <Term id="sd-tombstone-grace-period">grace period</Term>. In Cassandra it is ten days by default. All copies must be compared with each other within that time, and a node that was away for longer must start empty.
+</Depth>
+
+## [play] Pull the plug
+
+Choose when the log is synced and how busy the node is. Then crash a program, a machine or the room.
+
+## [lens] How each language gets bytes to the disk
+
+All four have a call that waits for the disk. They differ in how many buffers lie in front of it.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="system-design-lsm-storage-engine" />
+
+### What each failure leaves
+
+| Failure | Table in memory | Log not yet synced | Log on disk | Other copies |
+|---|---|---|---|---|
+| The program crashes | gone | safe | safe | safe |
+| The machine loses power | gone | gone | safe | safe |
+| The disk dies | safe until restart | gone | gone | safe |
+| The room loses power | gone | gone | safe | same as here |
+| Someone deletes the wrong data | deleted | deleted | deleted | deleted. Only a backup helps |
+
+### Questions to ask your store
+
+When does it answer, before or after the sync? What do the machines with the copies have in common? How long are delete markers kept, and does somebody compare the copies within that time? Has anyone ever pulled the plug to see?
