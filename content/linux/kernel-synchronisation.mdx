@@ -1,0 +1,646 @@
+---
+title: "Kernel synchronisation"
+track: linux
+group: Inside the kernel
+order: 8
+summary: In the kernel the place decides which lock you may use. Code that must not sleep can only spin, and a lock shared with an interrupt handler needs interrupts off. Where many read and few write, readers can go without a lock. That idea works in your own programs too.
+intent: Choose the right kind of protection for a piece of shared data, by who touches it and how long that takes.
+changeRequest: The list of blocked addresses comes from a server now. Load it again every second.
+languages: [go, python, typescript, rust]
+glossary: [spin-lock, atomic-context, rcu, rcu-grace-period, reader-writer-lock, critical-section, softirq]
+
+prerequisites: [linux/interrupts-and-deferred-work]
+skills: [linux, concurrency]
+depths: [overview, engineer, deep]
+
+playground:
+  model: linux-kernel-synchronisation
+  scenarios:
+    - try: "Predict, then protect the packet counter with a plain spinlock."
+      notice: "The handler waits for code that it has interrupted itself. That code cannot go on, so the CPU stands still for ever."
+    - try: "Find a lock that works for each of the four cases."
+      notice: "Each case has another answer. Who touches the data, and whether the holder has to wait for something, decides it."
+    - try: "Give the routing table a spinlock."
+      notice: "It is correct, and four CPUs do the work of one. With RCU all four read at the same time."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: client
+      kind: client
+      before: { x: 12, y: 109, w: 104, h: 52, title: "Lookups", sub: "on all CPUs" }
+      after:  { x: 12, y: 109, w: 104, h: 52, title: "Lookups", sub: "on all CPUs" }
+    - id: context
+      kind: context
+      before: { x: 150, y: 18, w: 260, h: 234, title: "Lock", sub: "readers and one writer" }
+      after:  { x: 164, y: 109, w: 112, h: 52, title: "Pointer", sub: "read in one step" }
+    - id: old
+      kind: concrete
+      before: { x: 170, y: 68, w: 220, h: 44, title: "The list", sub: "changed in place" }
+      after:  { x: 324, y: 30, w: 104, h: 52, title: "Old list", sub: "until last reader" }
+    - id: load
+      kind: concrete
+      appears: change
+      before: { x: 170, y: 128, w: 220, h: 44, title: "Load, every second", sub: "50 ms in the lock" }
+      after:  { x: 448, y: 109, w: 100, h: 52, title: "Load", sub: "50 ms, no lock" }
+    - id: writer
+      kind: concrete
+      before: { x: 170, y: 188, w: 220, h: 44, title: "Writer", sub: "keeps readers out" }
+      after:  { x: 164, y: 200, w: 112, h: 48, title: "Writer", sub: "swaps the pointer" }
+    - id: fresh
+      kind: strategy
+      before: { x: 448, y: 109, w: 100, h: 52, title: "Next list", sub: "not there" }
+      after:  { x: 324, y: 200, w: 104, h: 48, title: "New list", sub: "complete" }
+  edges:
+    - { from: client, to: context }
+    - { from: context, to: old }
+    - { from: context, to: fresh }
+    - { from: load, to: fresh }
+    - { from: writer, to: context }
+
+code:
+  go:
+    before:
+      file: blocklist.go
+      source: |
+        // blocklist.go: asked for every connection, on all CPUs at once.
+        type Blocklist struct {
+            mu   sync.RWMutex
+            nets map[netip.Addr]bool
+        }
+
+        func (b *Blocklist) Blocked(a netip.Addr) bool {
+            b.mu.RLock()
+            defer b.mu.RUnlock()
+            return b.nets[a]
+        }
+
+        // Reload reads the list again. This happens once, when the service starts.
+        func (b *Blocklist) Reload(load func() ([]netip.Addr, error)) error {
+            b.mu.Lock()
+            defer b.mu.Unlock()
+            addrs, err := load()
+            if err != nil {
+                return err
+            }
+            b.nets = map[netip.Addr]bool{}
+            for _, a := range addrs {
+                b.nets[a] = true
+            }
+            return nil
+        }
+
+        func Start(b *Blocklist, load func() ([]netip.Addr, error)) error {
+            return b.Reload(load)
+        }
+      roles: { old: [2, 5], client: [7, 11], context: [7, 11], writer: [14, 26], fresh: [14, 26] }
+      change:
+        - { line: 29, replace: "    for range time.Tick(time.Second) {" }
+        - { after: 29, add: ["        if err := b.Reload(load); err != nil {", "            slog.Error(\"reload\", \"error\", err)", "        }", "    }", "    return nil"] }
+    after:
+      file: blocklist.go
+      source: |
+        // blocklist.go: asked for every connection, on all CPUs at once.
+        type set = map[netip.Addr]bool // never changed once readers can see it
+
+        type Blocklist struct {
+            now atomic.Pointer[set]
+        }
+
+        func (b *Blocklist) Blocked(a netip.Addr) bool {
+            s := b.now.Load() // one read. The reader keeps this list for as long as it likes
+            return s != nil && (*s)[a]
+        }
+
+        // Reload builds a complete new list and then shows it to the readers.
+        func (b *Blocklist) Reload(load func() ([]netip.Addr, error)) error {
+            addrs, err := load() // slow, and nobody waits for it
+            if err != nil {
+                return err // the old list stays in use
+            }
+            fresh := make(set, len(addrs))
+            for _, a := range addrs {
+                fresh[a] = true
+            }
+            b.now.Store(&fresh)
+            return nil
+        }
+
+        func Start(b *Blocklist, load func() ([]netip.Addr, error)) {
+            for ; ; time.Sleep(time.Second) { // one writer only
+                if err := b.Reload(load); err != nil {
+                    slog.Error("reload", "error", err)
+                }
+            }
+        }
+      roles: { old: [5, 5], client: [8, 11], context: [8, 11], writer: [14, 25], load: [15, 18], fresh: [19, 22] }
+    again:
+      file: blocklist_test.go
+      source: |
+        // blocklist_test.go
+        func TestReadersDoNotWaitForALoad(t *testing.T) {
+            bad := netip.MustParseAddr("203.0.113.7")
+            b := &Blocklist{}
+            if err := b.Reload(func() ([]netip.Addr, error) { return []netip.Addr{bad}, nil }); err != nil {
+                t.Fatal(err)
+            }
+
+            // Ask in the middle of the next load. With a lock around the load this would hang.
+            err := b.Reload(func() ([]netip.Addr, error) {
+                if !b.Blocked(bad) {
+                    t.Error("the old list is gone before the new one is ready")
+                }
+                return nil, nil
+            })
+            if err != nil {
+                t.Fatal(err)
+            }
+            if b.Blocked(bad) {
+                t.Error("the new list is not in use")
+            }
+        }
+    cost:
+      before: { text: "all lookups wait 50 ms, every second", value: 0.85 }
+      after: { text: "no lookup waits", value: 0.05 }
+    lens:
+      need: 3
+      needLabel: Pointer plus collector
+      note: '`atomic.Pointer` makes the swap, and the garbage collector does what the kernel calls a grace period: the old list goes away when nobody uses it. Do not change a list after `Store`. The race detector, `go test -race`, finds this mistake.'
+      seenIn: '`sync/atomic`: `atomic.Pointer`. `sync.RWMutex` when readers must see the latest state.'
+
+  python:
+    before:
+      file: blocklist.py
+      source: |
+        # blocklist.py: asked for every connection, from many threads.
+        class Blocklist:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._addrs: set[str] = set()
+
+            def blocked(self, addr: str) -> bool:
+                with self._lock:
+                    return addr in self._addrs
+
+            def reload(self, load: Callable[[], Iterable[str]]) -> None:
+                """Reads the list again. This happens once, when the service starts."""
+                with self._lock:
+                    self._addrs.clear()
+                    self._addrs.update(load())
+
+        def start(blocklist: Blocklist, load: Callable[[], Iterable[str]]) -> None:
+            blocklist.reload(load)
+      roles: { old: [3, 5], client: [7, 9], context: [7, 9], writer: [11, 15], fresh: [11, 15] }
+      change:
+        - { line: 18, replace: "    while True:" }
+        - { after: 18, add: ["        blocklist.reload(load)", "        time.sleep(1)"] }
+    after:
+      file: blocklist.py
+      source: |
+        # blocklist.py: asked for every connection, from many threads.
+        class Blocklist:
+            def __init__(self) -> None:
+                self._now: frozenset[str] = frozenset()  # never changed, only replaced
+
+            def blocked(self, addr: str) -> bool:
+                return addr in self._now  # reads the attribute once
+
+            def reload(self, load: Callable[[], Iterable[str]]) -> None:
+                """Builds a complete new list and then shows it to the readers."""
+                addrs = load()  # slow, and nobody waits for it
+                fresh = frozenset(addrs)
+                self._now = fresh
+
+        def start(blocklist: Blocklist, load: Callable[[], Iterable[str]]) -> None:
+            while True:  # one writer only
+                try:
+                    blocklist.reload(load)
+                except OSError:
+                    logging.exception("reload")  # the old list stays in use
+                time.sleep(1)
+      roles: { old: [4, 4], client: [6, 7], context: [6, 7], writer: [9, 13], load: [11, 11], fresh: [12, 12] }
+    again:
+      file: test_blocklist.py
+      source: |
+        # test_blocklist.py
+        def test_readers_do_not_wait_for_a_load():
+            blocklist = Blocklist()
+            blocklist.reload(lambda: ["203.0.113.7"])
+            during = []
+
+            def load():
+                # Ask in the middle of the load. With a lock around it this would hang.
+                during.append(blocklist.blocked("203.0.113.7"))
+                return []
+
+            blocklist.reload(load)
+
+            assert during == [True]
+            assert not blocklist.blocked("203.0.113.7")
+    cost:
+      before: { text: "all lookups wait 50 ms, every second", value: 0.85 }
+      after: { text: "no lookup waits", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: One assignment
+      note: 'Assigning an attribute is one step for other threads, with and without the GIL. So a new object and one assignment are enough. The old object goes away when its last reference does. Read the attribute only once in a function, or you may get two different lists.'
+      seenIn: '`frozenset`, `types.MappingProxyType` for a dict that nobody should change.'
+
+  typescript:
+    before:
+      file: blocklist.ts
+      source: |
+        // blocklist.ts: asked for every connection.
+        type Load = () => Promise<string[]>;
+
+        export class Blocklist {
+          readonly #addrs = new Set<string>();
+          #busy: Promise<void> = Promise.resolve(); // lookups wait while the list is changed
+
+          async blocked(addr: string): Promise<boolean> {
+            await this.#busy;
+            return this.#addrs.has(addr);
+          }
+
+          /** Reads the list again. This happens once, when the service starts. */
+          reload(load: Load): Promise<void> {
+            this.#busy = (async () => {
+              this.#addrs.clear();
+              for (const addr of await load()) this.#addrs.add(addr);
+            })();
+            return this.#busy;
+          }
+        }
+
+        export async function start(list: Blocklist, load: Load): Promise<void> {
+          await list.reload(load);
+        }
+      roles: { old: [5, 5], context: [6, 11], client: [8, 11], writer: [14, 20], fresh: [14, 20] }
+      change:
+        - { line: 24, replace: "  for (;;) {" }
+        - { after: 24, add: ["    await list.reload(load);", "    await setTimeout(1000);", "  }"] }
+    after:
+      file: blocklist.ts
+      source: |
+        // blocklist.ts: asked for every connection.
+        type Load = () => Promise<string[]>;
+
+        export class Blocklist {
+          #now: ReadonlySet<string> = new Set(); // never changed, only replaced
+
+          blocked(addr: string): boolean {
+            return this.#now.has(addr); // no waiting, so no promise either
+          }
+
+          /** Builds a complete new list and then shows it to the readers. */
+          async reload(load: Load): Promise<void> {
+            const addrs = await load(); // slow, and nobody waits for it
+            const fresh = new Set(addrs);
+            this.#now = fresh;
+          }
+        }
+
+        export async function start(list: Blocklist, load: Load): Promise<void> {
+          for (;;) { // one writer only
+            await list.reload(load).catch((e: unknown) => console.error("reload", e)); // the old list stays
+            await setTimeout(1000);
+          }
+        }
+      roles: { old: [5, 5], client: [7, 9], context: [7, 9], writer: [12, 16], load: [13, 13], fresh: [14, 14] }
+    again:
+      file: blocklist.test.ts
+      source: |
+        // blocklist.test.ts
+        test("lookups do not wait for a load", async () => {
+          const list = new Blocklist();
+          await list.reload(async () => ["203.0.113.7"]);
+
+          let during: boolean | undefined;
+          await list.reload(async () => {
+            during = list.blocked("203.0.113.7"); // in the middle of the load
+            return [];
+          });
+
+          assert.equal(during, true);
+          assert.equal(list.blocked("203.0.113.7"), false);
+        });
+    cost:
+      before: { text: "all lookups wait 50 ms, every second", value: 0.85 }
+      after: { text: "no lookup waits", value: 0.05 }
+    lens:
+      need: 2
+      needLabel: Between two awaits
+      note: 'There is one thread, so nobody sees half of a synchronous change. But between two `await`s other requests run, and they see whatever state you left behind. Building a new object and replacing the old one keeps every state complete.'
+      seenIn: '`ReadonlySet`, `ReadonlyMap`, `Object.freeze`.'
+
+  rust:
+    before:
+      file: blocklist.rs
+      source: |
+        // blocklist.rs: asked for every connection, on all CPUs at once.
+        #[derive(Default)]
+        pub struct Blocklist {
+            addrs: RwLock<HashSet<IpAddr>>,
+        }
+
+        impl Blocklist {
+            pub fn blocked(&self, addr: &IpAddr) -> bool {
+                self.addrs.read().unwrap().contains(addr)
+            }
+
+            /// Reads the list again. This happens once, when the service starts.
+            pub fn reload(&self, load: impl Fn() -> io::Result<Vec<IpAddr>>) -> io::Result<()> {
+                let mut addrs = self.addrs.write().unwrap();
+                *addrs = load()?.into_iter().collect();
+                Ok(())
+            }
+        }
+
+        pub fn start(list: &Blocklist, load: impl Fn() -> io::Result<Vec<IpAddr>>) -> io::Result<()> {
+            list.reload(&load)
+        }
+      roles: { old: [3, 5], client: [8, 10], context: [8, 10], writer: [13, 17], fresh: [13, 17] }
+      change:
+        - { line: 21, replace: "    loop {" }
+        - { after: 21, add: ["        list.reload(&load)?;", "        thread::sleep(Duration::from_secs(1));", "    }"] }
+    after:
+      file: blocklist.rs
+      source: |
+        // blocklist.rs: asked for every connection, on all CPUs at once. Uses the crate arc-swap.
+        #[derive(Default)]
+        pub struct Blocklist {
+            now: ArcSwap<HashSet<IpAddr>>, // the set is never changed, only replaced
+        }
+
+        impl Blocklist {
+            pub fn blocked(&self, addr: &IpAddr) -> bool {
+                self.now.load().contains(addr) // the guard keeps this list alive while we look
+            }
+
+            /// Builds a complete new list and then shows it to the readers.
+            pub fn reload(&self, load: impl Fn() -> io::Result<Vec<IpAddr>>) -> io::Result<()> {
+                let addrs = load()?; // slow, and nobody waits for it. On an error the old list stays
+                let fresh: HashSet<IpAddr> = addrs.into_iter().collect();
+                self.now.store(Arc::new(fresh));
+                Ok(())
+            }
+        }
+
+        pub fn start(list: &Blocklist, load: impl Fn() -> io::Result<Vec<IpAddr>>) -> ! {
+            loop { // one writer only
+                if let Err(e) = list.reload(&load) {
+                    eprintln!("reload: {e}");
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+      roles: { old: [4, 4], client: [8, 10], context: [8, 10], writer: [13, 18], load: [14, 14], fresh: [15, 15] }
+    again:
+      file: blocklist_test.rs
+      source: |
+        // blocklist_test.rs
+        #[test]
+        fn readers_do_not_wait_for_a_load() -> io::Result<()> {
+            let bad: IpAddr = "203.0.113.7".parse().unwrap();
+            let list = Blocklist::default();
+            list.reload(|| Ok(vec![bad]))?;
+
+            // Ask in the middle of the next load. With a lock around the load this would hang.
+            list.reload(|| {
+                assert!(list.blocked(&bad), "the old list is gone before the new one is ready");
+                Ok(vec![])
+            })?;
+
+            assert!(!list.blocked(&bad));
+            Ok(())
+        }
+    cost:
+      before: { text: "all lookups wait 50 ms, every second", value: 0.85 }
+      after: { text: "no lookup waits", value: 0.05 }
+    lens:
+      need: 4
+      needLabel: Who frees the old one
+      note: 'There is no garbage collector, so the question of the kernel comes up again: when may the old list be freed? `arc-swap` counts the readers. `crossbeam-epoch` waits until all readers have moved on, which is close to RCU. A plain `AtomicPtr` leaves this to you, and that is hard to get right.'
+      seenIn: '`arc_swap::ArcSwap`, `crossbeam_epoch`. In the kernel: `kernel::sync::{SpinLock, Mutex}`.'
+
+walk:
+  - text: "A lookup reads the pointer in one step and gets a complete list. It takes no lock and writes nothing, so other CPUs do not notice it."
+    nodes: [client, context, old]
+    edges: [client>context, context>old]
+    role: client
+  - text: "Meanwhile the new list is loaded. That takes 50 ms. Lookups go on and use the old list."
+    nodes: [load, fresh]
+    edges: [load>fresh]
+    role: load
+  - text: "When the new list is complete, the writer swaps the pointer. That is one step as well. Nobody ever sees half a list."
+    nodes: [writer, context, fresh]
+    edges: [writer>context, context>fresh]
+    role: writer
+  - text: "A lookup that began before may still use the old list. It is freed when the last one of these is done. The kernel calls this time the grace period."
+    nodes: [old]
+    edges: []
+    role: old
+
+checks:
+  overview:
+    question: What is the difference between a spinlock and a mutex?
+    options:
+      - text: With a spinlock the waiting CPU keeps trying. With a mutex the waiting task goes to sleep, and the CPU does other work.
+        correct: true
+        why: Right. So a spinlock fits very short sections, and code that may not sleep.
+      - text: A spinlock is a faster mutex, so it is always the better choice.
+        why: If the holder takes long, a whole CPU is wasted for each one that waits.
+      - text: A spinlock is for reading, a mutex for writing.
+        why: Both let only one in, for whatever it does. There are other locks that tell readers and writers apart.
+  engineer:
+    question: Data is shared between a system call and an interrupt handler on the same CPU. Which protection does the system call need?
+    options:
+      - text: A spinlock that also turns off interrupts on this CPU, such as spin_lock_irqsave.
+        correct: true
+        why: Right. Otherwise the handler can interrupt the holder and wait for it, and the holder never gets the CPU back.
+      - text: A plain spinlock, because handlers are short.
+        why: The length does not matter. The handler would wait for code that cannot go on before the handler ends.
+      - text: A mutex, so that the handler can sleep.
+        why: An interrupt handler may not sleep. There is no task that could be woken up later.
+  deep:
+    question: "In the kernel a writer has replaced a pointer that readers follow with RCU. When may it free the old object?"
+    options:
+      - text: After a grace period, when every reader that could still have the old pointer has finished.
+        correct: true
+        why: Right. synchronize_rcu waits for it, call_rcu and kfree_rcu do it later without waiting.
+      - text: At once, since the pointer now leads to the new object.
+        why: A reader may have read the pointer a moment earlier and be in the middle of the old object.
+      - text: When its reference count reaches zero.
+        why: Readers under RCU count nothing. That is why they are so cheap.
+
+reference:
+  roles:
+    - role: Reader
+      example: { go: "Blocked", python: "blocked", typescript: "blocked", rust: "blocked" }
+      job: Reads the pointer once and uses what it finds, without a lock.
+    - role: Writer
+      example: { go: "Reload", python: "reload", typescript: "reload", rust: "reload" }
+      job: Builds a complete new version and swaps the pointer. Several writers need a lock among themselves.
+    - role: Clean-up
+      example: { go: "garbage collector", python: "reference count", typescript: "garbage collector", rust: "Arc" }
+      job: Frees the old version after its last reader. In the kernel this is the grace period.
+  useWhen:
+    - "Replace the pointer: data that is read all the time and changed rarely, such as routes, settings and lists."
+    - "Spinlock: a few instructions, or code that may not sleep."
+    - "Mutex: the holder may have to wait, for memory or a disk."
+  avoidWhen:
+    - Readers have to see a change at once. With a replaced pointer some still use the old version for a moment.
+    - The data changes as often as it is read, or is too large to copy each time.
+  tradeoffs:
+    - For a short time both versions take up memory.
+    - Whoever changes the shared version in place breaks it for all readers. The type should forbid it.
+    - Turning interrupts off delays everything on that CPU. Keep these sections very short.
+  lookalikes:
+    - name: Copy on write
+      how: The same thought for memory pages. A copy is made only when somebody writes.
+    - name: Sequence lock
+      how: Readers check afterwards whether a writer was there, and read again if so. The kernel uses it for the clock.
+    - name: One copy per CPU
+      how: Each CPU has its own counter, and nobody shares. Reading the total means adding them up.
+---
+
+## [concept] The place decides the lock
+
+**Ask two things: may this code sleep, and who else touches the data? The answers leave only one or two kinds of lock.**
+
+The kernel runs on all CPUs at once, and interrupts can stop it anywhere. So shared data needs protection.
+
+A mutex puts the waiting task to sleep. A <Term id="spin-lock">spinlock</Term> lets the CPU try again and again. Some code may not sleep, for example an interrupt handler. This is called <Term id="atomic-context">atomic context</Term>, and there only a spinlock works.
+
+<Depth level={2}>
+And some data is read far more often than it is changed. For this the kernel has <Term id="rcu">RCU</Term>, short for read-copy-update. Readers take no lock at all. A writer makes a new copy and swaps a pointer.
+</Depth>
+
+<Depth level={3}>
+With the real-time variant `PREEMPT_RT`, part of the main kernel since Linux 6.12, most spinlocks can sleep. Only a `raw_spinlock_t` still spins. Code that keeps to the rules works in both variants.
+</Depth>
+
+## [problem] A list that is read all the time
+
+A service asks for each connection whether the address is blocked. The list is loaded once at the start. A lock for readers and writers protects it: many may read at once, and a writer keeps them out.
+
+After the start nobody ever writes, so nobody ever waits.
+
+<Depth level={2}>
+Even the readers pay something. Each one adds itself to a counter in the lock, and the CPUs pass that piece of memory around. With many CPUs this can cost more than the lookup itself.
+</Depth>
+
+<Depth level={3}>
+The kernel has the same case with every packet, when it looks for the route. Millions of lookups a second meet a table that changes now and then. That is why routes are read under RCU there.
+</Depth>
+
+## [pain] Then a change request arrives
+
+**Change request:** the list of blocked addresses comes from a server now. Load it again every second.
+
+The marked lines call the same function once a second. Loading takes 50 ms, and the function holds the lock the whole time. Now every connection that arrives in these 50 ms waits. The slowest five percent of all lookups are a thousand times slower than the others.
+
+<Depth level={2}>
+In the kernel the same mistake would be worse. If somebody waits for the network while holding a spinlock, the other CPUs spin and do nothing else. Kernels built for testing report it as "sleeping function called from invalid context".
+</Depth>
+
+<Depth level={3}>
+Such rules are checked by `lockdep`, in kernels built with `CONFIG_PROVE_LOCKING`. It learns in which order and in which context locks are taken, and warns about a possible deadlock even if it has not happened yet.
+</Depth>
+
+## [morph] Replace, do not repair
+
+Drag the slider. The writer no longer changes the list that others read. It builds a new one on the side and then swaps the pointer. Readers find either the old list or the new one, and each of them is complete.
+
+Hover a box in the diagram to see its code.
+
+<Depth level={2}>
+The order matters. First the list has to be complete, then the pointer may change. The atomic operations of the languages see to this. In the kernel it is `rcu_assign_pointer` for the writer and `rcu_dereference` for the reader.
+</Depth>
+
+<Depth level={3}>
+Without this order a CPU or the compiler could make the pointer visible before the contents. The reader would then find a list that is still empty in part. On x86 it often goes well by chance, on ARM less often.
+</Depth>
+
+## [walk] A lookup during a load
+
+Follow the numbered buttons.
+
+<Depth level={2}>
+The last step is the hard one in the kernel. There is no garbage collector, so someone has to know when the old version is free. The <Term id="rcu-grace-period">grace period</Term> ends when each CPU has once been outside of a reader section since the swap.
+</Depth>
+
+<Depth level={3}>
+In the classic form readers may not sleep. So a CPU that switches to another task has surely left its reader section. It is enough to wait until every CPU has done this once. Readers therefore have to write nothing down. Kernels that can be interrupted in more places keep count of readers that were moved aside.
+</Depth>
+
+## [again] The next list
+
+A second list is added, for allowed addresses. It uses the same class and is loaded every ten seconds. Nobody asks how long that takes.
+
+If both lists have to fit together, put them into one object and swap it as a whole.
+
+<Depth level={2}>
+Two pointers that are swapped one after the other show readers a state in between: the new first list with the old second one. One object with both lists has no such state.
+</Depth>
+
+<Depth level={3}>
+Several writers need a lock among themselves, or one overwrites the work of the other. The kernel does the same. RCU takes the lock away from the readers, and a spinlock or mutex for the writers stays.
+</Depth>
+
+## [play] Which lock belongs here?
+
+Four pieces of data in the kernel, and four kinds of protection. Choose, and see what happens at the worst moment.
+
+## [lens] How each language does it
+
+Every language has the swap. They differ in who takes care of the old version.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="linux-kernel-synchronisation" />
+
+### In the kernel, in C
+
+```c
+/* shared with an interrupt handler: interrupts off while we hold the lock */
+unsigned long flags;
+spin_lock_irqsave(&stats->lock, flags);
+stats->packets++;
+spin_unlock_irqrestore(&stats->lock, flags);
+
+/* reader: no lock, and no sleeping in between */
+rcu_read_lock();
+list = rcu_dereference(blocklist);
+hit = list && contains(list, addr);
+rcu_read_unlock();
+
+/* writer: build, swap, wait for the last reader, free */
+mutex_lock(&writers);
+old = rcu_replace_pointer(blocklist, fresh, lockdep_is_held(&writers));
+mutex_unlock(&writers);
+synchronize_rcu();
+kfree(old);
+```
+
+### Which one
+
+| Who touches the data | Protection |
+|---|---|
+| tasks only, and the holder may have to wait | `mutex` |
+| tasks only, a few instructions | `spin_lock` |
+| tasks and a softirq | `spin_lock_bh` |
+| tasks and an interrupt handler | `spin_lock_irqsave` |
+| many readers, rare changes, reached through a pointer | RCU |
+| a single number | `atomic_t`, or one counter per CPU |
+
+[Interrupts and deferred work](/linux/interrupts-and-deferred-work/) explains when a handler runs, and [Locks and atomic instructions](/operating-systems/locks-and-atomic-instructions/) how a lock is built.
