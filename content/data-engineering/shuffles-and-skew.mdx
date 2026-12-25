@@ -1,0 +1,583 @@
+---
+title: "Why one task takes all night"
+track: data-engineering
+group: Large tables
+order: 13
+summary: "Grouping moves rows to the machine that owns the key; a large key gives one machine most of the work."
+intent: "See which machine has the most rows, and change where they go before you pay for more machines."
+changeRequest: "One seller now makes 40% of all orders. The seller report ends at nine in the morning, and we have already doubled the machines."
+languages: [go, python, typescript, rust]
+glossary: [data-shuffle, data-skew, broadcast-join, key-splitting, hash-partitioning]
+
+prerequisites: [data-engineering/partitions-and-small-files, databases/query-operators-and-joins, distributed-systems/partitioning-and-consistent-hashing]
+skills: [data-engineering, performance]
+depths: [overview, engineer, deep]
+
+playground:
+  model: data-engineering-shuffles-and-skew
+  scenarios:
+    - try: "Predict, then run with 10 machines and with 20."
+      notice: "The tall bar hardly changes. Doubling the machines halves only the part that was already quick."
+    - try: "Set the largest seller to 5%, and compare 10 and 20 machines again."
+      notice: "Now more machines help. Whether they do depends on the largest key, and you can look that up before you pay."
+    - try: "Go back to 40% and split the large seller."
+      notice: "All bars have the same height. The price is one row of the seller table on every machine."
+    - try: "Send the seller table to every machine, first when it is small and then when it is large."
+      notice: "With a small table no order has to move at all. With a large one each machine would have to hold all of it, and the job stops."
+
+diagram:
+  width: 560
+  height: 270
+  nodes:
+    - id: orders
+      kind: client
+      before: { x: 12, y: 60, w: 116, h: 56, title: orders, sub: 1000 million }
+      after:  { x: 12, y: 60, w: 116, h: 56, title: orders, sub: 1000 million }
+    - id: sellers
+      kind: concrete
+      before: { x: 12, y: 170, w: 116, h: 56, title: sellers, sub: one row each }
+      after:  { x: 12, y: 170, w: 116, h: 56, title: sellers, sub: one row each }
+    - id: rule
+      kind: context
+      before: { x: 212, y: 106, w: 124, h: 60, title: who gets it, sub: by seller }
+      after:  { x: 212, y: 106, w: 124, h: 60, title: who gets it, sub: large ones split }
+    - id: first
+      kind: concrete
+      before: { x: 424, y: 14, w: 124, h: 56, title: machine 1, sub: 460 million }
+      after:  { x: 424, y: 14, w: 124, h: 56, title: machine 1, sub: 100 million }
+    - id: second
+      kind: concrete
+      before: { x: 424, y: 108, w: 124, h: 56, title: machine 2, sub: 60 million }
+      after:  { x: 424, y: 108, w: 124, h: 56, title: machine 2, sub: 100 million }
+    - id: rest
+      kind: concrete
+      before: { x: 424, y: 202, w: 124, h: 56, title: 8 more, sub: 60 million each }
+      after:  { x: 424, y: 202, w: 124, h: 56, title: 8 more, sub: 100 million each }
+  edges:
+    - { from: orders, to: rule }
+    - { from: sellers, to: rule }
+    - { from: rule, to: first }
+    - { from: rule, to: second }
+    - { from: rule, to: rest }
+
+code:
+  go:
+    before:
+      file: place.go
+      source: |
+        // place.go: give each machine its orders and the sellers it needs
+        type Order struct {
+            ID     int
+            Seller string
+        }
+
+        type Task struct {
+            Orders []Order
+            Names  map[string]string // seller to name
+        }
+
+        func Place(orders []Order, names map[string]string, machines int) []Task {
+            tasks := make([]Task, machines)
+            for i := range tasks {
+                tasks[i].Names = map[string]string{}
+            }
+            for _, o := range orders {
+                t := &tasks[owner(o.Seller, machines)]
+                t.Orders = append(t.Orders, o)
+                t.Names[o.Seller] = names[o.Seller]
+            }
+            return tasks
+        }
+
+        func owner(seller string, machines int) int {
+            h := fnv.New32a()
+            h.Write([]byte(seller))
+            return int(h.Sum32() % uint32(machines))
+        }
+      roles: { orders: [2, 5], sellers: [9, 20], first: [13, 16], second: [13, 16], rest: [13, 16], rule: [17, 18] }
+      change:
+        - {"after": 17, "add": ["        // 40% of the orders have the same seller, so they all go to one machine"]}
+    after:
+      file: place.go
+      source: |
+        // place.go: orders of large sellers go to all machines in turn
+        type Order struct {
+            ID     int
+            Seller string
+        }
+
+        type Task struct {
+            Orders []Order
+            Names  map[string]string // seller to name
+        }
+
+        func Place(orders []Order, names map[string]string, large map[string]bool, machines int) []Task {
+            tasks := make([]Task, machines)
+            for i := range tasks {
+                tasks[i].Names = map[string]string{}
+            }
+            for i, o := range orders {
+                to := owner(o.Seller, machines)
+                if large[o.Seller] {
+                    to = i % machines // any machine will do
+                }
+                t := &tasks[to]
+                t.Orders = append(t.Orders, o)
+                t.Names[o.Seller] = names[o.Seller] // a copy wherever it is needed
+            }
+            return tasks
+        }
+
+        func owner(seller string, machines int) int {
+            h := fnv.New32a()
+            h.Write([]byte(seller))
+            return int(h.Sum32() % uint32(machines))
+        }
+      roles: { orders: [2, 5], sellers: [9, 24], first: [13, 16], second: [13, 16], rest: [13, 16], rule: [17, 21], small: [18, 33], large: [19, 21], copy: [24, 24], done: [26, 26] }
+    again:
+      file: large.go
+      source: |
+        // large.go: find tonight's large sellers instead of keeping a list by hand
+        func Large(orders []Order, machines int) map[string]bool {
+            rows := map[string]int{}
+            for _, o := range orders {
+                rows[o.Seller]++
+            }
+            large := map[string]bool{}
+            for seller, n := range rows {
+                if n*machines*2 > len(orders) { // more than half of one machine's fair share
+                    large[seller] = true
+                }
+            }
+            return large
+        }
+    cost:
+      before: { text: "460 minutes, 9 machines idle", value: 0.9 }
+      after: { text: "100 minutes, none idle", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: "Mostly in SQL engines"
+      note: "The same thing happens inside one process. If you spread work over goroutines by `hash(key) % n`, one key can keep a single goroutine busy while the others wait. A shared channel from which each worker takes the next item has no such problem, but then the rows of one key are no longer in one place."
+      seenIn: "`hash/fnv` and `hash/maphash` for the owner of a key, and `runtime/pprof` labels to see which worker is the busy one."
+
+  python:
+    before:
+      file: place.py
+      source: |
+        # place.py: give each machine its orders and the sellers it needs
+        @dataclass
+        class Order:
+            id: int
+            seller: str
+
+
+        @dataclass
+        class Task:
+            orders: list[Order] = field(default_factory=list)
+            names: dict[str, str] = field(default_factory=dict)  # seller to name
+
+
+        def owner(seller: str, machines: int) -> int:
+            return crc32(seller.encode()) % machines
+
+
+        def place(orders: list[Order], names: dict[str, str], machines: int) -> list[Task]:
+            tasks = [Task() for _ in range(machines)]
+            for order in orders:
+                task = tasks[owner(order.seller, machines)]
+                task.orders.append(order)
+                task.names[order.seller] = names[order.seller]
+            return tasks
+      roles: { orders: [3, 5], sellers: [11, 11], rule: [14, 21], first: [19, 19], second: [19, 19], rest: [19, 19] }
+      change:
+        - {"after": 20, "add": ["        # 40% of the orders have the same seller, so they all go to one machine"]}
+    after:
+      file: place.py
+      source: |
+        # place.py: orders of large sellers go to all machines in turn
+        @dataclass
+        class Order:
+            id: int
+            seller: str
+
+
+        @dataclass
+        class Task:
+            orders: list[Order] = field(default_factory=list)
+            names: dict[str, str] = field(default_factory=dict)  # seller to name
+
+
+        def owner(seller: str, machines: int) -> int:
+            return crc32(seller.encode()) % machines
+
+
+        def place(orders: list[Order], names: dict[str, str], large: set[str], machines: int) -> list[Task]:
+            tasks = [Task() for _ in range(machines)]
+            for i, order in enumerate(orders):
+                if order.seller in large:
+                    to = i % machines  # any machine will do
+                else:
+                    to = owner(order.seller, machines)
+                task = tasks[to]
+                task.orders.append(order)
+                task.names[order.seller] = names[order.seller]  # a copy wherever it is needed
+            return tasks
+      roles: { orders: [3, 5], sellers: [11, 11], small: [14, 15], first: [19, 19], second: [19, 19], rest: [19, 19], rule: [20, 24], large: [21, 22], copy: [27, 27], done: [28, 28] }
+    again:
+      file: large.py
+      source: |
+        # large.py: find tonight's large sellers instead of keeping a list by hand
+        def large_sellers(orders: list[Order], machines: int) -> set[str]:
+            rows = Counter(order.seller for order in orders)
+            half_a_share = len(orders) / machines / 2  # half of what one machine should get
+            return {seller for seller, n in rows.items() if n > half_a_share}
+    cost:
+      before: { text: "460 minutes, 9 machines idle", value: 0.9 }
+      after: { text: "100 minutes, none idle", value: 0.2 }
+    lens:
+      need: 3
+      needLabel: "When you write Spark jobs"
+      note: "Do not use the built-in `hash()` for this. For strings it gives other values in each new process, so two machines would not agree on the owner. In PySpark you rarely place rows yourself: `broadcast(sellers)` in the join asks for a copy on every machine, and adaptive execution splits large partitions of a sort-merge join on its own."
+      seenIn: "`pyspark.sql.functions.broadcast`, `zlib.crc32`, and `collections.Counter.most_common` to look at the largest keys."
+
+  typescript:
+    before:
+      file: place.ts
+      source: |
+        // place.ts: give each machine its orders and the sellers it needs
+        interface Order { id: number; seller: string }
+        interface Task { orders: Order[]; names: Map<string, string> }
+
+        export function place(orders: Order[], names: Map<string, string>, machines: number): Task[] {
+          const tasks = Array.from({ length: machines }, (): Task => ({ orders: [], names: new Map() }));
+          for (const order of orders) {
+            const task = tasks[owner(order.seller, machines)];
+            task.orders.push(order);
+            task.names.set(order.seller, names.get(order.seller) ?? "unknown");
+          }
+          return tasks;
+        }
+
+        function owner(seller: string, machines: number): number {
+          let hash = 0;
+          for (const char of seller) hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+          return hash % machines;
+        }
+      roles: { orders: [2, 2], sellers: [3, 3], first: [6, 6], second: [6, 6], rest: [6, 6], rule: [8, 8] }
+      change:
+        - {"after": 7, "add": ["    // 40% of the orders have the same seller, so they all go to one machine"]}
+    after:
+      file: place.ts
+      source: |
+        // place.ts: orders of large sellers go to all machines in turn
+        interface Order { id: number; seller: string }
+        interface Task { orders: Order[]; names: Map<string, string> }
+        type Names = Map<string, string>;
+
+        export function place(orders: Order[], names: Names, large: Set<string>, machines: number): Task[] {
+          const tasks = Array.from({ length: machines }, (): Task => ({ orders: [], names: new Map() }));
+          orders.forEach((order, i) => {
+            const spread = large.has(order.seller); // then any machine will do
+            const task = tasks[spread ? i % machines : owner(order.seller, machines)];
+            task.orders.push(order);
+            task.names.set(order.seller, names.get(order.seller) ?? "unknown"); // copied as needed
+          });
+          return tasks;
+        }
+
+        function owner(seller: string, machines: number): number {
+          let hash = 0;
+          for (const char of seller) hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+          return hash % machines;
+        }
+      roles: { orders: [2, 2], sellers: [3, 3], first: [7, 7], second: [7, 7], rest: [7, 7], rule: [8, 10], large: [9, 10], copy: [12, 12], done: [14, 14], small: [17, 21] }
+    again:
+      file: large.ts
+      source: |
+        // large.ts: find tonight's large sellers instead of keeping a list by hand
+        export function largeSellers(orders: Order[], machines: number): Set<string> {
+          const rows = new Map<string, number>();
+          for (const { seller } of orders) rows.set(seller, (rows.get(seller) ?? 0) + 1);
+          const halfAShare = orders.length / machines / 2; // half of what one machine should get
+          return new Set([...rows].filter(([, n]) => n > halfAShare).map(([seller]) => seller));
+        }
+    cost:
+      before: { text: "460 minutes, 9 machines idle", value: 0.9 }
+      after: { text: "100 minutes, none idle", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: "In consumers and workers"
+      note: "You meet the same effect when a queue is split by customer and each process owns some parts. One large customer keeps one process busy. JavaScript has no built-in hash for strings, so the owner needs a small function. `>>> 0` keeps the number in 32 bits and positive."
+      seenIn: "Partition keys in Kafka clients, and `node:worker_threads` pools that are fed by key."
+
+  rust:
+    before:
+      file: place.rs
+      source: |
+        // place.rs: give each machine its orders and the sellers it needs
+        #[derive(Clone)]
+        pub struct Order { pub id: u64, pub seller: String }
+
+        #[derive(Default)]
+        pub struct Task { pub orders: Vec<Order>, pub names: HashMap<String, String> }
+
+        pub fn place(orders: &[Order], names: &HashMap<String, String>, machines: usize) -> Vec<Task> {
+            let mut tasks: Vec<Task> = (0..machines).map(|_| Task::default()).collect();
+            for order in orders {
+                let task = &mut tasks[owner(&order.seller, machines)];
+                task.orders.push(order.clone());
+                task.names.insert(order.seller.clone(), names[&order.seller].clone());
+            }
+            tasks
+        }
+
+        fn owner(seller: &str, machines: usize) -> usize {
+            let mut hasher = DefaultHasher::new();
+            seller.hash(&mut hasher);
+            hasher.finish() as usize % machines
+        }
+      roles: { orders: [3, 3], sellers: [6, 6], first: [9, 9], second: [9, 9], rest: [9, 9], rule: [11, 11] }
+      change:
+        - {"after": 10, "add": ["        // 40% of the orders have the same seller, so they all go to one machine"]}
+    after:
+      file: place.rs
+      source: |
+        // place.rs: orders of large sellers go to all machines in turn
+        #[derive(Clone)]
+        pub struct Order { pub id: u64, pub seller: String }
+
+        #[derive(Default)]
+        pub struct Task { pub orders: Vec<Order>, pub names: Names }
+        type Names = HashMap<String, String>;
+
+        pub fn place(orders: &[Order], names: &Names, large: &HashSet<String>, machines: usize) -> Vec<Task> {
+            let mut tasks: Vec<Task> = (0..machines).map(|_| Task::default()).collect();
+            for (i, order) in orders.iter().enumerate() {
+                let to = if large.contains(&order.seller) {
+                    i % machines // any machine will do
+                } else {
+                    owner(&order.seller, machines)
+                };
+                let task = &mut tasks[to];
+                task.orders.push(order.clone());
+                task.names.insert(order.seller.clone(), names[&order.seller].clone()); // a copy
+            }
+            tasks
+        }
+
+        fn owner(seller: &str, machines: usize) -> usize {
+            let mut hasher = DefaultHasher::new();
+            seller.hash(&mut hasher);
+            hasher.finish() as usize % machines
+        }
+      roles: { orders: [3, 3], sellers: [6, 6], first: [10, 10], second: [10, 10], rest: [10, 10], rule: [11, 16], large: [12, 13], copy: [19, 19], done: [21, 21], small: [24, 28] }
+    again:
+      file: large.rs
+      source: |
+        // large.rs: find tonight's large sellers instead of keeping a list by hand
+        pub fn large_sellers(orders: &[Order], machines: usize) -> HashSet<String> {
+            let mut rows: HashMap<&str, usize> = HashMap::new();
+            for order in orders {
+                *rows.entry(&order.seller).or_default() += 1;
+            }
+            rows.into_iter()
+                .filter(|(_, n)| n * machines * 2 > orders.len()) // more than half a fair share
+                .map(|(seller, _)| seller.to_string())
+                .collect()
+        }
+    cost:
+      before: { text: "460 minutes, 9 machines idle", value: 0.9 }
+      after: { text: "100 minutes, none idle", value: 0.2 }
+    lens:
+      need: 2
+      needLabel: "Inside engines"
+      note: "`DefaultHasher::new()` gives the same result each time in one build, but the standard library does not promise the same algorithm in later versions. For an owner that several programs must agree on, use a hash with a written definition, such as FNV or xxHash. With `rayon`, idle threads take work from busy ones, which hides a mild imbalance and not a single huge key."
+      seenIn: "The `Hash` trait, `rayon`'s work stealing, and query engines such as DataFusion, which repartition by hash."
+
+walk:
+  - text: "To join or to group, all rows with the same key must meet. A hash of the key names the machine that owns it. Every machine works it out in the same way, without asking."
+    nodes: [orders, rule]
+    edges: [orders>rule]
+    role: small
+  - text: "For the few large keys this rule is dropped. Their rows go to all machines in turn, so each gets a part."
+    nodes: [rule, first, second, rest]
+    edges: [rule>first, rule>second, rule>rest]
+    role: large
+  - text: "The other side has one row for this seller. It is copied to every machine that got a part, so each part finds its partner."
+    nodes: [sellers, rule]
+    edges: [sellers>rule]
+    role: copy
+  - text: "All machines end at about the same time. The job is done when the last one is, so this is the only number that counts."
+    nodes: [first, second, rest]
+    edges: []
+    role: done
+
+checks:
+  overview:
+    question: "A job runs on 10 machines. Nine are done after an hour and one needs seven. What decides when the job ends?"
+    options:
+      - text: "The one machine with the most rows"
+        correct: true
+        why: "Right. The result needs all parts. The nine others wait, and you pay for them."
+      - text: "The average, a bit under two hours"
+        why: "Work does not move by itself from the full machine to the idle ones."
+      - text: "The network between them"
+        why: "Moving rows takes time too, but here nine machines were done long ago."
+  engineer:
+    question: "One key holds 40% of the rows. You go from 10 machines to 20. What happens to the longest task?"
+    options:
+      - text: "Almost nothing, since all rows of that key still go to one machine"
+        correct: true
+        why: "Right. Only the rest is split into smaller parts. The large key is as large as before."
+      - text: "It is half as long"
+        why: "That is true for work that can be split. A hash never splits one key."
+      - text: "It gets longer, because there is more to move"
+        why: "Somewhat more rows change machine. The longest task still gets a little shorter."
+  deep:
+    question: "You add up revenue for each seller and split the largest one over 10 machines. What is missing in the result?"
+    options:
+      - text: "A second step that adds the 10 part sums of that seller"
+        correct: true
+        why: "Right. Each machine has the sum of its part. Ten small rows are quick to bring together."
+      - text: "Nothing, each machine has the full sum"
+        why: "Each saw a tenth of the rows. That is only enough for a join, where rows are handled one by one."
+      - text: "The orders of the other sellers"
+        why: "They follow the usual rule and lie complete on their machines."
+
+reference:
+  roles:
+    - role: Owner of a key
+      example: "hash(seller) % machines"
+      job: "Brings all rows of one key together without a central list."
+    - role: Large key
+      example: "a seller with 40% of the orders"
+      job: "Breaks the rule, because one key cannot be shared out by its hash."
+    - role: Small side
+      example: "the table of sellers"
+      job: "Can be copied to where the rows are, so that the large side stays put."
+  useWhen:
+    - "One task of a job runs many times longer than the middle one."
+    - "Twice the machines made the job only a little quicker."
+    - "You join a very large table with a small one."
+  avoidWhen:
+    - "All tasks take about the same time. Then the job is simply large, and more machines help."
+    - "It fits on one machine. A single process moves nothing."
+  tradeoffs:
+    - "Copying a table to all machines costs its size once for each of them, in memory."
+    - "Splitting a key needs a second step for sums, and code that someone has to understand."
+    - "Engines do some of this on their own, by limits that may not fit your data."
+  lookalikes:
+    - name: "Hot partition"
+      how: "One part of a live store gets most of the requests. Here one part of a job gets most of the rows."
+    - name: "Small-file problem"
+      how: "The job is slow because of too many pieces. Skew is one piece that is too large."
+    - name: "Slow machine"
+      how: "One task is slow though it has as many rows as the others. Look at the rows before you decide."
+---
+
+## [concept] The last machine decides
+
+**Rows with the same key must meet on one machine. If one key is very common, that machine gets most of the work, and the job is as slow as it is.**
+
+A join and a sum by seller have the same need: all rows of a seller in one place. So the machines first exchange rows. This step is called a <Term id="data-shuffle">shuffle</Term>.
+
+A hash of the key decides who owns it. That spreads many keys evenly. It cannot spread one key. When the keys are very uneven, people speak of <Term id="data-skew">skew</Term>.
+
+<Depth level={2}>
+You find it in the list of tasks, and not in the total time. Look at the longest task and at the middle one. If the longest runs ten times as long and has ten times the rows, you have skew. If it has as many rows as the others, look for a sick machine instead.
+</Depth>
+
+<Depth level={3}>
+The hash of the key is the same idea as in a [partitioned store](/distributed-systems/partitioning-and-consistent-hashing/). There, a hot key overloads one node for as long as it is hot. In a batch job you know all the rows before you start, so you can look at the keys first and place them differently.
+</Depth>
+
+## [problem] A join by seller
+
+The nightly report joins 1000 million orders to the sellers. Each order goes to the machine that owns its seller. The seller's row goes there as well, and the two are joined.
+
+With ten thousand sellers of similar size, each of the 10 machines gets about 100 million orders. All of them are done after 100 minutes.
+
+<Depth level={2}>
+The shuffle itself is the costly part of many jobs. Each row is written to disk, sent through the network and read again. A plan that avoids it beats one that makes it quicker. That is why the size of the two tables matters so much, as the third scenario of the playground shows.
+</Depth>
+
+## [pain] One seller grows
+
+**Change request:** one seller now makes 40% of all orders. The seller report ends at nine in the morning, and we have already doubled the machines.
+
+All 400 million orders of this seller have the same key. The same key has the same hash, so they go to the same machine, together with its share of the rest. That machine works for more than seven hours. The others are done after one hour, and wait.
+
+With 20 machines, the rest is spread more thinly. The 400 million are not.
+
+<Depth level={2}>
+The most common large key is no key at all. Rows without a seller, or with a default such as 0 or "unknown", all count as one key. In a normal join, empty keys never match, so take these rows out before the shuffle and add them back afterwards if the report needs them.
+</Depth>
+
+<Depth level={3}>
+Skew is also what makes such jobs fail and not only run long. The full machine has to sort or hash its part, and a part that does not fit in memory goes to disk again and again. Other tasks get the default amount of memory, and that is plenty for them. Giving every task more memory pays for one task ten times.
+</Depth>
+
+## [morph] Split the large key
+
+Drag the slider. Small sellers go by their hash as before. The orders of the large one go to all machines in turn.
+
+Each of these machines also gets a copy of that seller's row. The join result is the same, and all machines have the same amount of work. This is often called salting; here it is a <Term id="key-splitting">split key</Term>.
+
+<Depth level={2}>
+If the whole seller table is small, there is a simpler way. Copy all of it to every machine, and leave the orders where they are. This is a <Term id="broadcast-join">broadcast join</Term>. It has no shuffle, so it has no skew either. Try it first. In Spark, tables below a limit are broadcast without asking. The limit is 10 MB by default, which is low for many clusters.
+</Depth>
+
+<Depth level={3}>
+Newer Spark versions split large parts of a sort-merge join while the job runs. A part counts as skewed if it is more than 5 times the size of the middle one and also larger than 256 MB. Both numbers are settings. It explains why a job with a clear imbalance is sometimes left alone: its large part is below one of the two limits. The automatic split is described for joins. For a sum by key, let each machine add up its own rows first, so that only one small row for each key has to move.
+</Depth>
+
+## [walk] Follow the orders of the large seller
+
+The owner by hash, the exception, the copy and the end. Use the numbered buttons.
+
+<Depth level={2}>
+Notice what splitting gives up. The orders of this seller are no longer together. For a join that does not matter, since each order needs only the seller's row. For "the ten latest orders of each seller" it does: every machine finds its own ten, and a last step picks ten from those.
+</Depth>
+
+## [again] The next large seller
+
+In autumn another seller grows. If the names of large sellers are in the code, someone has to notice and add one more.
+
+A small function counts the rows for each seller and returns those with more than half of a machine's fair share. It runs before the join each night. The new seller is on the list on the first night.
+
+<Depth level={2}>
+You do not have to count every row for this. A sample of one percent finds a key with 40% of the rows without any doubt. [Sketches](/algorithms/bloom-filters-and-sketches/) find common keys in one pass with little memory.
+</Depth>
+
+## [play] Ten machines, one large seller
+
+Set the share of the largest seller and the number of machines, and choose where the orders go. Each bar is the work of one machine.
+
+Predict first. Look at the tallest bar and ignore the average.
+
+## [lens] How each language does it
+
+You will mostly meet this inside a query engine, where you change a setting or a hint and write no code. The function is short enough to show what the engine does.
+
+Switch the language at the top of the page; the code and the note follow.
+
+## [check] Check yourself
+
+The question matches your depth setting. Pass it at each depth to mark the lesson done at that depth.
+
+## [reference]
+
+### Try it
+
+<Playground model="data-engineering-shuffles-and-skew" />
+
+### What to try, in this order
+
+| Step | When it helps |
+|---|---|
+| Read less: fewer columns, fewer days | Always. Rows you drop early never move |
+| Take out empty and default keys | They are often the largest key |
+| Copy the small table to all machines | One side fits in memory with room to spare |
+| Add up on each machine before the shuffle | Sums, counts, smallest and largest |
+| Split the large keys | Both tables are large and a few keys stand out |
+| Add machines | All tasks are about the same length |
